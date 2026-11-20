@@ -138,6 +138,7 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
         row(g, null, R.string.settings_nr_level, NR_LEVELS)
         row(g, null, R.string.settings_edge_level, NR_LEVELS.dropLast(1))
         row(g, null, R.string.quick_bracketing)
+        row(g, null, R.string.settings_zero_shutter_lag)
         row(g, null, R.string.settings_use_p010)
         row(g, null, R.string.settings_use_p3_color_space)
     }

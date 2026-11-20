@@ -475,6 +475,8 @@ class UserPreferences internal constructor(
         }
     // Photo mode bracketing: one brighter and one darker frame join the multi-frame stack and are fused.
     var useJpgMaxHdrComposition by bool("photo_bracketing", true)
+    // Photo mode zero shutter lag: keeps the last frames before the shutter press.
+    var zeroShutterLag by bool("zero_shutter_lag", true)
     var jpgMultiFrameDenoiseFrameCount: Int by stored({ p ->
         p[K.JPG_MULTI_FRAME_DENOISE_FRAME_COUNT]?.let(MultiFrameConfig::normalizeDenoiseFrameCount)
             ?: MultiFrameConfig.DEFAULT_DENOISE_FRAME_COUNT

@@ -11662,6 +11662,10 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    fun setZeroShutterLag(enabled: Boolean) {
+        _state.update { s -> s.copy(zeroShutterLag = enabled) }
+    }
+
     fun setUseP010(enabled: Boolean) {
         _state.update { s -> s.copy(useP010 = enabled) }
     }

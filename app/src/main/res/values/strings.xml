@@ -1088,6 +1088,8 @@
     <string name="settings_cfa_correction_8x8_grbg">8x8 GRBG</string>
     <string name="settings_cfa_correction_8x8_gbrg">8x8 GBRG</string>
     <string name="settings_cfa_correction_8x8_bggr">8x8 BGGR</string>
+    <string name="settings_zero_shutter_lag">Zero shutter lag</string>
+    <string name="settings_zero_shutter_lag_desc">Keeps the last frames before you press. More memory in use.</string>
     <string name="settings_use_p010">P010 (10-bit YUV)</string>
     <string name="settings_use_p010_description">Enable 10-bit YUV output for better image data precision. Effective on supported devices when RAW is disabled.</string>
     <string name="settings_use_p3_color_space">P3 Color Space</string>
