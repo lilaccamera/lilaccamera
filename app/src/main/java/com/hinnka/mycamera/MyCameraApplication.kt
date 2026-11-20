@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import com.hinnka.mycamera.camera.Camera2Controller
 import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.phantom.PhantomService
@@ -87,6 +88,11 @@ class MyCameraApplication : Application() {
                 }
         }
         StartupTrace.mark("Application.onCreate end")
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        Camera2Controller.onTrimMemory(level)
     }
 
     private fun recoverPrivateGalleryIndex() {
