@@ -194,7 +194,11 @@ object CameraUtils {
         // e.g. 1920x1080 against a 4:3 sensor's 1600x1200: prefer the requested shape or the sensor's own.
         val sameView = sizes.filter { it.hasRatio(sensorRatio) || (nativeRatio != null && it.hasRatio(nativeRatio)) }
         // 选择最大的尺寸
-        return (sameView.ifEmpty { sizes }).maxByOrNull { it.width.toLong() * it.height }
+        val largest = sizes.maxByOrNull { it.width.toLong() * it.height }
+        val sameViewLargest = sameView.maxByOrNull { it.width.toLong() * it.height }
+        // A small exact-shape size (720x480 for 3:2) must not beat a full-size frame that crops to more pixels.
+        fun Size.croppedPixels() = minOf(width.toFloat(), height * sensorRatio) * minOf(height.toFloat(), width / sensorRatio)
+        return listOfNotNull(sameViewLargest, largest).maxByOrNull { it.croppedPixels() }
     }
     
     /**
