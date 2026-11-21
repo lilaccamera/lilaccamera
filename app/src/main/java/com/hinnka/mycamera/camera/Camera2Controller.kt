@@ -573,7 +573,7 @@ class Camera2Controller(private val context: Context) {
         get() {
             val s = _state.value
             return s.zeroShutterLag && s.captureMode == CaptureMode.PHOTO && !s.useRaw && !s.isNightMode &&
-                !s.useMultipleExposure && !s.useLivePhoto && s.flashMode == 0 &&
+                !s.useMultipleExposure && !s.useLivePhoto && s.flashMode == 0 && !frontStillJpegActive &&
                 imageReader?.imageFormat == ImageFormat.YUV_420_888
         }
 
@@ -1411,27 +1411,34 @@ class Camera2Controller(private val context: Context) {
             logZslSkip("no matching frame")
             return false
         }
+        // Taken frames not yet handed to the shot; closed in the finally if anything throws.
+        val unhanded = taken.toMutableList()
         val total = maxOf(frameCount, taken.size).coerceIn(1, MultiFrameConfig.MAX_FRAME_COUNT)
         val after = total - taken.size
-        shot.fromStream = true
-        shot.zslFramesBeforePress = taken.size
-        shot.zslPressTimestampNs = taken.last().timestampNs
-        shot.zslAccept = accept
-        shot.expectedFrames = total
-        shot.reservedFrames = after
-        shot.animationCaptureResult = taken.last().result
-        PLog.i(TAG, "zsl k=${taken.size} after=$after total=$total budgetMb=$zslBudgetMb")
-        updateCaptureBusy()
         val builder = previewRequestBuilder
-        shot.zslLocksBefore = builder?.let { it.get(CaptureRequest.CONTROL_AE_LOCK) to it.get(CaptureRequest.CONTROL_AWB_LOCK) }
-        zslCollectingShot = shot
-        taken.forEach { frame ->
-            if (shot.failed) {
-                frame.image.close()
-            } else {
-                shot.acquiredTimestamps.add(frame.timestampNs)
-                processAndTriggerCapture(frame.image, frame.result, shot)
+        try {
+            shot.fromStream = true
+            shot.zslFramesBeforePress = taken.size
+            shot.zslPressTimestampNs = taken.last().timestampNs
+            shot.zslAccept = accept
+            shot.expectedFrames = total
+            shot.reservedFrames = after
+            shot.animationCaptureResult = taken.last().result
+            PLog.i(TAG, "zsl k=${taken.size} after=$after total=$total budgetMb=$zslBudgetMb")
+            updateCaptureBusy()
+            shot.zslLocksBefore = builder?.let { it.get(CaptureRequest.CONTROL_AE_LOCK) to it.get(CaptureRequest.CONTROL_AWB_LOCK) }
+            zslCollectingShot = shot
+            while (unhanded.isNotEmpty()) {
+                val frame = unhanded.removeAt(0)
+                if (shot.failed) {
+                    frame.image.close()
+                } else {
+                    shot.acquiredTimestamps.add(frame.timestampNs)
+                    processAndTriggerCapture(frame.image, frame.result, shot)
+                }
             }
+        } finally {
+            unhanded.forEach { it.image.close() }
         }
         if (shot.failed) return true
         if (after == 0) {
@@ -1501,7 +1508,7 @@ class Camera2Controller(private val context: Context) {
 
     /**
      * Keeps stream frames that match the newest viewfinder result at the press: exposure time x ISO within 5 %,
-     * within 1.5 s, and not mid AF sweep.
+     * within 1.5 s, not mid AF sweep, and with the same crop, zoom and physical camera.
      */
     private fun zslFrameFilter(reference: CaptureResult): ((ZslFrame) -> Boolean)? {
         val pressNs = reference.get(CaptureResult.SENSOR_TIMESTAMP) ?: return null
@@ -1514,6 +1521,15 @@ class Camera2Controller(private val context: Context) {
             }
             if (abs(frame.timestampNs - pressNs) > ZSL_PRESS_WINDOW_NS) {
                 PLog.d(TAG, "zsl reject: frame ${frame.timestampNs} vs press $pressNs, more than 1.5 s apart")
+                return@accept false
+            }
+            // A key either result lacks counts as a match.
+            ZSL_FIELD_OF_VIEW_KEYS.firstOrNull { key ->
+                val frameValue = frame.result.get(key)
+                val pressValue = reference.get(key)
+                frameValue != null && pressValue != null && frameValue != pressValue
+            }?.let { key ->
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: ${key.name} differs from the press")
                 return@accept false
             }
             val exposure = zslExposureProduct(frame.result)
@@ -1532,6 +1548,12 @@ class Camera2Controller(private val context: Context) {
             true
         }
     }
+
+    private val ZSL_FIELD_OF_VIEW_KEYS = listOf(
+        CaptureResult.SCALER_CROP_REGION,
+        CaptureResult.CONTROL_ZOOM_RATIO,
+        CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID,
+    )
 
     private fun zslExposureProduct(result: CaptureResult): Double? {
         val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L } ?: return null

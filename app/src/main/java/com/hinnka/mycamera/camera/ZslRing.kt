@@ -27,9 +27,12 @@ class ZslRing(val capacity: Int) {
         evicted.forEach { it.image.close() }
     }
 
-    /** Removes up to [max] of the newest frames that [accept] and returns them oldest first; the caller then owns them. */
+    /**
+     * Removes up to [max] frames from the newest unbroken run that [accept] and returns them oldest first; the caller
+     * then owns them. The run ends at the first rejected frame walking back, so a rejected newest frame yields none.
+     */
     fun takeNewest(max: Int, accept: (ZslFrame) -> Boolean): List<ZslFrame> = synchronized(frames) {
-        val taken = frames.asReversed().filter(accept).take(max)
+        val taken = frames.asReversed().asSequence().takeWhile(accept).take(max).toList()
         frames.removeAll { frame -> taken.any { it === frame } }
         taken.asReversed()
     }

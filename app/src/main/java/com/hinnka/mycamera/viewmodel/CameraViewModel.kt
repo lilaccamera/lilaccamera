@@ -3876,8 +3876,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // post-capture path on CPU and duplicates the GLES registration work.
             // YUV stacks merge onto their first frame, so move the steadiest one there; a stream shot's press frame
             // goes there instead, unless gyro shows one of the two frames just before it is clearly steadier.
-            val pressIndex = photo.referenceTimestampNs
-                ?.let { ts -> normalFrames.indexOfFirst { it.frame.sensorTimestampNs == ts }.coerceAtLeast(0) }
+            // When the planner dropped the press frame, the newest normal frame at or before it stands in.
+            var pressFallback = false
+            val pressIndex = photo.referenceTimestampNs?.let { ts ->
+                normalFrames.indexOfFirst { it.frame.sensorTimestampNs == ts }.takeIf { it >= 0 }
+                    ?: normalFrames.indexOfLast { it.frame.sensorTimestampNs <= ts }.takeIf { it >= 0 }
+                        ?.also { pressFallback = true }
+                    ?: 0.also { pressFallback = true }
+            }
             val pressCandidates = pressIndex?.let { listOf(it, it - 1, it - 2).filter { i -> i >= 0 } }.orEmpty()
             val pressScores = pressCandidates.map { gyroShakeScore(normalFrames[it].frame.gyroWindow) }
             // A press frame without gyro coverage stays the reference.
@@ -3908,7 +3914,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             val referencePlanLog = when {
-                pressReferenceIndex != null -> "press${if (pressReferenceIndex != pressIndex) "+gyro" else ""}, " +
+                pressReferenceIndex != null -> "${if (pressFallback) "press frame dropped, nearest earlier" else "press"}" +
+                    "${if (pressReferenceIndex != pressIndex) "+gyro" else ""}, " +
                     "reference=$pressReferenceIndex (scores ${pressScores.joinToString("/") {
                         it?.let { s -> "%.2e".format(s) } ?: "-"
                     }}), "
