@@ -3828,6 +3828,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 captureResults = photo.frames.map { it.captureResult },
                 zeroEvFrameCount = photo.frames.size - 2,
                 expectedFrameCount = photo.frames.size,
+                referenceTimestampNs = photo.referenceTimestampNs,
                 captureInfo = captureInfo,
                 characteristics = characteristics,
                 captureResult = captureResult,
@@ -6778,12 +6779,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         captureResults: List<CaptureResult?>,
         zeroEvFrameCount: Int,
         expectedFrameCount: Int,
+        referenceTimestampNs: Long?,
         captureInfo: CaptureInfo,
         characteristics: CameraCharacteristics?,
         captureResult: CaptureResult?,
         settings: CaptureSettingsSnapshot,
     ) {
-        val orderedFrames = orderHdrBracketFramesByTimestamp(images, captureResults)
+        val orderedFrames = orderHdrBracketFramesByTimestamp(images, captureResults, referenceTimestampNs)
         val orderedImages = orderedFrames.images
         val orderedCaptureResults = orderedFrames.captureResults
         var imagesHandedToGallery = false
@@ -6881,7 +6883,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun orderHdrBracketFramesByTimestamp(
         images: List<SafeImage>,
-        captureResults: List<CaptureResult?>
+        captureResults: List<CaptureResult?>,
+        referenceTimestampNs: Long?,
     ): HdrBracketFrameOrder {
         val frames = images.mapIndexed { index, image ->
             val result = captureResults.getOrNull(index)
@@ -6892,10 +6895,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 timestamp = result?.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp
             )
         }
-        val sortedFrames = frames.sortedWith(
+        val chronologicalFrames = frames.sortedWith(
             compareBy<HdrBracketFrame> { it.timestamp }
                 .thenBy { it.originalIndex }
         )
+        // Stream 0 EV frames precede the press; starting at the press frame makes it the reference and keeps the
+        // long and short frames right after it, where they are without stream frames.
+        val pressIndex = referenceTimestampNs
+            ?.let { ts -> chronologicalFrames.indexOfFirst { it.timestamp == ts } }
+            ?.takeIf { it > 0 } ?: 0
+        val sortedFrames = chronologicalFrames.drop(pressIndex) + chronologicalFrames.take(pressIndex)
         val sortedOrder = sortedFrames.map { it.originalIndex }
         val originalOrder = frames.map { it.originalIndex }
         if (sortedOrder != originalOrder) {

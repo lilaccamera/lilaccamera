@@ -1037,8 +1037,9 @@ class Camera2Controller(private val context: Context) {
         requests: List<CaptureRequest>,
         baseExposureResult: CaptureResult? = lastCaptureResult,
     ) {
-        check(requests.size == shot.expectedFrames) {
-            "Capture ${shot.id} reserved ${shot.expectedFrames} frames but built ${requests.size} requests"
+        check(requests.size == shot.expectedFrames - shot.zslFramesBeforePress) {
+            "Capture ${shot.id} reserved ${shot.expectedFrames} frames with ${shot.zslFramesBeforePress} from the ring " +
+                "but built ${requests.size} requests"
         }
         shot.livePhotoStartTimestampUs = livePhotoVideoStartTimestampUs
         val captureSurface = shot.reader.surface
@@ -1360,17 +1361,18 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    /** Whether a shot of [state] on [reader] may use ring frames: an AE-auto YUV shot taken without the torch. */
+    private fun zslEligible(state: CameraState, reader: ImageReader): Boolean =
+        // Front still requests carry a JPEG target that removes a dim-light pink cast; stream frames have none.
+        zslActive && reader === imageReader && state.isAutoExposure && !frontStillJpegActive && !shouldUseMultiFrameTorch(state)
+
     /**
      * Starts [shot] with the ring frames that match the press when it is a plain AE-auto stack, and collects any
      * frames still missing from the stream. False leaves the shot to the capture-request path.
      */
     private fun startZslCapture(shot: PhotoCaptureContext, reader: ImageReader, reference: CaptureResult?): Boolean {
         val ring = zslRing ?: return false
-        val state = shot.state
-        // Front still requests carry a JPEG target that removes a dim-light pink cast; stream frames have none.
-        if (reference == null || !zslActive || reader !== imageReader || !state.isAutoExposure || frontStillJpegActive ||
-            shouldUseJpgMaxHdrCapture(state, false) || shouldUseMultiFrameTorch(state)
-        ) return false
+        if (reference == null || !zslEligible(shot.state, reader) || shouldUseJpgMaxHdrCapture(shot.state, false)) return false
         val accept = zslFrameFilter(reference) ?: return false
         val frameCount = shot.expectedFrames
         // Frames taken from the ring become the shot's, so they must fit beside the other shots' buffers.
@@ -10620,15 +10622,34 @@ class Camera2Controller(private val context: Context) {
             hdrBracketFrameCount = hdrFrameCount
         ) }
 
+        // Ring frames taken for this bracket until the shot owns them.
+        var ringFrames = emptyList<ZslFrame>()
         try {
             if (playShutterSound && !_state.value.useLivePhoto) {
                 onPlayShutterSound?.invoke()
             }
+            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
             val manualBaseExposure = resolveHdrBracketManualBaseExposure(currentState, baseExposureResult)
             logHdrBracketBaseExposure(currentState, baseExposureResult, manualBaseExposure)
             val longShutterLimitNs = hdrBracketLongShutterLimitNs(reader, manualBaseExposure?.second)
             PLog.i(TAG, "HDR bracket plan: evs=$evOffsets longShutterLimit=${longShutterLimitNs / 1e6}ms")
-            val requests = evOffsets.mapIndexed { index, evOffset ->
+            val zeroEvIndices = evOffsets.indices.filter { evOffsets[it] == 0f }
+            val ring = zslRing
+            val accept = if (ring != null && baseExposureResult != null && zslEligible(shot.state, reader)) {
+                zslFrameFilter(baseExposureResult)
+            } else {
+                null
+            }
+            if (ring != null && accept != null) ringFrames = ring.takeNewest(zeroEvIndices.size, accept)
+            // The ring stands in for the first 0 EV requests; the rest of the bracket is captured as before.
+            val burstIndices = evOffsets.indices - zeroEvIndices.take(ringFrames.size).toSet()
+            if (accept != null) {
+                PLog.i(TAG, "zsl bracket k=${ringFrames.size} burst0ev=${zeroEvIndices.size - ringFrames.size} " +
+                    "evs=${burstIndices.map(evOffsets::get)} reference=${ringFrames.lastOrNull()?.timestampNs} " +
+                    "press=${baseExposureResult?.get(CaptureResult.SENSOR_TIMESTAMP)}")
+            }
+            val requests = burstIndices.map { index ->
+                val evOffset = evOffsets[index]
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     setTag(index)
                     addTarget(reader.surface)
@@ -10659,10 +10680,27 @@ class Camera2Controller(private val context: Context) {
                 }.build()
             }
 
-            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
             shot.state = shot.state.copy(hdrBracketCapturing = true, hdrBracketFrameCount = hdrFrameCount)
+            shot.zslFramesBeforePress = ringFrames.size
             submitPhotoCapture(shot, session, requests, baseExposureResult)
+            if (ringFrames.isEmpty()) return
+            // The ring frames replace reserved burst frames; the shot owns them from here, failure paths included.
+            val taken = ringFrames
+            ringFrames = emptyList()
+            shot.reservedFrames -= taken.size
+            shot.zslPressTimestampNs = taken.last().timestampNs
+            shot.animationCaptureResult = taken.last().result
+            taken.forEach { frame ->
+                if (shot.failed) {
+                    frame.image.close()
+                } else {
+                    shot.acquiredTimestamps.add(frame.timestampNs)
+                    processAndTriggerCapture(frame.image, frame.result, shot)
+                }
+            }
+            updateCaptureBusy()
         } catch (e: Exception) {
+            ringFrames.forEach { it.image.close() }
             PLog.e(TAG, "Failed to capture HDR bracket", e)
             _state.update { s -> s.copy(
                 isCapturing = false,
