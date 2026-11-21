@@ -9,6 +9,8 @@ data class CapturedPhoto(
     val id: Long,
     val state: CameraState,
     val frames: List<CapturedPhotoFrame>,
+    /** The frame to merge onto when the shot was taken from the viewfinder stream: the one at the press. */
+    val referenceTimestampNs: Long? = null,
 )
 
 data class CapturedPhotoFrame(

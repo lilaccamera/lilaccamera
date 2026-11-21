@@ -3863,8 +3863,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // Geometry is planned by the Radiance stacker's coarse temporal-flow graph.
             // Running a second exhaustive RAW proxy registration here blocks the
             // post-capture path on CPU and duplicates the GLES registration work.
-            // YUV stacks merge onto their first frame, so move the steadiest one there.
-            val gyroReferenceIndex = if (isRawStack) 0 else steadiestGyroReferenceIndex(normalFrames)
+            // YUV stacks merge onto their first frame, so move the steadiest one there; a stream shot's press frame
+            // goes there instead.
+            val pressIndex = photo.referenceTimestampNs
+                ?.let { ts -> normalFrames.indexOfFirst { it.frame.sensorTimestampNs == ts }.coerceAtLeast(0) }
+            val gyroReferenceIndex = when {
+                pressIndex != null -> pressIndex
+                isRawStack -> 0
+                else -> steadiestGyroReferenceIndex(normalFrames)
+            }
             val orderedNormalFrames = if (gyroReferenceIndex > 0) {
                 listOf(normalFrames[gyroReferenceIndex]) +
                     normalFrames.filterIndexed { index, _ -> index != gyroReferenceIndex }
@@ -3883,6 +3890,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             val referencePlanLog = when {
+                pressIndex != null -> "press, reference=$pressIndex, "
                 isRawStack -> "deferred_mgc_gles, reference=pending, "
                 gyroReferenceIndex > 0 -> "gyro, reference=$gyroReferenceIndex, "
                 else -> "chronological, reference=0, "
