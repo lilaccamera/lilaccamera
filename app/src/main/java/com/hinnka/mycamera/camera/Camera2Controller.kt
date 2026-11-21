@@ -1002,7 +1002,7 @@ class Camera2Controller(private val context: Context) {
         photoCaptures.remove(shot.id)
         shot.timestamps.forEach { photoCaptureByTimestamp.remove(it) }
         if (shot.continuousBurst) return
-        val photo = CapturedPhoto(shot.id, shot.state, shot.frames.values.toList(), shot.zslPressTimestampNs)
+        val photo = CapturedPhoto(shot.id, shot.state, shot.frames.values.toList(), shot.zslPressTimestampNs, shot.zslFramesBeforePress)
         shot.frames.clear()
         val callback = onPhotoCaptureReady
         if (callback == null) {

@@ -11,6 +11,8 @@ data class CapturedPhoto(
     val frames: List<CapturedPhotoFrame>,
     /** The frame to merge onto when the shot was taken from the viewfinder stream: the one at the press. */
     val referenceTimestampNs: Long? = null,
+    /** How many of [frames] came from the viewfinder stream before the press. */
+    val zslFramesBeforePress: Int = 0,
 )
 
 data class CapturedPhotoFrame(

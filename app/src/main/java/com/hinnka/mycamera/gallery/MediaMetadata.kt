@@ -269,6 +269,8 @@ data class MediaMetadata(
 
     companion object {
         private const val TAG = "PhotoMetadata"
+        /** customProperties key: how many frames of a stacked photo were taken before the shutter press. */
+        const val ZSL_FRAMES_BEFORE_PRESS = "zsl_frames_before_press"
         private const val RAW_ISO_FALLBACK_VALUE = 100
         // 旧格式，以后不再更新
         fun fromLegacyJson(json: String): MediaMetadata? {

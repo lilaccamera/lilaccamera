@@ -1821,6 +1821,7 @@
     <string name="photo_info_frames">Frames</string>
     <string name="photo_info_frames_stacked">%1$d, stacked</string>
     <string name="photo_info_frames_multiple_exposure">%1$d, multiple exposure</string>
+    <string name="photo_info_frames_zsl">%1$d frames, %2$d from before the press</string>
     <string name="photo_info_saved_with">Saved with this photo</string>
     <string name="photo_info_hdr">HDR · ratio %1$.1f×</string>
     <string name="photo_info_hdr_used">Ratio used: %1$.1f×</string>

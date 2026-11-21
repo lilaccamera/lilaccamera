@@ -485,13 +485,18 @@ internal fun ViewerInfoSheet(
                 InfoRow(stringResource(R.string.photo_info_brightness), "%.2f".format(brightness))
             }
             if (frames != null) {
+                val beforePress = own?.customProperties?.get(MediaMetadata.ZSL_FRAMES_BEFORE_PRESS)?.toIntOrNull()
                 InfoRow(
                     stringResource(R.string.photo_info_frames),
-                    stringResource(
-                        if (own?.captureMode == "multiple_exposure") R.string.photo_info_frames_multiple_exposure
-                        else R.string.photo_info_frames_stacked,
-                        frames,
-                    ),
+                    if (beforePress != null) {
+                        stringResource(R.string.photo_info_frames_zsl, frames, beforePress)
+                    } else {
+                        stringResource(
+                            if (own?.captureMode == "multiple_exposure") R.string.photo_info_frames_multiple_exposure
+                            else R.string.photo_info_frames_stacked,
+                            frames,
+                        )
+                    },
                 )
             }
             own?.customProperties?.let { props ->

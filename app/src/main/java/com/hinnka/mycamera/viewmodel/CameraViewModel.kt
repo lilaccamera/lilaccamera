@@ -224,6 +224,9 @@ private fun rawProcessingMetadataProperties(
 ): Map<String, String> =
     RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
 
+private fun withZslFrames(properties: Map<String, String>, framesBeforePress: Int): Map<String, String> =
+    if (framesBeforePress > 0) properties + (MediaMetadata.ZSL_FRAMES_BEFORE_PRESS to framesBeforePress.toString()) else properties
+
 private data class PresetMatchSnapshot(
     val lutId: String?,
     val colorRecipe: ColorRecipeParams,
@@ -2997,6 +3000,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         chromaNoiseReductionValue: Float = 0f,
         captureMode: String? = null,
         multipleExposureFrameCount: Int? = null,
+        zslFramesBeforePress: Int = 0,
         baselineTarget: BaselineColorCorrectionTarget? = null,
         settings: CaptureSettingsSnapshot = snapshotCaptureSettings(),
     ): MediaMetadata {
@@ -3053,7 +3057,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ?: HncsFilmCurveMode.Standard,
             rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
             rawAutoExposure = effectiveRawAutoExposure,
-            customProperties = rawProcessingMetadataProperties(userPrefs),
+            customProperties = withZslFrames(rawProcessingMetadataProperties(userPrefs), zslFramesBeforePress),
             rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
             rawShadowsAdjustment = userPrefs?.rawShadowsAdjustment ?: 0f,
             rawBlackPointCorrection = userPrefs?.rawBlackPointCorrection ?: 0f,
@@ -3834,6 +3838,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 zeroEvFrameCount = photo.frames.size - 2,
                 expectedFrameCount = photo.frames.size,
                 referenceTimestampNs = photo.referenceTimestampNs,
+                zslFramesBeforePress = photo.zslFramesBeforePress,
                 captureInfo = captureInfo,
                 characteristics = characteristics,
                 captureResult = captureResult,
@@ -3938,6 +3943,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                 rawMaxMode = rawMaxMode,
                 capturePortraitMask = settings.portraitMask,
+                zslFramesBeforePress = photo.zslFramesBeforePress,
                 settings = settings,
             )
         } else {
@@ -6542,6 +6548,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         rawMaxHdrFusionEnabled: Boolean,
         rawMaxMode: MgcRawMaxMode,
         capturePortraitMask: PortraitMaskSnapshot?,
+        zslFramesBeforePress: Int,
         settings: CaptureSettingsSnapshot,
     ) {
         try {
@@ -6662,9 +6669,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     ?: HncsFilmCurveMode.Standard,
                 rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
                 rawAutoExposure = effectiveRawAutoExposure,
-                customProperties = RawCaptureExposureCompensationMetadata.write(
-                    rawProcessingMetadataProperties(userPrefs),
-                    captureExposureCompensationEv,
+                customProperties = withZslFrames(
+                    RawCaptureExposureCompensationMetadata.write(
+                        rawProcessingMetadataProperties(userPrefs),
+                        captureExposureCompensationEv,
+                    ),
+                    zslFramesBeforePress,
                 ),
                 rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
                 rawShadowsAdjustment = userPrefs?.rawShadowsAdjustment ?: 0f,
@@ -6785,6 +6795,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         zeroEvFrameCount: Int,
         expectedFrameCount: Int,
         referenceTimestampNs: Long?,
+        zslFramesBeforePress: Int,
         captureInfo: CaptureInfo,
         characteristics: CameraCharacteristics?,
         captureResult: CaptureResult?,
@@ -6816,6 +6827,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 chromaNoiseReductionValue = chromaNoiseReductionValue,
                 captureMode = captureMode,
                 multipleExposureFrameCount = expectedFrameCount,
+                zslFramesBeforePress = zslFramesBeforePress,
                 settings = settings,
             )
 
