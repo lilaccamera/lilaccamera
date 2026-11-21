@@ -224,6 +224,9 @@ private fun rawProcessingMetadataProperties(
 ): Map<String, String> =
     RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
 
+private fun withZslFrames(properties: Map<String, String>, framesBeforePress: Int): Map<String, String> =
+    if (framesBeforePress > 0) properties + (MediaMetadata.ZSL_FRAMES_BEFORE_PRESS to framesBeforePress.toString()) else properties
+
 private data class PresetMatchSnapshot(
     val lutId: String?,
     val colorRecipe: ColorRecipeParams,
@@ -2028,6 +2031,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         syncPreference({ it.applyUltraHDR }, cameraController::setApplyUltraHDR)
         syncPreference({ it.useP010 }, cameraController::setUseP010)
+        syncPreference({ it.zeroShutterLag }, cameraController::setZeroShutterLag)
         syncPreference({ it.useP3ColorSpace }, cameraController::setUseP3ColorSpace)
         syncPreference({ it.videoAudioInputId }, cameraController::setVideoAudioInputId)
         syncPreference({ it.videoTorchEnabled }, cameraController::setVideoTorchEnabled)
@@ -2740,6 +2744,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.setNightFast(prefs.nightFast)
         cameraController.setNightFrameCount(prefs.nightFrameCount)
         cameraController.setUseP010(prefs.useP010)
+        cameraController.setZeroShutterLag(prefs.zeroShutterLag)
         cameraController.setUseP3ColorSpace(prefs.useP3ColorSpace)
         cameraController.setPhotoPreviewStabilizationEnabled(prefs.photoPreviewStabilizationEnabled)
         cameraController.setUseLivePhoto(shouldEnableLivePhoto(prefs))
@@ -2995,6 +3000,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         chromaNoiseReductionValue: Float = 0f,
         captureMode: String? = null,
         multipleExposureFrameCount: Int? = null,
+        zslFramesBeforePress: Int = 0,
         baselineTarget: BaselineColorCorrectionTarget? = null,
         settings: CaptureSettingsSnapshot = snapshotCaptureSettings(),
     ): MediaMetadata {
@@ -3051,7 +3057,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ?: HncsFilmCurveMode.Standard,
             rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
             rawAutoExposure = effectiveRawAutoExposure,
-            customProperties = rawProcessingMetadataProperties(userPrefs),
+            customProperties = withZslFrames(rawProcessingMetadataProperties(userPrefs), zslFramesBeforePress),
             rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
             rawShadowsAdjustment = userPrefs?.rawShadowsAdjustment ?: 0f,
             rawBlackPointCorrection = userPrefs?.rawBlackPointCorrection ?: 0f,
@@ -3815,9 +3821,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun processCapturedFrames(photo: CapturedPhoto, settings: CaptureSettingsSnapshot) {
         val first = photo.frames.first()
-        val captureInfo = first.captureInfo
-        val characteristics = first.characteristics
-        val captureResult = first.captureResult
+        // A stream shot's first frame is its oldest ring frame; the press frame's settings describe the photo and
+        // pick the final denoise strength.
+        val meta = photo.referenceTimestampNs?.let { ts ->
+            photo.frames.firstOrNull { (it.frameMetadata?.sensorTimestampNs ?: it.image.timestamp) == ts }
+        } ?: first
+        val captureInfo = meta.captureInfo
+        val characteristics = meta.characteristics
+        val captureResult = meta.captureResult
         if (settings.multipleExposure) {
             handleMultipleExposureFrameCaptured(first.image, captureInfo, settings)
         } else if (photo.state.hdrBracketCapturing) {
@@ -3826,6 +3837,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 captureResults = photo.frames.map { it.captureResult },
                 zeroEvFrameCount = photo.frames.size - 2,
                 expectedFrameCount = photo.frames.size,
+                referenceTimestampNs = photo.referenceTimestampNs,
+                zslFramesBeforePress = photo.zslFramesBeforePress,
                 captureInfo = captureInfo,
                 characteristics = characteristics,
                 captureResult = captureResult,
@@ -3861,8 +3874,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // Geometry is planned by the Radiance stacker's coarse temporal-flow graph.
             // Running a second exhaustive RAW proxy registration here blocks the
             // post-capture path on CPU and duplicates the GLES registration work.
-            // YUV stacks merge onto their first frame, so move the steadiest one there.
-            val gyroReferenceIndex = if (isRawStack) 0 else steadiestGyroReferenceIndex(normalFrames)
+            // YUV stacks merge onto their first frame, so move the steadiest one there; a stream shot's press frame
+            // goes there instead, unless gyro shows one of the two frames just before it is clearly steadier.
+            // When the planner dropped the press frame, the newest normal frame at or before it stands in.
+            var pressFallback = false
+            val pressIndex = photo.referenceTimestampNs?.let { ts ->
+                normalFrames.indexOfFirst { it.frame.sensorTimestampNs == ts }.takeIf { it >= 0 }
+                    ?: normalFrames.indexOfLast { it.frame.sensorTimestampNs <= ts }.takeIf { it >= 0 }
+                        ?.also { pressFallback = true }
+                    ?: 0.also { pressFallback = true }
+            }
+            val pressCandidates = pressIndex?.let { listOf(it, it - 1, it - 2).filter { i -> i >= 0 } }.orEmpty()
+            val pressScores = pressCandidates.map { gyroShakeScore(normalFrames[it].frame.gyroWindow) }
+            // A press frame without gyro coverage stays the reference.
+            val pressReferenceIndex = pressCandidates.getOrNull(
+                if (pressScores.firstOrNull() == null) 0
+                else steadiestGyroScoreIndex(pressScores, GYRO_REFERENCE_MIN_GAIN, pressCandidates.size),
+            )
+            val gyroReferenceIndex = when {
+                pressReferenceIndex != null -> pressReferenceIndex
+                isRawStack -> 0
+                else -> steadiestGyroReferenceIndex(normalFrames)
+            }
             val orderedNormalFrames = if (gyroReferenceIndex > 0) {
                 listOf(normalFrames[gyroReferenceIndex]) +
                     normalFrames.filterIndexed { index, _ -> index != gyroReferenceIndex }
@@ -3881,6 +3914,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             val referencePlanLog = when {
+                pressReferenceIndex != null -> "${if (pressFallback) "press frame dropped, nearest earlier" else "press"}" +
+                    "${if (pressReferenceIndex != pressIndex) "+gyro" else ""}, " +
+                    "reference=$pressReferenceIndex (scores ${pressScores.joinToString("/") {
+                        it?.let { s -> "%.2e".format(s) } ?: "-"
+                    }}), "
                 isRawStack -> "deferred_mgc_gles, reference=pending, "
                 gyroReferenceIndex > 0 -> "gyro, reference=$gyroReferenceIndex, "
                 else -> "chronological, reference=0, "
@@ -3922,6 +3960,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                 rawMaxMode = rawMaxMode,
                 capturePortraitMask = settings.portraitMask,
+                zslFramesBeforePress = photo.zslFramesBeforePress,
                 settings = settings,
             )
         } else {
@@ -6526,6 +6565,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         rawMaxHdrFusionEnabled: Boolean,
         rawMaxMode: MgcRawMaxMode,
         capturePortraitMask: PortraitMaskSnapshot?,
+        zslFramesBeforePress: Int,
         settings: CaptureSettingsSnapshot,
     ) {
         try {
@@ -6646,9 +6686,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     ?: HncsFilmCurveMode.Standard,
                 rawExposureCompensation = userPrefs?.rawExposureCompensation ?: 0f,
                 rawAutoExposure = effectiveRawAutoExposure,
-                customProperties = RawCaptureExposureCompensationMetadata.write(
-                    rawProcessingMetadataProperties(userPrefs),
-                    captureExposureCompensationEv,
+                customProperties = withZslFrames(
+                    RawCaptureExposureCompensationMetadata.write(
+                        rawProcessingMetadataProperties(userPrefs),
+                        captureExposureCompensationEv,
+                    ),
+                    zslFramesBeforePress,
                 ),
                 rawHighlightsAdjustment = userPrefs?.rawHighlightsAdjustment ?: 0f,
                 rawShadowsAdjustment = userPrefs?.rawShadowsAdjustment ?: 0f,
@@ -6768,12 +6811,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         captureResults: List<CaptureResult?>,
         zeroEvFrameCount: Int,
         expectedFrameCount: Int,
+        referenceTimestampNs: Long?,
+        zslFramesBeforePress: Int,
         captureInfo: CaptureInfo,
         characteristics: CameraCharacteristics?,
         captureResult: CaptureResult?,
         settings: CaptureSettingsSnapshot,
     ) {
-        val orderedFrames = orderHdrBracketFramesByTimestamp(images, captureResults)
+        val orderedFrames = orderHdrBracketFramesByTimestamp(images, captureResults, referenceTimestampNs)
         val orderedImages = orderedFrames.images
         val orderedCaptureResults = orderedFrames.captureResults
         var imagesHandedToGallery = false
@@ -6799,6 +6844,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 chromaNoiseReductionValue = chromaNoiseReductionValue,
                 captureMode = captureMode,
                 multipleExposureFrameCount = expectedFrameCount,
+                zslFramesBeforePress = zslFramesBeforePress,
                 settings = settings,
             )
 
@@ -6871,7 +6917,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun orderHdrBracketFramesByTimestamp(
         images: List<SafeImage>,
-        captureResults: List<CaptureResult?>
+        captureResults: List<CaptureResult?>,
+        referenceTimestampNs: Long?,
     ): HdrBracketFrameOrder {
         val frames = images.mapIndexed { index, image ->
             val result = captureResults.getOrNull(index)
@@ -6882,10 +6929,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 timestamp = result?.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp
             )
         }
-        val sortedFrames = frames.sortedWith(
+        val chronologicalFrames = frames.sortedWith(
             compareBy<HdrBracketFrame> { it.timestamp }
                 .thenBy { it.originalIndex }
         )
+        // Stream 0 EV frames precede the press; starting at the press frame makes it the reference and keeps the
+        // long and short frames right after it, where they are without stream frames.
+        val pressIndex = referenceTimestampNs
+            ?.let { ts -> chronologicalFrames.indexOfFirst { it.timestamp == ts } }
+            ?.takeIf { it > 0 } ?: 0
+        val sortedFrames = chronologicalFrames.drop(pressIndex) + chronologicalFrames.take(pressIndex)
         val sortedOrder = sortedFrames.map { it.originalIndex }
         val originalOrder = frames.map { it.originalIndex }
         if (sortedOrder != originalOrder) {

@@ -21,6 +21,17 @@ class BurstGyroRecorder(context: Context) {
     @Volatile
     private var recording = false
 
+    // A shot, the viewfinder session and the frame ring each hold the sensor; it runs while any does.
+    // Guarded by holdLock.
+    private val holdLock = Any()
+    private var shotHold = false
+    private var sessionHold = false
+    private var ringHold = false
+
+    // Without a shot hold, samples older than KEEP_NS before the newest one are dropped.
+    @Volatile
+    private var trimOld = false
+
     private val listener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (!recording || event.values.size < 3) return
@@ -33,6 +44,11 @@ class BurstGyroRecorder(context: Context) {
             )
             synchronized(lock) {
                 while (samples.size >= MAX_SAMPLES) samples.removeFirst()
+                if (trimOld) {
+                    while (samples.isNotEmpty() && samples.first().timestampNs < sample.timestampNs - KEEP_NS) {
+                        samples.removeFirst()
+                    }
+                }
                 samples.addLast(sample)
             }
         }
@@ -40,7 +56,51 @@ class BurstGyroRecorder(context: Context) {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
-    fun start(handler: Handler?): Boolean {
+    /** Holds the sensor for a shot; samples taken before it stay when the ring already runs it. */
+    fun start(handler: Handler?): Boolean = synchronized(holdLock) {
+        shotHold = true
+        applyHolds(handler)
+    }
+
+    fun stop() = synchronized(holdLock) {
+        shotHold = false
+        applyHolds(null)
+        Unit
+    }
+
+    /** Holds the sensor while the viewfinder runs, so a shot can read how steady the phone was before it. */
+    fun startSession(handler: Handler?): Boolean = synchronized(holdLock) {
+        sessionHold = true
+        applyHolds(handler)
+    }
+
+    fun stopSession() = synchronized(holdLock) {
+        sessionHold = false
+        applyHolds(null)
+        Unit
+    }
+
+    /** Holds the sensor for the frame ring, so frames taken before the press have gyro samples. */
+    fun startContinuous(handler: Handler?): Boolean = synchronized(holdLock) {
+        ringHold = true
+        applyHolds(handler)
+    }
+
+    fun stopContinuous() = synchronized(holdLock) {
+        ringHold = false
+        applyHolds(null)
+        Unit
+    }
+
+    private fun applyHolds(handler: Handler?): Boolean {
+        trimOld = !shotHold
+        if (!shotHold && !sessionHold && !ringHold) {
+            if (recording) {
+                recording = false
+                sensorManager.unregisterListener(listener)
+            }
+            return false
+        }
         if (recording) return true
         val gyro = sensor ?: run {
             PLog.w(TAG, "Burst Gyro unavailable")
@@ -55,12 +115,6 @@ class BurstGyroRecorder(context: Context) {
         )
         if (!recording) PLog.w(TAG, "Failed to register burst Gyro listener")
         return recording
-    }
-
-    fun stop() {
-        if (!recording) return
-        recording = false
-        sensorManager.unregisterListener(listener)
     }
 
     fun exposureWindow(startTimestampNs: Long, exposureTimeNs: Long): GyroExposureWindow {
@@ -104,7 +158,12 @@ class BurstGyroRecorder(context: Context) {
     }
 
     fun release() {
-        stop()
+        synchronized(holdLock) {
+            shotHold = false
+            sessionHold = false
+            ringHold = false
+            applyHolds(null)
+        }
         synchronized(lock) { samples.clear() }
     }
 
@@ -117,5 +176,6 @@ class BurstGyroRecorder(context: Context) {
         const val MAX_SAMPLES = 8_192
         const val WINDOW_GUARD_NS = 2_000_000L
         const val MIN_RECENT_SAMPLES = 20
+        const val KEEP_NS = 3_000_000_000L
     }
 }

@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.camera
 
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.ColorSpace
 import android.graphics.ImageFormat
@@ -126,6 +127,24 @@ class Camera2Controller(private val context: Context) {
         // lilac (XZ1 Compact) raw19 shim: a failed RAW capture breaks RAW for every app until the camera is reopened.
         private val IS_LILAC = DeviceQuirks.isLilac
         private const val CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS = 10_000L
+        private const val ZSL_STREAM_IMAGE_TIMEOUT_MS = 500L
+        private const val ZSL_STREAM_TIMESTAMPS_KEPT = 32
+        // Stream images waiting for their result; they hold reader buffers beside the ring.
+        private const val ZSL_PENDING_STREAM_IMAGES_MAX = 4
+        private const val ZSL_LOG_INTERVAL_MS = 1_000L
+        private const val ZSL_PRESS_WINDOW_NS = 1_500_000_000L
+        private const val ZSL_EXPOSURE_TOLERANCE = 0.05
+        private const val ZSL_AFTER_FRAMES_TIMEOUT_MS = 1_000L
+        private const val ZSL_AFTER_FRAME_TIMEOUT_MS = 300L
+        private const val ZSL_AFTER_REJECTIONS_MAX = 3
+
+        @Volatile
+        private var current: java.lang.ref.WeakReference<Camera2Controller>? = null
+
+        /** Memory pressure from the application: empties the frame ring of the live controller. */
+        fun onTrimMemory(level: Int) {
+            current?.get()?.trimZslRing(level)
+        }
         private const val BURST_CAPTURE_BATCH_SIZE = 8
 
         // 拍照状态机常量
@@ -480,6 +499,7 @@ class Camera2Controller(private val context: Context) {
     private var slowMotionDebugReceiver: android.content.BroadcastReceiver? = null
 
     init {
+        current = java.lang.ref.WeakReference(this)
         if (BuildConfig.DEBUG && DeviceQuirks.isLilac) registerSlowMotionDebugReceiver()
         realtimeStabilizationCoordinator.onEnhancedStabilizationUnavailable = {
             handleEnhancedStabilizationUnavailable(
@@ -537,13 +557,33 @@ class Camera2Controller(private val context: Context) {
     private val openImagesCount = AtomicInteger(0)
     private var imageReaderMaxImages = CAPTURE_READER_MAX_IMAGES
 
+    // The newest viewfinder frames from the capture reader; null while ZSL is inactive.
+    @Volatile
+    private var zslRing: ZslRing? = null
+    // Timestamps of repeating-request frames from onCaptureStarted, with their result once it completes.
+    private val zslStreamResults = LinkedHashMap<Long, TotalCaptureResult?>()
+    private val pendingStreamImages = ConcurrentHashMap<Long, SafeImage>()
+    private var zslLastLogMs = 0L
+    private var zslBudgetMb = 0
+    // The stream shot taking the next matching stream frames; owned by cameraHandler.
+    private var zslCollectingShot: PhotoCaptureContext? = null
+
+    /** The viewfinder feeds the frame ring: YUV Photo shots that a ring frame could stand in for. */
+    val zslActive: Boolean
+        get() {
+            val s = _state.value
+            return s.zeroShutterLag && s.captureMode == CaptureMode.PHOTO && !s.useRaw && !s.isNightMode &&
+                !s.useMultipleExposure && !s.useLivePhoto && s.flashMode == 0 && !frontStillJpegActive &&
+                imageReader?.imageFormat == ImageFormat.YUV_420_888
+        }
+
     // Owned by cameraHandler. Acquired images are counted atomically until their
     // processing owner closes them; reservations cover buffers still in the HAL.
     private class PhotoCaptureContext(
         val id: Long,
         var state: CameraState,
         val reader: ImageReader,
-        val expectedFrames: Int,
+        var expectedFrames: Int,
         val characteristics: CameraCharacteristics?,
         val physicalCameraId: String?,
         val continuousBurst: Boolean = false,
@@ -566,6 +606,15 @@ class Camera2Controller(private val context: Context) {
         val acquiredTimestamps = mutableSetOf<Long>()
         val frames = sortedMapOf<Long, CapturedPhotoFrame>()
         var companionJpegTaken = false
+        // Stream shots take their frames from the viewfinder stream instead of capture requests.
+        var fromStream = false
+        var zslFramesBeforePress = 0
+        // The newest pre-press frame: the press moment, which the stack merges onto.
+        var zslPressTimestampNs: Long? = null
+        var zslAfterRejections = 0
+        var zslAccept: ((ZslFrame) -> Boolean)? = null
+        // The viewfinder's AE and AWB locks before the shot, given back once it ends.
+        var zslLocksBefore: Pair<Boolean?, Boolean?>? = null
     }
 
     private var nextPhotoCaptureId = 0L
@@ -725,9 +774,10 @@ class Camera2Controller(private val context: Context) {
         continuousBurst: Boolean = false,
     ): PhotoCaptureContext? {
         val frameCount = if (continuousBurst) BURST_CAPTURE_BATCH_SIZE else captureImageRequestCount(state, reader)
-        val occupied = openImagesCount.get() + reservedImageCount()
-        if (occupied + frameCount > CAPTURE_READER_MAX_IMAGES) {
-            PLog.w(TAG, "Capture rejected: occupied=$occupied requested=$frameCount capacity=$CAPTURE_READER_MAX_IMAGES")
+        val occupied = shotImagesOccupied()
+        val capacity = CAPTURE_READER_MAX_IMAGES - zslReservedImages()
+        if (occupied + frameCount > capacity) {
+            PLog.w(TAG, "Capture rejected: occupied=$occupied requested=$frameCount capacity=$capacity")
             showCaptureBusyMessage()
             return null
         }
@@ -814,6 +864,7 @@ class Camera2Controller(private val context: Context) {
         PLog.e(TAG, "Capture failed: id=${shot.id} reason=$reason")
         if (!shot.continuousBurst) onPhotoCaptureFailed?.invoke(shot.id)
         settleFailedPhotoCapture(shot)
+        if (zslCollectingShot === shot) endZslCollection(shot, successful = false)
         if (drainQueue) deliverNextPhotoCaptureIfReady()
     }
 
@@ -951,7 +1002,7 @@ class Camera2Controller(private val context: Context) {
         photoCaptures.remove(shot.id)
         shot.timestamps.forEach { photoCaptureByTimestamp.remove(it) }
         if (shot.continuousBurst) return
-        val photo = CapturedPhoto(shot.id, shot.state, shot.frames.values.toList())
+        val photo = CapturedPhoto(shot.id, shot.state, shot.frames.values.toList(), shot.zslPressTimestampNs, shot.zslFramesBeforePress)
         shot.frames.clear()
         val callback = onPhotoCaptureReady
         if (callback == null) {
@@ -986,8 +1037,9 @@ class Camera2Controller(private val context: Context) {
         requests: List<CaptureRequest>,
         baseExposureResult: CaptureResult? = lastCaptureResult,
     ) {
-        check(requests.size == shot.expectedFrames) {
-            "Capture ${shot.id} reserved ${shot.expectedFrames} frames but built ${requests.size} requests"
+        check(requests.size == shot.expectedFrames - shot.zslFramesBeforePress) {
+            "Capture ${shot.id} reserved ${shot.expectedFrames} frames with ${shot.zslFramesBeforePress} from the ring " +
+                "but built ${requests.size} requests"
         }
         shot.livePhotoStartTimestampUs = livePhotoVideoStartTimestampUs
         val captureSurface = shot.reader.surface
@@ -1182,10 +1234,338 @@ class Camera2Controller(private val context: Context) {
         }, stallTimeoutMs)
     }
 
+    private fun startZslRing(reader: ImageReader) {
+        retireZslRing("ring replaced")
+        val budgetMb = (if (BuildConfig.DEBUG) SystemPropertiesUtil.get("debug.lilac.zsl.budget_mb")?.trim()?.toIntOrNull() else null)
+            ?.takeIf { it > 0 } ?: ZslRing.DEFAULT_BUDGET_MB
+        val ring = ZslRing(ZslRing.capacityFor(reader.width, reader.height, budgetMb))
+        zslBudgetMb = budgetMb
+        zslRing = ring
+        burstGyroRecorder.startContinuous(cameraHandler)
+        PLog.d(TAG, "zsl ring created: capacity=${ring.capacity} " +
+            "frameBytes=${reader.width.toLong() * reader.height * 3 / 2} budgetMb=$budgetMb")
+        updateCaptureBusy()
+    }
+
+    /** Closes every ring and pending stream frame; stream frames still in flight are closed on arrival. */
+    private fun retireZslRing(reason: String) {
+        val ring = zslRing
+        zslRing = null
+        ring?.clear()
+        burstGyroRecorder.stopContinuous()
+        pendingStreamImages.keys.toList().forEach { pendingStreamImages.remove(it)?.close() }
+        // zslStreamResults stays: images of frames already started still arrive and must be told apart to be closed.
+        if (ring != null) {
+            PLog.d(TAG, "zsl ring cleared: $reason, open=${openImagesCount.get()}")
+            updateCaptureBusy()
+        }
+    }
+
+    private fun trimZslRing(level: Int) {
+        if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
+        val ring = zslRing ?: return
+        ring.clear()
+        PLog.d(TAG, "zsl ring cleared: trim memory level $level, open=${openImagesCount.get()}")
+    }
+
+    /** Points the viewfinder's repeating [builder] at the capture reader, or away from it. */
+    private fun applyZslStream(builder: CaptureRequest.Builder, feed: Boolean) {
+        val surface = imageReader?.surface ?: return
+        if (feed) {
+            builder.addTarget(surface)
+            builder.setTag(ZslStreamTag)
+        } else {
+            builder.removeTarget(surface)
+            builder.setTag(null)
+        }
+    }
+
+    /** Starts or retires the ring after a setting changed whether the viewfinder may feed it. */
+    private fun syncZslStream(reason: String) {
+        val handler = cameraHandler ?: return
+        if (Looper.myLooper() != handler.looper) {
+            handler.post { syncZslStream(reason) }
+            return
+        }
+        // Without a session, session creation owns the ring; onSessionConfigured syncs again.
+        if (captureSession == null) return
+        val builder = previewRequestBuilder ?: return
+        val reader = imageReader ?: return
+        val feed = zslActive
+        if (feed == (zslRing != null)) return
+        if (feed) startZslRing(reader) else retireZslRing(reason)
+        applyZslStream(builder, feed)
+        applyStillPostProcessingSettings(builder, _state.value, isCapture = false)
+        updatePreview()
+    }
+
+    private fun onZslStreamStarted(timestamp: Long) {
+        synchronized(zslStreamResults) {
+            zslStreamResults[timestamp] = null
+            while (zslStreamResults.size > ZSL_STREAM_TIMESTAMPS_KEPT) zslStreamResults.remove(zslStreamResults.keys.first())
+        }
+        // An image that came before its onCaptureStarted waits in pendingImages as a frame of no known request.
+        pendingImages.remove(timestamp)?.let(::routeZslStreamImage)
+    }
+
+    private fun onZslStreamCompleted(result: TotalCaptureResult) {
+        val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val image = pendingStreamImages.remove(timestamp)
+        synchronized(zslStreamResults) {
+            if (image != null) zslStreamResults.remove(timestamp)
+            else if (zslStreamResults.containsKey(timestamp)) zslStreamResults[timestamp] = result
+        }
+        image?.let { offerZslFrame(it, result) }
+    }
+
+    /** False when [image] is not a viewfinder stream frame. */
+    private fun routeZslStreamImage(image: SafeImage): Boolean {
+        val timestamp = image.timestamp
+        val result = synchronized(zslStreamResults) {
+            if (!zslStreamResults.containsKey(timestamp)) return false
+            zslStreamResults[timestamp]?.also { zslStreamResults.remove(timestamp) }
+        }
+        if (result != null) {
+            offerZslFrame(image, result)
+            return true
+        }
+        pendingStreamImages.put(timestamp, image)?.close()
+        while (pendingStreamImages.size > ZSL_PENDING_STREAM_IMAGES_MAX) {
+            pendingStreamImages.keys.minOrNull()?.let { pendingStreamImages.remove(it)?.close() }
+        }
+        val handler = cameraHandler
+        // A retirement on another thread may have emptied the pending images just before this one went in.
+        if (zslRing == null || handler == null) {
+            if (pendingStreamImages.remove(timestamp, image)) image.close()
+        } else {
+            handler.postDelayed({
+                if (pendingStreamImages.remove(timestamp, image)) image.close()
+            }, ZSL_STREAM_IMAGE_TIMEOUT_MS)
+        }
+        return true
+    }
+
+    private fun offerZslFrame(image: SafeImage, result: TotalCaptureResult) {
+        val ring = zslRing
+        if (ring == null) {
+            image.close()
+            return
+        }
+        val frame = ZslFrame(image, result, image.timestamp)
+        zslCollectingShot?.let { if (takeZslAfterFrame(it, frame)) return }
+        ring.offer(frame)
+        // A retirement on another thread may have emptied the ring just before this frame went in.
+        if (zslRing !== ring) ring.clear()
+        val now = SystemClock.elapsedRealtime()
+        if (now - zslLastLogMs >= ZSL_LOG_INTERVAL_MS) {
+            zslLastLogMs = now
+            PLog.d(TAG, "zsl ring held=${ring.size} open=${openImagesCount.get()}")
+        }
+    }
+
+    /** Whether a shot of [state] on [reader] may use ring frames: an AE-auto YUV shot taken without the torch. */
+    private fun zslEligible(state: CameraState, reader: ImageReader): Boolean =
+        // Front still requests carry a JPEG target that removes a dim-light pink cast; stream frames have none.
+        zslActive && reader === imageReader && state.isAutoExposure && !frontStillJpegActive && !shouldUseMultiFrameTorch(state)
+
+    /** Why a press of [state] on [reader] does not use the ring: null with the setting off or when the ring serves it. */
+    private fun zslSkipReason(state: CameraState, reader: ImageReader): String? = when {
+        !state.zeroShutterLag -> null
+        state.isNightMode -> "night"
+        state.flashMode != 0 -> "flash"
+        state.useLivePhoto -> "live photo"
+        state.useMultipleExposure -> "multiple exposure"
+        state.burstCapturing -> "continuous burst"
+        !state.isAutoExposure -> "manual exposure"
+        frontStillJpegActive -> "front still JPEG"
+        state.useRaw -> "raw"
+        shouldUseMultiFrameTorch(state) -> "torch"
+        state.captureMode != CaptureMode.PHOTO -> "not photo mode"
+        zslRing == null || !zslEligible(state, reader) -> "no ring"
+        else -> null
+    }
+
+    private fun logZslSkip(reason: String) = PLog.i(TAG, "zsl skipped: $reason")
+
+    /**
+     * Starts [shot] with the ring frames that match the press when it is a plain AE-auto stack, and collects any
+     * frames still missing from the stream. False leaves the shot to the capture-request path.
+     */
+    private fun startZslCapture(shot: PhotoCaptureContext, reader: ImageReader, reference: CaptureResult?): Boolean {
+        zslSkipReason(shot.state, reader)?.let { logZslSkip(it); return false }
+        val ring = zslRing ?: return false
+        // A JPGmax bracket takes its own ring frames and logs its own miss.
+        if (!zslEligible(shot.state, reader) || shouldUseJpgMaxHdrCapture(shot.state, false)) return false
+        val accept = reference?.let { zslFrameFilter(it) }
+        if (accept == null) {
+            logZslSkip("no matching frame")
+            return false
+        }
+        val frameCount = shot.expectedFrames
+        // Frames taken from the ring become the shot's, so they must fit beside the other shots' buffers.
+        val room = CAPTURE_READER_MAX_IMAGES - zslReservedImages() - (shotImagesOccupied() - shot.reservedFrames)
+        val maxTake = if (frameCount == 1) 1 else minOf(room, MultiFrameConfig.MAX_FRAME_COUNT)
+        val taken = ring.takeNewest(maxTake, accept)
+        if (taken.isEmpty()) {
+            PLog.d(TAG, "zsl: no ring frame matches the press, capturing with requests")
+            logZslSkip("no matching frame")
+            return false
+        }
+        // Taken frames not yet handed to the shot; closed in the finally if anything throws.
+        val unhanded = taken.toMutableList()
+        val total = maxOf(frameCount, taken.size).coerceIn(1, MultiFrameConfig.MAX_FRAME_COUNT)
+        val after = total - taken.size
+        val builder = previewRequestBuilder
+        try {
+            shot.fromStream = true
+            shot.zslFramesBeforePress = taken.size
+            shot.zslPressTimestampNs = taken.last().timestampNs
+            shot.zslAccept = accept
+            shot.expectedFrames = total
+            shot.reservedFrames = after
+            shot.animationCaptureResult = taken.last().result
+            PLog.i(TAG, "zsl k=${taken.size} after=$after total=$total budgetMb=$zslBudgetMb")
+            updateCaptureBusy()
+            shot.zslLocksBefore = builder?.let { it.get(CaptureRequest.CONTROL_AE_LOCK) to it.get(CaptureRequest.CONTROL_AWB_LOCK) }
+            zslCollectingShot = shot
+            while (unhanded.isNotEmpty()) {
+                val frame = unhanded.removeAt(0)
+                if (shot.failed) {
+                    frame.image.close()
+                } else {
+                    shot.acquiredTimestamps.add(frame.timestampNs)
+                    processAndTriggerCapture(frame.image, frame.result, shot)
+                }
+            }
+        } finally {
+            unhanded.forEach { it.image.close() }
+        }
+        if (shot.failed) return true
+        if (after == 0) {
+            endZslCollection(shot, successful = true)
+            return true
+        }
+        val characteristics = getActiveOpenCameraCharacteristics()
+        builder?.apply {
+            if (characteristics?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                set(CaptureRequest.CONTROL_AE_LOCK, true)
+            }
+            if (characteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }
+        }
+        updatePreview()
+        // The stream can stop feeding the reader mid-shot (a setting change retires the ring), or never match again.
+        val timeout = Runnable {
+            shot.timeout = null
+            stackZslFramesHeld(shot, "timed out")
+        }
+        shot.timeout = timeout
+        cameraHandler?.postDelayed(timeout, ZSL_AFTER_FRAMES_TIMEOUT_MS + after * ZSL_AFTER_FRAME_TIMEOUT_MS)
+        return true
+    }
+
+    /** Hands a stream [frame] to the collecting [shot]; false when the frame stays with the ring. */
+    private fun takeZslAfterFrame(shot: PhotoCaptureContext, frame: ZslFrame): Boolean {
+        if (shot.failed || shot.frames.size >= shot.expectedFrames) return false
+        if (shot.zslAccept?.invoke(frame) != true) {
+            // AE may have locked away from the press; waiting would only reach the timeout.
+            if (++shot.zslAfterRejections >= ZSL_AFTER_REJECTIONS_MAX) stackZslFramesHeld(shot, "rejected $ZSL_AFTER_REJECTIONS_MAX frames in a row")
+            return false
+        }
+        shot.zslAfterRejections = 0
+        accountAcquiredPhotoImage(shot, frame.timestampNs)
+        processAndTriggerCapture(frame.image, frame.result, shot)
+        if (!shot.failed && shot.frames.size == shot.expectedFrames) endZslCollection(shot, successful = true)
+        return true
+    }
+
+    /** Ends a stream shot that is still missing frames with the frames it holds. */
+    private fun stackZslFramesHeld(shot: PhotoCaptureContext, why: String) {
+        if (zslCollectingShot !== shot) return
+        PLog.w(TAG, "zsl: after-frames $why: got ${shot.frames.size - shot.zslFramesBeforePress} of " +
+            "${shot.expectedFrames - shot.zslFramesBeforePress}; stacking ${shot.frames.size}")
+        shot.expectedFrames = shot.frames.size
+        shot.reservedFrames = 0
+        endZslCollection(shot, successful = true)
+    }
+
+    /** Ends a stream shot as the end of a capture sequence would, then gives the viewfinder back its locks. */
+    private fun endZslCollection(shot: PhotoCaptureContext, successful: Boolean) {
+        if (zslCollectingShot !== shot) return
+        zslCollectingShot = null
+        shot.timeout?.let { cameraHandler?.removeCallbacks(it) }
+        shot.timeout = null
+        finishPhotoCaptureSequence(shot, successful)
+        // The preview reset after a shot clears AE lock, which would drop a half-press hold; one released
+        // during the shot stays released.
+        val builder = previewRequestBuilder ?: return
+        val (aeLock, awbLock) = shot.zslLocksBefore ?: return
+        aeLock?.let { builder.set(CaptureRequest.CONTROL_AE_LOCK, it && shutterKeyHold) }
+        awbLock?.let { builder.set(CaptureRequest.CONTROL_AWB_LOCK, it) }
+        updatePreview()
+    }
+
+    /**
+     * Keeps stream frames that match the newest viewfinder result at the press: exposure time x ISO within 5 %,
+     * within 1.5 s, not mid AF sweep, and with the same crop, zoom and physical camera.
+     */
+    private fun zslFrameFilter(reference: CaptureResult): ((ZslFrame) -> Boolean)? {
+        val pressNs = reference.get(CaptureResult.SENSOR_TIMESTAMP) ?: return null
+        val pressExposure = zslExposureProduct(reference)
+        var noExposureLogged = false
+        return accept@{ frame ->
+            if (frame.result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: AF scanning")
+                return@accept false
+            }
+            if (abs(frame.timestampNs - pressNs) > ZSL_PRESS_WINDOW_NS) {
+                PLog.d(TAG, "zsl reject: frame ${frame.timestampNs} vs press $pressNs, more than 1.5 s apart")
+                return@accept false
+            }
+            // A key either result lacks counts as a match.
+            ZSL_FIELD_OF_VIEW_KEYS.firstOrNull { key ->
+                val frameValue = frame.result.get(key)
+                val pressValue = reference.get(key)
+                frameValue != null && pressValue != null && frameValue != pressValue
+            }?.let { key ->
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: ${key.name} differs from the press")
+                return@accept false
+            }
+            val exposure = zslExposureProduct(frame.result)
+            if (exposure == null || pressExposure == null) {
+                // lilac's front camera reports no exposure time or ISO
+                if (!noExposureLogged) {
+                    noExposureLogged = true
+                    PLog.d(TAG, "zsl: no exposure metadata, frames matched on time alone")
+                }
+                return@accept true
+            }
+            if (abs(exposure - pressExposure) > ZSL_EXPOSURE_TOLERANCE * pressExposure) {
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: exposure x ISO $exposure vs press $pressExposure")
+                return@accept false
+            }
+            true
+        }
+    }
+
+    private val ZSL_FIELD_OF_VIEW_KEYS = listOf(
+        CaptureResult.SCALER_CROP_REGION,
+        CaptureResult.CONTROL_ZOOM_RATIO,
+        CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID,
+    )
+
+    private fun zslExposureProduct(result: CaptureResult): Double? {
+        val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L } ?: return null
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 } ?: return null
+        return exposureNs.toDouble() * iso
+    }
+
     private fun trackImage(image: Image?): SafeImage? {
         if (image != null) {
             openImagesCount.getAndIncrement()
-            updateCaptureBusy()
+            // while the ring runs, the reader listener recomputes after routing, so stream frames do not flicker it
+            if (zslRing == null) updateCaptureBusy()
         }
         return image?.let { SafeImage(it, this) }
     }
@@ -1199,7 +1579,8 @@ class Camera2Controller(private val context: Context) {
     private fun stopShotSensors(closingCamera: Boolean = false) {
         // Bracketing reads the gyro at the press to size its long shutter, so it keeps running with the viewfinder.
         // shortcut: turning bracketing off leaves it on until the next shot or camera close; fine for a test switch.
-        if (closingCamera || !_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.stop()
+        burstGyroRecorder.stop()
+        if (closingCamera || !_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.stopSession()
         ambientLightReader.stop()
     }
 
@@ -1460,12 +1841,20 @@ class Camera2Controller(private val context: Context) {
         val open = openImagesCount.get()
         val rawBusy = IS_LILAC && isRawCaptureReader(reader) && open > 0
         val full = reader != null &&
-            open + reservedImageCount() + captureImageRequestCount(_state.value, reader) > CAPTURE_READER_MAX_IMAGES
+            shotImagesOccupied() + captureImageRequestCount(_state.value, reader) >
+            CAPTURE_READER_MAX_IMAGES - zslReservedImages()
         val busy = rawBusy || full
         _state.update { if (it.captureBusy == busy) it else it.copy(captureBusy = busy) }
     }
 
     private fun resolveImageReaderMaxImages(): Int = CAPTURE_READER_MAX_IMAGES
+
+    /** Reader buffers held or promised for shots; viewfinder stream frames are left out. */
+    private fun shotImagesOccupied(): Int =
+        (openImagesCount.get() - (zslRing?.size ?: 0) - pendingStreamImages.size).coerceAtLeast(0) + reservedImageCount()
+
+    /** Reader buffers kept for the viewfinder stream, so a shot always has room. */
+    private fun zslReservedImages(): Int = zslRing?.let { it.capacity + ZSL_PENDING_STREAM_IMAGES_MAX } ?: 0
 
     private fun captureImageRequestCount(state: CameraState, reader: ImageReader): Int = when {
         shouldUseJpgMaxHdrCapture(state, isRawCaptureReader(reader)) && !shouldUseMultiFrameTorch(state) ->
@@ -1491,6 +1880,10 @@ class Camera2Controller(private val context: Context) {
             frameNumber: Long
         ) {
             super.onCaptureStarted(session, request, timestamp, frameNumber)
+            if (request.tag === ZslStreamTag) {
+                onZslStreamStarted(timestamp)
+                return
+            }
             val tag = request.tag as? StillFlashRequestTag ?: return
             val pending = stillFlashPrecapture ?: return
             if (tag.generation == pending.generation && tag.phase == pending.phase && tag.isTrigger) {
@@ -1532,6 +1925,7 @@ class Camera2Controller(private val context: Context) {
             result: TotalCaptureResult
         ) {
             super.onCaptureCompleted(session, request, result)
+            if (request.tag === ZslStreamTag) onZslStreamCompleted(result)
             if (session === captureSession && _state.value.captureMode == CaptureMode.VIDEO) updateSlowMotionDark(result)
 
             if (session === captureSession && _state.value.previewFirstFrameTimestampNs == null) {
@@ -2544,6 +2938,8 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun clearCameraSessionState(reason: String, closeImageReader: Boolean = true) {
+        // The shot is failed below; its locks go with the session's request builder.
+        zslCollectingShot = null
         burstCapturing = false
         _state.update { it.copy(burstCapturing = false) }
         photoCaptures.values.toList().forEach {
@@ -2553,6 +2949,7 @@ class Camera2Controller(private val context: Context) {
         activePhotoCapture = null
         runFocusReleasesAfterCapture()
         pendingContinuousBurstCapture = null
+        retireZslRing("session cleared: $reason")
         pendingImages.values.toList().forEach(SafeImage::close)
         pendingImages.clear()
         pendingResults.clear()
@@ -3417,8 +3814,10 @@ class Camera2Controller(private val context: Context) {
                         try {
                             while (canAcquireImage("Too many open images")) {
                                 val image = trackImage(reader.acquireNextImage()) ?: break
-                                processOrBufferImageForCaptureResult(image)
+                                if (!routeZslStreamImage(image)) processOrBufferImageForCaptureResult(image)
                             }
+                            // trackImage counted the stream frames as shot images before they were routed
+                            if (zslRing != null) updateCaptureBusy()
                         } catch (e: Exception) {
                             PLog.e(TAG, "Error in onImageAvailable", e)
                             photoCaptures.values.filter { it.reader === reader }.toList()
@@ -3457,6 +3856,7 @@ class Camera2Controller(private val context: Context) {
                     captureFormat != ImageFormat.RAW_SENSOR && captureFormat != ImageFormat.RAW10
 
             } else {
+                retireZslRing("no capture reader")
                 safeCloseImageReader(imageReader)
                 imageReader = null
                 safeCloseImageReader(rawCompanionJpegReader)
@@ -3725,6 +4125,8 @@ class Camera2Controller(private val context: Context) {
         // createCaptureSession closes the previous session before onConfigured runs.
         // Stop exposing it while the replacement is being configured.
         invalidateCaptureSession(captureSession, "preview session replacement")
+        // A session still being configured has no captureSession to invalidate, so its ring is retired here.
+        retireZslRing("preview session replacement")
         val sonyMode = enteredSonyMode
         lastSonySessionMode = sonyMode.takeIf { captureMode == CaptureMode.VIDEO && surface != null && slowMotionSpec == null }
         if (captureMode == CaptureMode.VIDEO && slowMotionSpec != null && surface != null) {
@@ -3765,11 +4167,13 @@ class Camera2Controller(private val context: Context) {
         )
         var vendorSessionParametersApplied = false
 
+        if (captureMode == CaptureMode.PHOTO && reader != null && zslActive) startZslRing(reader)
         val buildPreviewRequest = { target: Surface ->
             device.createCaptureRequest(templateType).apply {
                 addTarget(target)
                 stabilizationReader?.surface?.let(::addTarget)
                 videoSurface?.let(::addTarget)
+                if (zslRing != null) applyZslStream(this, true)
 
                 // 应用所有相机参数（曝光、白平衡、闪光灯、变焦）
                 applyBaseCameraSettings(this, isCapture = false)
@@ -3856,7 +4260,7 @@ class Camera2Controller(private val context: Context) {
 
             // Android 9+ 使用 SessionConfiguration
             val readerFormat = reader?.imageFormat ?: ImageFormat.YUV_420_888
-            if (_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.start(cameraHandler)
+            if (_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.startSession(cameraHandler)
             PLog.i(
                 TAG,
                 "Creating preview session: readerFormat=${imageFormatToString(readerFormat)}, " +
@@ -4485,6 +4889,7 @@ class Camera2Controller(private val context: Context) {
             return
         }
         captureSession = session
+        syncZslStream("session configured")
         _state.update { it.copy(previewFirstFrameTimestampNs = null) }
 
         try {
@@ -5927,7 +6332,8 @@ class Camera2Controller(private val context: Context) {
         state: CameraState,
         isCapture: Boolean
     ) {
-        if (!isCapture || state.captureMode != CaptureMode.PHOTO) {
+        // Ring frames stand in for shots, so while the viewfinder feeds the ring it gets the still keys too.
+        if ((!isCapture && zslRing == null) || state.captureMode != CaptureMode.PHOTO) {
             applyFastStillPostProcessingSettings(builder)
             return
         }
@@ -6471,6 +6877,7 @@ class Camera2Controller(private val context: Context) {
 
     fun setFlashMode(value: Int) {
         _state.update { s -> s.copy(flashMode = value) }
+        syncZslStream("flash mode: $value")
 
         previewRequestBuilder?.apply {
             // 预览不发送预闪触发器；支持 ON_ALWAYS_FLASH 时由 AE 模式保留闪光会话配置，
@@ -8897,8 +9304,9 @@ class Camera2Controller(private val context: Context) {
     }
 
     /** Night on the mode dial: every Photo shot is a stack planned for low light (see planNightCapture). */
-    fun setNightMode(enabled: Boolean) = updateFrontSession("night mode: $enabled") {
-        it.copy(isNightMode = enabled)
+    fun setNightMode(enabled: Boolean) {
+        updateFrontSession("night mode: $enabled") { it.copy(isNightMode = enabled) }
+        syncZslStream("night mode: $enabled")
     }
 
     /** Night's Fast choice: 1/30 s frames on the back camera; on lilac's front camera, no JPEG in the requests. */
@@ -9917,6 +10325,7 @@ class Camera2Controller(private val context: Context) {
 
     fun setUseMultipleExposure(useMultipleExposure: Boolean) {
         _state.update { s -> s.copy(useMultipleExposure = useMultipleExposure) }
+        syncZslStream("multiple exposure: $useMultipleExposure")
     }
 
     fun onHdrBracketFramesCollected() {
@@ -10147,10 +10556,11 @@ class Camera2Controller(private val context: Context) {
             val planNight = isNightPlanCandidate(currentState)
             _state.update { s -> s.copy(nightShotPlan = null, nightSteadying = planNight) }
             if (planNight) {
+                zslSkipReason(shot.state, reader)?.let(::logZslSkip)
                 // Measure how steady the phone is before choosing the exposure.
                 val start = { startNightCapture(device, reader, baseExposureResult) }
                 cameraHandler?.postDelayed(start, NightCapturePlanner.STEADINESS_WINDOW_MS) ?: start()
-            } else {
+            } else if (!startZslCapture(shot, reader, baseExposureResult)) {
                 prepareCaptureLighting(device, reader, baseExposureResult)
             }
 
@@ -10264,15 +10674,36 @@ class Camera2Controller(private val context: Context) {
             hdrBracketFrameCount = hdrFrameCount
         ) }
 
+        // Ring frames taken for this bracket until the shot owns them.
+        var ringFrames = emptyList<ZslFrame>()
         try {
             if (playShutterSound && !_state.value.useLivePhoto) {
                 onPlayShutterSound?.invoke()
             }
+            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
             val manualBaseExposure = resolveHdrBracketManualBaseExposure(currentState, baseExposureResult)
             logHdrBracketBaseExposure(currentState, baseExposureResult, manualBaseExposure)
             val longShutterLimitNs = hdrBracketLongShutterLimitNs(reader, manualBaseExposure?.second)
             PLog.i(TAG, "HDR bracket plan: evs=$evOffsets longShutterLimit=${longShutterLimitNs / 1e6}ms")
-            val requests = evOffsets.mapIndexed { index, evOffset ->
+            val zeroEvIndices = evOffsets.indices.filter { evOffsets[it] == 0f }
+            val ring = zslRing
+            val accept = if (ring != null && baseExposureResult != null && zslEligible(shot.state, reader)) {
+                zslFrameFilter(baseExposureResult)
+            } else {
+                null
+            }
+            if (ring != null && accept != null) ringFrames = ring.takeNewest(zeroEvIndices.size, accept)
+            // Other skip reasons were logged when the press started.
+            if (ringFrames.isEmpty() && ring != null && zslEligible(shot.state, reader)) logZslSkip("no matching frame")
+            // The ring stands in for the first 0 EV requests; the rest of the bracket is captured as before.
+            val burstIndices = evOffsets.indices - zeroEvIndices.take(ringFrames.size).toSet()
+            if (accept != null) {
+                PLog.i(TAG, "zsl bracket k=${ringFrames.size} burst0ev=${zeroEvIndices.size - ringFrames.size} " +
+                    "evs=${burstIndices.map(evOffsets::get)} reference=${ringFrames.lastOrNull()?.timestampNs} " +
+                    "press=${baseExposureResult?.get(CaptureResult.SENSOR_TIMESTAMP)}")
+            }
+            val requests = burstIndices.map { index ->
+                val evOffset = evOffsets[index]
                 device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     setTag(index)
                     addTarget(reader.surface)
@@ -10303,10 +10734,27 @@ class Camera2Controller(private val context: Context) {
                 }.build()
             }
 
-            val shot = activePhotoCapture ?: error("Missing HDR capture reservation")
             shot.state = shot.state.copy(hdrBracketCapturing = true, hdrBracketFrameCount = hdrFrameCount)
+            shot.zslFramesBeforePress = ringFrames.size
             submitPhotoCapture(shot, session, requests, baseExposureResult)
+            if (ringFrames.isEmpty()) return
+            // The ring frames replace reserved burst frames; the shot owns them from here, failure paths included.
+            val taken = ringFrames
+            ringFrames = emptyList()
+            shot.reservedFrames -= taken.size
+            shot.zslPressTimestampNs = taken.last().timestampNs
+            shot.animationCaptureResult = taken.last().result
+            taken.forEach { frame ->
+                if (shot.failed) {
+                    frame.image.close()
+                } else {
+                    shot.acquiredTimestamps.add(frame.timestampNs)
+                    processAndTriggerCapture(frame.image, frame.result, shot)
+                }
+            }
+            updateCaptureBusy()
         } catch (e: Exception) {
+            ringFrames.forEach { it.image.close() }
             PLog.e(TAG, "Failed to capture HDR bracket", e)
             _state.update { s -> s.copy(
                 isCapturing = false,
@@ -11100,7 +11548,14 @@ class Camera2Controller(private val context: Context) {
             // The preview builder also targets the stabilization ImageReader. Keep this one-shot
             // AF/AE reset request on the normal preview callback so its YUV image has matching
             // CaptureResult metadata; otherwise the stabilizer must emit an identity-pose frame.
-            session.capture(builder.build(), previewCallback, cameraHandler)
+            // It does not feed the frame ring: its AF/AE cancel frame is not a viewfinder frame.
+            val zslStream = zslRing != null
+            if (zslStream) applyZslStream(builder, false)
+            try {
+                session.capture(builder.build(), previewCallback, cameraHandler)
+            } finally {
+                if (zslStream) applyZslStream(builder, true)
+            }
 
             clearCaptureFocusState("capture sequence finished")
             applyBaseCameraSettings(builder, isCapture = false)
@@ -11394,6 +11849,7 @@ class Camera2Controller(private val context: Context) {
         captureSession = null
         _enginePreviewSource.value = null
         previewRequestBuilder = null
+        retireZslRing("session closed: $reason")
         val wasBurstCapturing = _state.value.burstCapturing
         burstCapturing = false
         _state.update {
@@ -11655,11 +12111,18 @@ class Camera2Controller(private val context: Context) {
      */
     fun setUseLivePhoto(enabled: Boolean) {
         _state.update { s -> s.copy(useLivePhoto = enabled) }
+        syncZslStream("live photo: $enabled")
         if (enabled && _state.value.captureMode == CaptureMode.PHOTO) {
             livePhotoRecorder.startRecording()
         } else {
             livePhotoRecorder.stopRecording()
         }
+    }
+
+    fun setZeroShutterLag(enabled: Boolean) {
+        if (_state.value.zeroShutterLag == enabled) return
+        _state.update { s -> s.copy(zeroShutterLag = enabled) }
+        syncZslStream("zero shutter lag: $enabled")
     }
 
     fun setUseP010(enabled: Boolean) {
@@ -11730,6 +12193,7 @@ class Camera2Controller(private val context: Context) {
         if (isStartingNewBurst) {
             livePhotoVideoStartTimestampUs = null
             PLog.d(TAG, "Start Burst Capture")
+            zslSkipReason(shot.state, reader)?.let(::logZslSkip)
             _state.update { it.copy(burstCapturing = true, isCapturing = true) }
             burstCapturing = true
             try {
@@ -11822,7 +12286,7 @@ class Camera2Controller(private val context: Context) {
 
     private fun checkBurstCaptureContinue() {
         if (!state.value.burstCapturing) return
-        if (CAPTURE_READER_MAX_IMAGES - openImagesCount.get() - reservedImageCount() < BURST_CAPTURE_BATCH_SIZE) {
+        if (CAPTURE_READER_MAX_IMAGES - zslReservedImages() - shotImagesOccupied() < BURST_CAPTURE_BATCH_SIZE) {
             burstCapturing = false
             _state.update { it.copy(burstCapturing = false, isCapturing = false) }
             resetPreviewAfterCapture()

@@ -510,6 +510,7 @@ fun SettingsScreen(
     val useJpeg444Export by preferenceValue { it.useJpeg444Export }
     var useP010 by rememberPreference(UserPreferences::useP010)
     var useJpgMaxHdrComposition by rememberPreference(UserPreferences::useJpgMaxHdrComposition)
+    var zeroShutterLag by rememberPreference(UserPreferences::zeroShutterLag)
     val useP3ColorSpace by preferenceValue { it.useP3ColorSpace }
     val ultraHdrGainMapEnabled by preferenceValue { it.ultraHdrGainMapEnabled }
     var useHdrScreenMode by rememberPreference(UserPreferences::useHdrScreenMode)
@@ -2059,6 +2060,14 @@ fun SettingsScreen(
                             description = stringResource(R.string.quick_explain_bracketing),
                             checked = useJpgMaxHdrComposition,
                             onCheckedChange = { useJpgMaxHdrComposition = it }
+                        )
+
+                        SettingsRowDivider()
+                        SwitchSettingItem(
+                            title = stringResource(R.string.settings_zero_shutter_lag),
+                            description = stringResource(R.string.settings_zero_shutter_lag_desc),
+                            checked = zeroShutterLag,
+                            onCheckedChange = { zeroShutterLag = it }
                         )
 
                         if (state.isP010Supported) {
