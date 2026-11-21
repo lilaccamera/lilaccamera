@@ -1368,14 +1368,39 @@ class Camera2Controller(private val context: Context) {
         // Front still requests carry a JPEG target that removes a dim-light pink cast; stream frames have none.
         zslActive && reader === imageReader && state.isAutoExposure && !frontStillJpegActive && !shouldUseMultiFrameTorch(state)
 
+    /** Why a press of [state] on [reader] does not use the ring: null with the setting off or when the ring serves it. */
+    private fun zslSkipReason(state: CameraState, reader: ImageReader): String? = when {
+        !state.zeroShutterLag -> null
+        state.isNightMode -> "night"
+        state.flashMode != 0 -> "flash"
+        state.useLivePhoto -> "live photo"
+        state.useMultipleExposure -> "multiple exposure"
+        state.burstCapturing -> "continuous burst"
+        !state.isAutoExposure -> "manual exposure"
+        frontStillJpegActive -> "front still JPEG"
+        state.useRaw -> "raw"
+        shouldUseMultiFrameTorch(state) -> "torch"
+        state.captureMode != CaptureMode.PHOTO -> "not photo mode"
+        zslRing == null || !zslEligible(state, reader) -> "no ring"
+        else -> null
+    }
+
+    private fun logZslSkip(reason: String) = PLog.i(TAG, "zsl skipped: $reason")
+
     /**
      * Starts [shot] with the ring frames that match the press when it is a plain AE-auto stack, and collects any
      * frames still missing from the stream. False leaves the shot to the capture-request path.
      */
     private fun startZslCapture(shot: PhotoCaptureContext, reader: ImageReader, reference: CaptureResult?): Boolean {
+        zslSkipReason(shot.state, reader)?.let { logZslSkip(it); return false }
         val ring = zslRing ?: return false
-        if (reference == null || !zslEligible(shot.state, reader) || shouldUseJpgMaxHdrCapture(shot.state, false)) return false
-        val accept = zslFrameFilter(reference) ?: return false
+        // A JPGmax bracket takes its own ring frames and logs its own miss.
+        if (!zslEligible(shot.state, reader) || shouldUseJpgMaxHdrCapture(shot.state, false)) return false
+        val accept = reference?.let { zslFrameFilter(it) }
+        if (accept == null) {
+            logZslSkip("no matching frame")
+            return false
+        }
         val frameCount = shot.expectedFrames
         // Frames taken from the ring become the shot's, so they must fit beside the other shots' buffers.
         val room = CAPTURE_READER_MAX_IMAGES - zslReservedImages() - (shotImagesOccupied() - shot.reservedFrames)
@@ -1383,6 +1408,7 @@ class Camera2Controller(private val context: Context) {
         val taken = ring.takeNewest(maxTake, accept)
         if (taken.isEmpty()) {
             PLog.d(TAG, "zsl: no ring frame matches the press, capturing with requests")
+            logZslSkip("no matching frame")
             return false
         }
         val total = maxOf(frameCount, taken.size).coerceIn(1, MultiFrameConfig.MAX_FRAME_COUNT)
@@ -10508,6 +10534,7 @@ class Camera2Controller(private val context: Context) {
             val planNight = isNightPlanCandidate(currentState)
             _state.update { s -> s.copy(nightShotPlan = null, nightSteadying = planNight) }
             if (planNight) {
+                zslSkipReason(shot.state, reader)?.let(::logZslSkip)
                 // Measure how steady the phone is before choosing the exposure.
                 val start = { startNightCapture(device, reader, baseExposureResult) }
                 cameraHandler?.postDelayed(start, NightCapturePlanner.STEADINESS_WINDOW_MS) ?: start()
@@ -10644,6 +10671,8 @@ class Camera2Controller(private val context: Context) {
                 null
             }
             if (ring != null && accept != null) ringFrames = ring.takeNewest(zeroEvIndices.size, accept)
+            // Other skip reasons were logged when the press started.
+            if (ringFrames.isEmpty() && ring != null && zslEligible(shot.state, reader)) logZslSkip("no matching frame")
             // The ring stands in for the first 0 EV requests; the rest of the bracket is captured as before.
             val burstIndices = evOffsets.indices - zeroEvIndices.take(ringFrames.size).toSet()
             if (accept != null) {
@@ -12142,6 +12171,7 @@ class Camera2Controller(private val context: Context) {
         if (isStartingNewBurst) {
             livePhotoVideoStartTimestampUs = null
             PLog.d(TAG, "Start Burst Capture")
+            zslSkipReason(shot.state, reader)?.let(::logZslSkip)
             _state.update { it.copy(burstCapturing = true, isCapturing = true) }
             burstCapturing = true
             try {
