@@ -1241,6 +1241,7 @@ class Camera2Controller(private val context: Context) {
         val ring = ZslRing(ZslRing.capacityFor(reader.width, reader.height, budgetMb))
         zslBudgetMb = budgetMb
         zslRing = ring
+        burstGyroRecorder.startContinuous(cameraHandler)
         PLog.d(TAG, "zsl ring created: capacity=${ring.capacity} " +
             "frameBytes=${reader.width.toLong() * reader.height * 3 / 2} budgetMb=$budgetMb")
         updateCaptureBusy()
@@ -1251,6 +1252,7 @@ class Camera2Controller(private val context: Context) {
         val ring = zslRing
         zslRing = null
         ring?.clear()
+        burstGyroRecorder.stopContinuous()
         pendingStreamImages.keys.toList().forEach { pendingStreamImages.remove(it)?.close() }
         // zslStreamResults stays: images of frames already started still arrive and must be told apart to be closed.
         if (ring != null) {
@@ -1529,7 +1531,8 @@ class Camera2Controller(private val context: Context) {
     private fun stopShotSensors(closingCamera: Boolean = false) {
         // Bracketing reads the gyro at the press to size its long shutter, so it keeps running with the viewfinder.
         // shortcut: turning bracketing off leaves it on until the next shot or camera close; fine for a test switch.
-        if (closingCamera || !_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.stop()
+        burstGyroRecorder.stop()
+        if (closingCamera || !_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.stopSession()
         ambientLightReader.stop()
     }
 
@@ -4209,7 +4212,7 @@ class Camera2Controller(private val context: Context) {
 
             // Android 9+ 使用 SessionConfiguration
             val readerFormat = reader?.imageFormat ?: ImageFormat.YUV_420_888
-            if (_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.start(cameraHandler)
+            if (_state.value.isJpgMaxHdrEnabled) burstGyroRecorder.startSession(cameraHandler)
             PLog.i(
                 TAG,
                 "Creating preview session: readerFormat=${imageFormatToString(readerFormat)}, " +

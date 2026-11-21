@@ -3875,11 +3875,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // Running a second exhaustive RAW proxy registration here blocks the
             // post-capture path on CPU and duplicates the GLES registration work.
             // YUV stacks merge onto their first frame, so move the steadiest one there; a stream shot's press frame
-            // goes there instead.
+            // goes there instead, unless gyro shows one of the two frames just before it is clearly steadier.
             val pressIndex = photo.referenceTimestampNs
                 ?.let { ts -> normalFrames.indexOfFirst { it.frame.sensorTimestampNs == ts }.coerceAtLeast(0) }
+            val pressCandidates = pressIndex?.let { listOf(it, it - 1, it - 2).filter { i -> i >= 0 } }.orEmpty()
+            val pressScores = pressCandidates.map { gyroShakeScore(normalFrames[it].frame.gyroWindow) }
+            // A press frame without gyro coverage stays the reference.
+            val pressReferenceIndex = pressCandidates.getOrNull(
+                if (pressScores.firstOrNull() == null) 0
+                else steadiestGyroScoreIndex(pressScores, GYRO_REFERENCE_MIN_GAIN, pressCandidates.size),
+            )
             val gyroReferenceIndex = when {
-                pressIndex != null -> pressIndex
+                pressReferenceIndex != null -> pressReferenceIndex
                 isRawStack -> 0
                 else -> steadiestGyroReferenceIndex(normalFrames)
             }
@@ -3901,7 +3908,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             val referencePlanLog = when {
-                pressIndex != null -> "press, reference=$pressIndex, "
+                pressReferenceIndex != null -> "press${if (pressReferenceIndex != pressIndex) "+gyro" else ""}, " +
+                    "reference=$pressReferenceIndex (scores ${pressScores.joinToString("/") {
+                        it?.let { s -> "%.2e".format(s) } ?: "-"
+                    }}), "
                 isRawStack -> "deferred_mgc_gles, reference=pending, "
                 gyroReferenceIndex > 0 -> "gyro, reference=$gyroReferenceIndex, "
                 else -> "chronological, reference=0, "
