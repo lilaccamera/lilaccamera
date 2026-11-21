@@ -9050,7 +9050,11 @@ class Camera2Controller(private val context: Context) {
      * 设置画面比例
      */
     fun setAspectRatio(ratio: AspectRatio) {
-        _state.update { s -> s.copy(aspectRatio = ratio) }
+        // As in setCaptureMode: a new viewfinder size is published with the ratio, so the preview view is
+        // rebuilt before the camera reopens and the camera opens once, on the new surface, not twice.
+        val previewSize = photoStreamSizing?.takeIf { _state.value.captureMode == CaptureMode.PHOTO }
+            ?.let { CameraUtils.getFixedPreviewSize(it.characteristics, ratio) }
+        _state.update { s -> s.copy(aspectRatio = ratio, currentPreviewSize = previewSize ?: s.currentPreviewSize) }
     }
 
     /**
