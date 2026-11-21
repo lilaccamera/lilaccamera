@@ -3817,9 +3817,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun processCapturedFrames(photo: CapturedPhoto, settings: CaptureSettingsSnapshot) {
         val first = photo.frames.first()
-        val captureInfo = first.captureInfo
-        val characteristics = first.characteristics
-        val captureResult = first.captureResult
+        // A stream shot's first frame is its oldest ring frame; the press frame's settings describe the photo and
+        // pick the final denoise strength.
+        val meta = photo.referenceTimestampNs?.let { ts ->
+            photo.frames.firstOrNull { (it.frameMetadata?.sensorTimestampNs ?: it.image.timestamp) == ts }
+        } ?: first
+        val captureInfo = meta.captureInfo
+        val characteristics = meta.characteristics
+        val captureResult = meta.captureResult
         if (settings.multipleExposure) {
             handleMultipleExposureFrameCaptured(first.image, captureInfo, settings)
         } else if (photo.state.hdrBracketCapturing) {
