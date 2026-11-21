@@ -971,8 +971,7 @@ fun CameraScreen(
 
     fun presetRequiresPreviewTransition(preset: CameraPreset?): Boolean {
         if (state.captureMode == CaptureMode.VIDEO) return false
-        val targetAspectRatio = presetTargetAspectRatio(preset)
-        return targetAspectRatio != state.aspectRatio
+        return viewModel.aspectRatioChangeRestartsCamera(presetTargetAspectRatio(preset))
     }
 
     val previewShowingFrames = state.isPreviewActive && state.previewFirstFrameTimestampNs != null
@@ -2583,7 +2582,13 @@ fun CameraScreen(
             onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
             aspectRatio = state.aspectRatio,
             topSheetAspectRatios = topSheetAspectRatios,
-            onAspectRatioChange = { runPreviewTransition { viewModel.setAspectRatio(it) } },
+            onAspectRatioChange = {
+                if (viewModel.aspectRatioChangeRestartsCamera(it)) {
+                    runPreviewTransition { viewModel.setAspectRatio(it) }
+                } else {
+                    viewModel.setAspectRatio(it)
+                }
+            },
             videoConfig = state.videoConfig,
             videoCapabilities = state.videoCapabilities,
             onVideoResolutionClick = { cycleVideoResolution(state)?.let(viewModel::setVideoResolution) },

@@ -1041,7 +1041,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             prefs.separateVideoLutEnabled && update.lutId != null
         val targetAspectRatio = update.aspectRatio?.value
         val needsCameraReopen =
-            targetAspectRatio != null && targetAspectRatio != currentState.aspectRatio ||
+            targetAspectRatio != null && aspectRatioChangeRestartsCamera(targetAspectRatio) ||
                 desiredUseRaw != prefs.useRaw ||
                 desiredMultiFrameOutputScale != currentState.multiFrameOutputScale
 
@@ -4214,6 +4214,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
     }
+
+    /** False when [ratio] keeps the open session's stream sizes: then only the crop changes, with no restart. */
+    fun aspectRatioChangeRestartsCamera(ratio: AspectRatio): Boolean =
+        ratio != state.value.aspectRatio && cameraController.aspectRatioChangeNeedsReopen(ratio)
 
     fun setTopSheetAspectRatios(ratios: List<AspectRatio>) {
         val sanitizedRatios = AspectRatio.sanitizeTopSheetRatios(ratios)
