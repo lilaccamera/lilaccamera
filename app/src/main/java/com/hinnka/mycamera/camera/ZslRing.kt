@@ -41,7 +41,7 @@ class ZslRing(val capacity: Int) {
     }
 
     companion object {
-        const val DEFAULT_BUDGET_MB = 64
+        const val DEFAULT_BUDGET_MB = 128
         const val MIN_CAPACITY = 2
 
         // A stack takes at most this many frames, so a deeper ring holds nothing a shot could use.
