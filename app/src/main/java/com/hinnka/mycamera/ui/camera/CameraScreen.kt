@@ -161,8 +161,6 @@ internal enum class CameraShootingMode {
 private const val PreviewTransitionRevealDurationMillis = 130
 private const val HeldFrameRevealTimeoutMillis = 2_500L
 private const val PreviewMorphDurationMillis = 280
-// A ratio change on the running camera: the live picture's edges slide to the new shape.
-private const val RatioSlideDurationMillis = 200
 // XPAN's own controls come and go with the same fade as the camera screen returning from the viewer.
 private val XpanPartsFade = tween<Float>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
 private val XpanPartsMove = tween<androidx.compose.ui.unit.Dp>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
@@ -796,7 +794,8 @@ fun CameraScreen(
         scope.launch {
             ratioSlideProgress.snapTo(0f)
             onSwitch()
-            ratioSlideProgress.animateTo(1f, tween(RatioSlideDurationMillis, easing = PhotoMorphEasing))
+            // Same move as a camera restart's held frame, so every ratio change feels alike.
+            ratioSlideProgress.animateTo(1f, tween(PreviewMorphDurationMillis, easing = FastOutSlowInEasing))
             ratioSlideFrom = null
         }
     }
@@ -1396,6 +1395,12 @@ fun CameraScreen(
         val viewfinderTop = slideFrom?.let { lerp(it.top, targetViewfinderTop, slide) } ?: targetViewfinderTop
         shownCardLayout[0] = CardLayout(cardWidth, cardHeight, viewfinderTop)
         val xpanSideWidth = ((width - cardWidth) / 2).coerceAtLeast(0.dp)
+        // A side strip's full XPAN width: this layout's in XPAN, the starting layout's while a slide leaves XPAN.
+        val xpanFullSideWidth = if (isXpan) {
+            ((width - targetCardWidth) / 2).coerceAtLeast(0.dp)
+        } else {
+            slideFrom?.let { ((width - it.width) / 2).coerceAtLeast(0.dp) } ?: 0.dp
+        }
         // The picture reaches up under the thumbwheel or pill (16:9, full screen): the wheel is drawn see-through.
         val zoomOverPicture = viewfinderTop + cardHeight > contentHeight -
             (CameraControlsLayoutDefaults.bottomPadding(zoomControl) +
@@ -1967,9 +1972,10 @@ fun CameraScreen(
                 xpanSideLayoutHolder[0] = XpanSideLayout(
                     cardHeight,
                     (sideControlsBottom - viewfinderTop).coerceIn(0.dp, cardHeight),
-                    xpanSideWidth,
+                    xpanFullSideWidth,
                 )
             }
+            val shownXpanSideWidth = xpanSideWidth
             AnimatedVisibility(visible = isXpan, enter = fadeIn(XpanPartsFade), exit = fadeOut(XpanPartsFade)) {
                 val xpanSides = xpanSideLayoutHolder[0] ?: return@AnimatedVisibility
                 val cardHeight = xpanSides.cardHeight
@@ -1985,7 +1991,9 @@ fun CameraScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .width(xpanSideWidth),
+                            .width(xpanSideWidth)
+                            // Rides the picture's edge in and out of the screen during a ratio slide.
+                            .graphicsLayer { translationX = -(xpanSideWidth - shownXpanSideWidth).toPx() },
                         contentAlignment = Alignment.Center
                     ) {
                         ZoomControlBarVerticel(
@@ -2005,7 +2013,8 @@ fun CameraScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .width(xpanSideWidth),
+                            .width(xpanSideWidth)
+                            .graphicsLayer { translationX = (xpanSideWidth - shownXpanSideWidth).toPx() },
                         contentAlignment = Alignment.Center
                     ) {
                         CameraParameterBarVerticel(
@@ -2135,8 +2144,13 @@ fun CameraScreen(
                     null
                 },
                 zoomControl = zoomControl,
-                sideControlInset = if (isXpan) {
-                    (xpanSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2
+                // Moves with the side strips while a slide enters or leaves XPAN.
+                sideControlInset = if (xpanFullSideWidth > 0.dp) {
+                    lerp(
+                        CameraControlsLayoutDefaults.SideMargin,
+                        (xpanFullSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2,
+                        (xpanSideWidth / xpanFullSideWidth).coerceIn(0f, 1f)
+                    )
                 } else {
                     null
                 },

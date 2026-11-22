@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Constraints
@@ -190,6 +191,17 @@ fun CameraPreviewGL(
                     viewWidth = size.width
                     viewHeight = size.height
                 }
+                .onGloballyPositioned { coordinates ->
+                    // The picture's place on the fixed surface, from the finished layout of this frame.
+                    if (surfaceBounds != null) {
+                        val origin = coordinates.positionInRoot()
+                        val left = origin.x.roundToInt() - surfaceBounds.left.roundToInt()
+                        val top = origin.y.roundToInt() - surfaceBounds.top.roundToInt()
+                        glSurfaceViewRef?.setPictureRect(
+                            android.graphics.Rect(left, top, left + coordinates.size.width, top + coordinates.size.height)
+                        )
+                    }
+                }
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onLongPress = { offset ->
@@ -363,14 +375,12 @@ fun CameraPreviewGL(
                                 Constraints.fixed(surfaceBounds.width.roundToInt(), surfaceBounds.height.roundToInt())
                             )
                             layout(constraints.maxWidth, constraints.maxHeight) {
-                                // Reading the position re-runs this placement whenever the picture moves.
+                                // Reading the position re-runs this placement whenever the picture moves; it can be
+                                // mid-layout here, so the picture rect is sent once layout is done (below).
                                 val origin = coordinates?.positionInRoot() ?: Offset.Zero
                                 val x = surfaceBounds.left.roundToInt() - origin.x.roundToInt()
                                 val y = surfaceBounds.top.roundToInt() - origin.y.roundToInt()
                                 placeable.place(x, y)
-                                glSurfaceViewRef?.setPictureRect(
-                                    android.graphics.Rect(-x, -y, constraints.maxWidth - x, constraints.maxHeight - y)
-                                )
                             }
                         }
                     }
