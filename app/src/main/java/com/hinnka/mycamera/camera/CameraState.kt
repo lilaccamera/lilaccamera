@@ -125,9 +125,11 @@ class AspectRatio private constructor(
         }
 
         fun sanitizeTopSheetRatios(ratios: List<AspectRatio>): List<AspectRatio> {
+            // Square to widest, so each tap of the ratio button widens the frame a step and only the wrap jumps.
             val sanitized = ratios
                 .distinct()
                 .take(TOP_SHEET_MAX_COUNT)
+                .sortedBy { it.widthRatio.toFloat() / it.heightRatio }
             return sanitized.ifEmpty { defaultTopSheetRatios }
         }
 
