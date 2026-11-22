@@ -10776,7 +10776,15 @@ class Camera2Controller(private val context: Context) {
 
             shot.state = shot.state.copy(hdrBracketCapturing = true, hdrBracketFrameCount = hdrFrameCount)
             shot.zslFramesBeforePress = ringFrames.size
+            // With the 0 EV frames from the ring, the side frames would otherwise wait behind every viewfinder
+            // request already queued (up to the pipeline depth: 8 on lilac's rear camera, 0.8 s at 10 fps).
+            // Flush only when no other shot's requests are in flight; the abort also clears the repeating request.
+            val flush = ringFrames.isNotEmpty() && hdrBracketFlushEnabled() &&
+                photoCaptures.values.none { it !== shot && it.submitted && !it.sequenceCompleted }
+            if (flush) session.abortCaptures()
             submitPhotoCapture(shot, session, requests, baseExposureResult)
+            if (flush) updatePreview()
+            if (accept != null) PLog.i(TAG, "zsl bracket flush=$flush")
             if (ringFrames.isEmpty()) return
             // The ring frames replace reserved burst frames; the shot owns them from here, failure paths included.
             val taken = ringFrames
@@ -10806,6 +10814,10 @@ class Camera2Controller(private val context: Context) {
             resetPreviewAfterCapture()
         }
     }
+
+    // Debug builds can compare against the unflushed queue with `adb shell setprop debug.lilac.bracket_flush off`.
+    private fun hdrBracketFlushEnabled(): Boolean = !(BuildConfig.DEBUG &&
+        SystemPropertiesUtil.get("debug.lilac.bracket_flush")?.trim()?.lowercase() == "off")
 
     private fun buildHdrBracketEvOffsets(zeroEvFrameCount: Int): List<Float> {
         val zeroCount = zeroEvFrameCount.coerceAtLeast(1)
@@ -10873,7 +10885,8 @@ class Camera2Controller(private val context: Context) {
         val lensState = result.get(CaptureResult.LENS_STATE)
         PLog.d(
             TAG,
-            "HDR bracket result[$requestIndex]: ISO=$actualIso, shutter=$actualShutter, " +
+            "HDR bracket result[$requestIndex]: ts=${result.get(CaptureResult.SENSOR_TIMESTAMP)}, " +
+                    "ISO=$actualIso, shutter=$actualShutter, " +
                     "aeComp=$actualCompensation, aeMode=$aeMode, afMode=$afMode, " +
                     "afState=$afState, focus=$focusDistance, lensState=$lensState"
         )
