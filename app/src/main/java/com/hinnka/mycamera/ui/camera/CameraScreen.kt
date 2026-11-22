@@ -133,6 +133,7 @@ import com.hinnka.mycamera.ui.components.ThumbnailCorner
 import com.hinnka.mycamera.ui.components.ThumbnailEdgeRing
 import com.hinnka.mycamera.ui.settings.SettingsTarget
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.foundation.Canvas
@@ -2159,9 +2160,23 @@ fun CameraScreen(
                     if (previewTransitionOverLive) {
                         val target = to.translate(-layerOrigin)
                         drawRect(Color.Black, target.topLeft, target.size, alpha = cover)
+                        // Same stream: the picture moves to where its scene sits in the new viewfinder, at that
+                        // scale, so it lines up with the live picture it fades into; the frame only crops it.
+                        val streamRatio = previewSize.let { minOf(it.width, it.height).toFloat() / maxOf(it.width, it.height) }
+                        val end = sameStreamPictureRect(from, to, streamRatio)
+                        val picture = androidx.compose.ui.geometry.lerp(from, end, previewMorphProgress.value).translate(-layerOrigin)
+                        clipRect(rect.left, rect.top, rect.right, rect.bottom) {
+                            drawImage(
+                                image = frame,
+                                dstOffset = IntOffset(picture.left.roundToInt(), picture.top.roundToInt()),
+                                dstSize = IntSize(picture.width.roundToInt(), picture.height.roundToInt()),
+                                alpha = cover
+                            )
+                        }
+                    } else {
+                        // Fades on the new camera's first frame, even while it is still moving.
+                        drawCenterCropped(frame, rect, alpha = cover)
                     }
-                    // Fades on the new camera's first frame, even while it is still moving.
-                    drawCenterCropped(frame, rect, alpha = cover)
                     if (frame === returnFrameImage) drawRect(Color.Black, rect.topLeft, rect.size, alpha = HeldFrameDim * cover)
                 }
             }
@@ -2658,6 +2673,7 @@ fun CameraScreen(
             onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
             aspectRatio = state.aspectRatio,
             topSheetAspectRatios = topSheetAspectRatios,
+            aspectRatioChangeRestartsCamera = viewModel::aspectRatioChangeRestartsCamera,
             onAspectRatioChange = {
                 if (it != state.aspectRatio) {
                     runPreviewTransition(restartsCamera = viewModel.aspectRatioChangeRestartsCamera(it)) {
@@ -3413,6 +3429,23 @@ private fun GraphicsLayerScope.makeRoom(side: Float, direction: Float) {
 }
 
 /** Fills [rect] with [image], cropped around its centre to the rectangle's shape. */
+/**
+ * Where the picture shown in [from] appears in the viewfinder [to] when both are centre crops of one stream
+ * ([streamRatio] = its short side over its long side, the viewfinder being upright).
+ */
+private fun sameStreamPictureRect(from: Rect, to: Rect, streamRatio: Float): Rect {
+    if (from.height <= 0f || to.height <= 0f || streamRatio <= 0f) return to
+    // A crop of the stream in stream heights: narrower shapes keep the full height, wider ones the full width.
+    fun crop(ratio: Float) = if (ratio <= streamRatio) {
+        androidx.compose.ui.geometry.Size(ratio, 1f)
+    } else {
+        androidx.compose.ui.geometry.Size(streamRatio, streamRatio / ratio)
+    }
+    val fromCrop = crop(from.width / from.height)
+    val scale = to.width / crop(to.width / to.height).width
+    return Rect(to.center - Offset(fromCrop.width * scale / 2f, fromCrop.height * scale / 2f), fromCrop * scale)
+}
+
 private fun DrawScope.drawCenterCropped(image: ImageBitmap, rect: Rect, alpha: Float = 1f) {
     if (rect.width <= 0f || rect.height <= 0f) return
     val scale = maxOf(rect.width / image.width, rect.height / image.height)
