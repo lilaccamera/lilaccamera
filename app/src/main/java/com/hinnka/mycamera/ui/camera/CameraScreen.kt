@@ -819,11 +819,16 @@ fun CameraScreen(
         if (!covered) closeCover()
         scope.launch {
             if (covered) {
-                // Copy the last frame before the camera stops; it is held over the picture until the new one arrives.
-                previewTransitionFrame = viewModel.glSurfaceView?.captureLastFrame()?.asImageBitmap()
-                previewMorphFrom = previewBounds
-                previewMorphTo = previewBounds
-                previewMorphProgress.snapTo(1f)
+                // A switch while the previous one's held frame still covers a restarting camera (16:9, then XPAN
+                // before 16:9 has drawn): the view has nothing new to copy yet, so that frame stays and moves on.
+                val stillHolding = previewTransitionActive && !previewTransitionRevealing && previewTransitionFrame != null
+                if (!stillHolding) {
+                    // Copy the last frame before the camera stops; it is held over the picture until the new one arrives.
+                    previewTransitionFrame = viewModel.glSurfaceView?.captureLastFrame()?.asImageBitmap()
+                    previewMorphFrom = previewBounds
+                    previewMorphTo = previewBounds
+                    previewMorphProgress.snapTo(1f)
+                }
                 closeCover()
                 // The cover's opacity follows a frame or more later: switch only once it is on screen, or the new
                 // layout shows uncovered first.
