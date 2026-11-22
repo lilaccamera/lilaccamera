@@ -509,9 +509,15 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private val lchChromaAdjustments = FloatArray(LCH_COLOR_BAND_COUNT)
     private val lchLightnessAdjustments = FloatArray(LCH_COLOR_BAND_COUNT)
 
-    // 渲染尺寸
+    // 渲染尺寸: the picture's size; every pass renders at it.
     private var viewportWidth: Int = 0
     private var viewportHeight: Int = 0
+    // The surface can be larger than the picture: it keeps one size while the picture's shape changes.
+    private var surfaceWidth: Int = 0
+    private var surfaceHeight: Int = 0
+    // The picture's rectangle in the surface (top-left origin); null = the whole surface.
+    private var requestedPictureRect: android.graphics.Rect? = null
+    private val pictureRect = android.graphics.Rect()
     private var photoCaptureWidth: Int = 0
     private var photoCaptureHeight: Int = 0
     private var lastLoggedSpatialEffectScale: Float = -1f
@@ -537,10 +543,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     var onMeteringUpdated: ((Double, Double) -> Unit)? = null
     var onHighlightPointUpdated: ((Float, Float) -> Unit)? = null
     var onFirstFrameRendered: (() -> Unit)? = null
-    // Size of the last drawn picture, packed width shl 32 or height: after a resize the view shows its old picture
-    // stretched until a frame is drawn at the new size, which on lilac waits for the next camera frame.
-    @Volatile var lastDrawnSize = 0L
-        private set
 
     /**
      * Called on the GL thread when the driver has dropped this context after GPU faults. Adreno reports this
@@ -731,15 +733,13 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         // PLog.d(TAG, "onSurfaceChanged: ${width}x${height}")
 
-        viewportWidth = width
-        viewportHeight = height
+        surfaceWidth = width
+        surfaceHeight = height
+        applyPictureRect()
 
         GLES30.glViewport(0, 0, width, height)
 
         initMeteringFbo()
-
-        // 更新 MVP 矩阵以处理 center crop
-        updateMVPMatrix()
 
         GlUtils.checkGlError("onSurfaceChanged")
     }
@@ -924,11 +924,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         } else {
             0
         }
-        if (!toneBaseOnly) {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFboId)
-            GLES30.glViewport(0, 0, width, height)
-            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        }
+        if (!toneBaseOnly) bindDrawTarget(targetFboId, width, height)
         GLES30.glUseProgram(locations.programId)
         GLES30.glUniform1i(locations.uToneBaseOnlyLocation, if (toneBaseOnly) 1 else 0)
         if (locations.previewBlur) {
@@ -1456,7 +1452,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             )
         }
         checkGlContextAlive()
-        lastDrawnSize = (viewportWidth.toLong() shl 32) or viewportHeight.toLong()
         if (cameraFrameUpdated && !firstFrameRendered) {
             firstFrameRendered = true
             onFirstFrameRendered?.invoke()
@@ -1537,9 +1532,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         sourceTextureId: Int,
         targetMvpMatrix: FloatArray? = null
     ) {
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
-        GLES30.glViewport(0, 0, width, height)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        bindDrawTarget(fboId, width, height)
 
         GLES30.glUseProgram(copyProgramId)
 
@@ -2251,9 +2244,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private fun drawPostProcessComposite(targetFboId: Int, width: Int, height: Int, sourceTextureId: Int) {
         if (!ensurePostProcessCompositeProgram()) return
         if (hdfCompositeProgram == 0) return
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFboId)
-        GLES30.glViewport(0, 0, width, height)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        bindDrawTarget(targetFboId, width, height)
         GLES30.glUseProgram(hdfCompositeProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTextureId)
@@ -2754,6 +2745,30 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             updateMVPMatrix()
             updateCaptureSize()
         }
+    }
+
+    /** GL thread. Where the picture sits in the surface; null = the whole surface. */
+    fun setPictureRect(rect: android.graphics.Rect?) {
+        requestedPictureRect = rect
+        applyPictureRect()
+    }
+
+    private fun applyPictureRect() {
+        val requested = requestedPictureRect
+        pictureRect.set(0, 0, surfaceWidth, surfaceHeight)
+        if (requested != null && !pictureRect.intersect(requested)) pictureRect.set(0, 0, surfaceWidth, surfaceHeight)
+        viewportWidth = pictureRect.width()
+        viewportHeight = pictureRect.height()
+        // 更新 MVP 矩阵以处理 center crop
+        updateMVPMatrix()
+    }
+
+    /** Binds a draw target; the screen (0) is cleared black around the picture and drawn inside its rectangle. */
+    private fun bindDrawTarget(fboId: Int, width: Int, height: Int) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        if (fboId == 0) GLES30.glViewport(pictureRect.left, surfaceHeight - pictureRect.bottom, width, height)
     }
 
     fun setCaptureAspectRatio(aspectRatio: Float) {
