@@ -121,6 +121,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import java.io.File
 import kotlin.math.*
 import com.hinnka.mycamera.ui.icons.AppIcons
@@ -974,8 +976,19 @@ fun CameraScreen(
         return viewModel.aspectRatioChangeRestartsCamera(presetTargetAspectRatio(preset))
     }
 
+    // A new viewfinder size or mode rebuilds the preview view, which stays black until it draws its first frame
+    // (its GL setup can finish well after the camera's first frame); the cover waits for that frame too.
+    val previewViewKey = Triple(previewSize.width, previewSize.height, state.captureMode)
+    var lastPreviewViewKey by remember { mutableStateOf(previewViewKey) }
+    LaunchedEffect(previewViewKey) {
+        if (previewViewKey != lastPreviewViewKey) {
+            lastPreviewViewKey = previewViewKey
+            viewModel.onPreviewViewGone()
+        }
+    }
+
     val previewShowingFrames = state.isPreviewActive && state.previewFirstFrameTimestampNs != null
-    LaunchedEffect(previewTransitionToken, previewShowingFrames, previewTransitionAwaitingResume) {
+    LaunchedEffect(previewTransitionToken, previewShowingFrames, previewTransitionAwaitingResume, previewFrameRendered) {
         if (!previewTransitionAwaitingResume) return@LaunchedEffect
 
         if (!previewShowingFrames) {
@@ -983,7 +996,7 @@ fun CameraScreen(
             return@LaunchedEffect
         }
 
-        if (previewTransitionSawPause) {
+        if (previewTransitionSawPause && previewFrameRendered) {
             // Reveal on the restarted camera's first frame, not a fixed 80 ms after it starts.
             previewTransitionRevealing = true
             delay(PreviewTransitionRevealDurationMillis.toLong())
@@ -1022,6 +1035,8 @@ fun CameraScreen(
     LaunchedEffect(previewTransitionToken) {
         if (previewTransitionToken == 0) return@LaunchedEffect
         delay(700)
+        // A rebuilt preview view gets more time to draw before the cover lifts anyway.
+        withTimeoutOrNull(HeldFrameRevealTimeoutMillis) { snapshotFlow { previewFrameRendered }.first { it } }
         if (previewTransitionAwaitingResume) {
             previewTransitionRevealing = true
             delay(PreviewTransitionRevealDurationMillis.toLong())
