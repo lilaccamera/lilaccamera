@@ -57,6 +57,8 @@ android {
         debug {
             // -PdebugIdSuffix=name installs a debug build beside the others as <id>.debug.name
             applicationIdSuffix = ".debug" + ((project.findProperty("debugIdSuffix") as? String)?.let { ".$it" } ?: "")
+            // -PdebugLabel=name sets the launcher name of such a build
+            (project.findProperty("debugLabel") as? String)?.let { manifestPlaceholders["appLabel"] = it }
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
