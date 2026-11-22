@@ -50,6 +50,8 @@ internal object GlesYuvSpatialShaders {
         uniform float uNoiseAlpha;
         uniform float uNoiseBeta;
         uniform float uGreenClippingPoint;
+        uniform highp sampler2D uGrayLut;
+        uniform int uUseGrayLut;
         layout(location = 0) out vec4 oGuide;
         layout(location = 1) out highp int oGray;
         layout(location = 2) out highp vec2 oLinearGray;
@@ -99,7 +101,20 @@ internal object GlesYuvSpatialShaders {
                 referenceColor = vec3(10000.0);
             }
             oGuide = vec4(referenceColor, referenceVariance * 1024.0);
-            oGray = int(floor(clamp(weightedLuma * uExposureScale, 0.0, 1.0) * 16383.0 + 0.5));
+            float gray = weightedLuma * uExposureScale;
+            if (uUseGrayLut != 0) {
+                // Bracket frames: map the unscaled grey level to the reference's tone (histogram match).
+                int lutSize = textureSize(uGrayLut, 0).x;
+                float position = clamp(weightedLuma, 0.0, 1.0) * float(lutSize) - 0.5;
+                int lower = clamp(int(floor(position)), 0, lutSize - 1);
+                int upper = min(lower + 1, lutSize - 1);
+                gray = mix(
+                    texelFetch(uGrayLut, ivec2(lower, 0), 0).r,
+                    texelFetch(uGrayLut, ivec2(upper, 0), 0).r,
+                    clamp(position - float(lower), 0.0, 1.0)
+                );
+            }
+            oGray = int(floor(clamp(gray, 0.0, 1.0) * 16383.0 + 0.5));
             // Both components are exact in FP16. Filtering then recombining preserves
             // Fixed14 levels without R16F's loss of low bits on nearly flat patches.
             float coarseGray = floor(float(oGray) * (1.0 / 16.0));
@@ -353,6 +368,24 @@ internal object GlesYuvSpatialShaders {
         }
     """.trimIndent()
 
+    /**
+     * Bracket frame flow at an input pixel, interpolated between 16-pixel tile centres so the
+     * resampled frame has no steps at tile edges. Flow is stored in guide (half-size) pixels.
+     */
+    val interpolatedFlow = """
+        vec2 interpolatedFlow(highp sampler2D alignment, vec2 source) {
+            ivec2 size = max(textureSize(alignment, 0), ivec2(1));
+            vec2 grid = source / 16.0 - vec2(0.5);
+            ivec2 t0 = ivec2(floor(grid));
+            vec2 f = clamp(grid - vec2(t0), 0.0, 1.0);
+            ivec2 a = clamp(t0, ivec2(0), size - ivec2(1));
+            ivec2 b = clamp(t0 + ivec2(1), ivec2(0), size - ivec2(1));
+            vec2 top = mix(texelFetch(alignment, a, 0).xy, texelFetch(alignment, ivec2(b.x, a.y), 0).xy, f.x);
+            vec2 bottom = mix(texelFetch(alignment, ivec2(a.x, b.y), 0).xy, texelFetch(alignment, b, 0).xy, f.x);
+            return mix(top, bottom, f.y) * 2.0;
+        }
+    """.trimIndent()
+
     /** Normalize native-grid samples before interpolation: merge confidence is not image alpha. */
     val lanczosOutput = buildLanczosOutput("""
         vec3 lanczosSource(ivec2 p) {
@@ -378,6 +411,8 @@ internal object GlesYuvSpatialShaders {
         uniform sampler2D uAccumulator;
         uniform sampler2D uCurrentY;
         uniform sampler2D uCurrentCbCr;
+        uniform sampler2D uAlignment;
+        uniform int uUseAlignment;
         uniform ivec2 uInputSize;
         uniform vec3 uTransformX;
         uniform vec3 uTransformY;
@@ -387,11 +422,14 @@ internal object GlesYuvSpatialShaders {
         ${source.prependIndent("        ")}
         ${GlesLanczosResampling.sampleRgb.prependIndent("        ")}
         ${brightenOutput.prependIndent("        ")}
+        ${interpolatedFlow.prependIndent("        ")}
 
         void main() {
             vec2 p = gl_FragCoord.xy - vec2(0.5);
             vec2 sourcePosition = vec2(dot(vec3(p, 1.0), uTransformX),
                                        dot(vec3(p, 1.0), uTransformY));
+            // Bracket frames are sampled through their flow to the reference; unset reads 0.
+            if (uUseAlignment != 0) sourcePosition += interpolatedFlow(uAlignment, sourcePosition);
             vec3 ycc = sampleLanczosRgb(sourcePosition);
             float cb = ycc.y - 0.5;
             float cr = ycc.z - 0.5;

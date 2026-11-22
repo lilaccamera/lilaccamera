@@ -279,6 +279,10 @@ class GlesYuvStacker(
     // against the old fixed model with `adb shell setprop debug.photon.yuv_stack.noise fixed`.
     private val measuredNoiseEnabled = !(RawStackRuntimeDebug.enabled &&
         SystemPropertiesUtil.get("debug.photon.yuv_stack.noise")?.trim()?.lowercase() == "fixed")
+    // Bracketed bright and dark frames are aligned to the reference before the HDR blend. Debug builds can
+    // compare against unaligned side frames with `adb shell setprop debug.photon.yuv_stack.hdr_align off`.
+    private val hdrSideAlignEnabled = !(RawStackRuntimeDebug.enabled &&
+        SystemPropertiesUtil.get("debug.photon.yuv_stack.hdr_align")?.trim()?.lowercase() == "off")
     // The reference frame counts fully; each other frame adds its mean merge weight.
     private var mergedWeightSum = 1.0
 
@@ -382,6 +386,7 @@ class GlesYuvStacker(
 
         timing.start("mode=HDR input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
         var succeeded = false
+        val startTime = System.currentTimeMillis()
         val originalThreadPriority = GlesGpuScheduler.lowerCurrentThreadPriority(TAG)
         try {
             timing.cpu("init.egl") { initEgl() }
@@ -440,23 +445,25 @@ class GlesYuvStacker(
                             currentToReferenceScale = currentToReferenceScale,
                         )
                     }
-                    HdrFrameRole.HIGH_EV -> {
+                    HdrFrameRole.HIGH_EV, HdrFrameRole.LOW_EV -> {
+                        val high = frame.role == HdrFrameRole.HIGH_EV
+                        val alignment = if (hdrSideAlignEnabled) {
+                            alignHdrSideFrame(
+                                refPyramid, curPyramid, referenceAlignmentProducts,
+                                currentToReferenceScale, frame.role,
+                            )
+                        } else {
+                            null
+                        }
                         renderHdrSideFrameToTexture(
                             yTexture = curY,
                             cbCrTexture = curCbCr,
-                            targetTexture = hdrHighTexture,
-                            label = "renderHdrHighTexture",
+                            targetTexture = if (high) hdrHighTexture else hdrLowTexture,
+                            label = if (high) "renderHdrHighTexture" else "renderHdrLowTexture",
+                            alignment = alignment,
                         )
-                        hasHighFrame = true
-                    }
-                    HdrFrameRole.LOW_EV -> {
-                        renderHdrSideFrameToTexture(
-                            yTexture = curY,
-                            cbCrTexture = curCbCr,
-                            targetTexture = hdrLowTexture,
-                            label = "renderHdrLowTexture",
-                        )
-                        hasLowFrame = true
+                        alignment?.let { freeTexturesEarly(it.texture) }
+                        if (high) hasHighFrame = true else hasLowFrame = true
                     }
                 }
                 timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
@@ -484,6 +491,9 @@ class GlesYuvStacker(
             )
             timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
             val result = readOutputBitmap() ?: return null
+            RawStackRuntimeDebug.i(TAG) {
+                "GLES HDR YUV stacking completed in ${System.currentTimeMillis() - startTime}ms"
+            }
             succeeded = true
             return result
         } catch (e: Exception) {
@@ -1385,6 +1395,7 @@ class GlesYuvStacker(
         guideTexture: Int,
         levels: List<TextureLevel>,
         currentToReferenceScale: Float,
+        grayLut: Int = 0,
     ) {
         bindFramebufferOutput(blockTexture, "prepareSpatialBlocks")
         GLES30.glViewport(0, 0, guideWidth, guideHeight)
@@ -1407,6 +1418,8 @@ class GlesYuvStacker(
         GLES30.glViewport(0, 0, guideWidth, guideHeight)
         GLES30.glUseProgram(guideProgram)
         bindTexture(guideProgram, "uBlocks", 0, blockTexture)
+        bindTexture(guideProgram, "uGrayLut", 1, if (grayLut != 0) grayLut else zeroFlowTexture)
+        GLES30.glUniform1i(uniform(guideProgram, "uUseGrayLut"), if (grayLut != 0) 1 else 0)
         GLES30.glUniform2i(uniform(guideProgram, "uGuideSize"), guideWidth, guideHeight)
         GLES30.glUniform1f(uniform(guideProgram, "uExposureScale"), currentToReferenceScale)
         GLES30.glUniform1f(uniform(guideProgram, "uNoiseAlpha"), NOISE_ALPHA * currentToReferenceScale)
@@ -1566,6 +1579,7 @@ class GlesYuvStacker(
         reference: List<TextureLevel>,
         current: List<TextureLevel>,
         referenceProducts: List<ReferenceAlignmentProducts>,
+        normalizeAllLevels: Boolean = false,
     ): Alignment {
         check(reference.size == current.size && reference.size == ALIGN_LEVEL_TILE_STRIDES.size)
         check(referenceProducts.size == reference.size)
@@ -1604,7 +1618,7 @@ class GlesYuvStacker(
                 } else {
                     ALIGN_LK_ITERATIONS_COARSER
                 },
-                normalize = levelIndex != 0,
+                normalize = normalizeAllLevels || levelIndex != 0,
                 referenceProducts = referenceProducts[levelIndex],
             )
         }
@@ -2140,11 +2154,162 @@ class GlesYuvStacker(
         finishFramebufferPass(label)
     }
 
+    /**
+     * Aligns a bright or dark bracket frame (already uploaded to curY/curCbCr) to the reference.
+     * Its grey level is histogram-matched to the reference first, and every pyramid level removes the
+     * per-tile mean difference that remains. The flow is median-smoothed into its own texture, which the
+     * caller frees after rendering the frame.
+     */
+    private fun alignHdrSideFrame(
+        referencePyramid: List<TextureLevel>,
+        currentPyramid: List<TextureLevel>,
+        referenceAlignmentProducts: List<ReferenceAlignmentProducts>,
+        currentToReferenceScale: Float,
+        role: HdrFrameRole,
+    ): Alignment {
+        // First pass unscaled, only to measure the side frame's brightness distribution.
+        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, currentPyramid, 1.0f)
+        val lut = matchGrayHistogram(
+            reference = readGrayLevel(referencePyramid[GRAY_MATCH_LEVEL]),
+            current = readGrayLevel(currentPyramid[GRAY_MATCH_LEVEL]),
+        )
+        val lutTexture = createFloatTexture(lut.size, 1, GLES30.GL_R32F, GLES30.GL_RED, lut, GLES30.GL_NEAREST)
+        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, currentPyramid, currentToReferenceScale, lutTexture)
+        freeTexturesEarly(lutTexture)
+        val alignment = alignPyramids(
+            referencePyramid,
+            currentPyramid,
+            referenceAlignmentProducts,
+            normalizeAllLevels = true,
+        )
+        val smoothed = medianSmoothFlow(
+            readFlowGrid(alignment), alignment.gridWidth, alignment.gridHeight, SIDE_FLOW_MEDIAN_RADIUS,
+        )
+        if (RawStackRuntimeDebug.enabled) {
+            logFlowStats(smoothed, alignment.gridWidth * alignment.gridHeight, role, currentToReferenceScale)
+        }
+        val texture = createFloatTexture(
+            alignment.gridWidth, alignment.gridHeight, GLES30.GL_RGBA32F, GLES30.GL_RGBA, smoothed, GLES30.GL_NEAREST,
+        )
+        return alignment.copy(texture = texture)
+    }
+
+    /**
+     * Maps the side frame's grey level (0..1, unscaled) to the reference grey level with the same rank.
+     * The camera's tone curve does not scale with exposure, so a single gain leaves bracket frames
+     * 5-25 % off in the mid-tones, which the alignment then reads as motion. Both inputs hold
+     * Fixed14 grey values of the same scene.
+     */
+    private fun matchGrayHistogram(reference: IntArray, current: IntArray): FloatArray {
+        val bins = GRAY_LUT_SIZE
+        fun histogram(values: IntArray) = IntArray(bins).also { h ->
+            for (v in values) h[(v.coerceIn(0, 16383) * bins) / 16384]++
+        }
+        val refHist = histogram(reference)
+        val curHist = histogram(current)
+        // Reference inverse CDF: value at rank q, linear inside a bin.
+        val refCdf = DoubleArray(bins + 1)
+        for (i in 0 until bins) refCdf[i + 1] = refCdf[i] + refHist[i].toDouble() / reference.size
+        fun refValueAt(q: Double): Float {
+            var bin = 0
+            while (bin < bins - 1 && refCdf[bin + 1] < q) bin++
+            val width = refCdf[bin + 1] - refCdf[bin]
+            val t = if (width > 0) ((q - refCdf[bin]) / width).coerceIn(0.0, 1.0) else 0.5
+            return ((bin + t) / bins).toFloat()
+        }
+        val lut = FloatArray(bins)
+        var below = 0.0
+        for (i in 0 until bins) {
+            val share = curHist[i].toDouble() / current.size
+            lut[i] = refValueAt(below + share / 2)
+            below += share
+            if (i > 0 && lut[i] < lut[i - 1]) lut[i] = lut[i - 1]
+        }
+        return lut
+    }
+
+    private fun readGrayLevel(level: TextureLevel): IntArray {
+        val count = level.width * level.height
+        val buffer = java.nio.ByteBuffer.allocateDirect(count * 16).order(java.nio.ByteOrder.nativeOrder())
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, readbackFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, level.texture, 0,
+        )
+        GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
+        checkFramebuffer("readGrayLevel")
+        GLES30.glReadPixels(0, 0, level.width, level.height, GLES30.GL_RGBA_INTEGER, GLES30.GL_INT, buffer)
+        checkGlError("readGrayLevel pixels")
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        val ints = buffer.asIntBuffer()
+        return IntArray(count) { ints.get(it * 4) }
+    }
+
+    /** Reads the RGBA32F flow grid back; xy is the flow in guide pixels. */
+    private fun readFlowGrid(alignment: Alignment): FloatArray {
+        val count = alignment.gridWidth * alignment.gridHeight
+        val buffer = java.nio.ByteBuffer.allocateDirect(count * 16).order(java.nio.ByteOrder.nativeOrder())
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, readbackFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, alignment.texture, 0,
+        )
+        GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
+        checkFramebuffer("readFlowGrid")
+        GLES30.glReadPixels(0, 0, alignment.gridWidth, alignment.gridHeight, GLES30.GL_RGBA, GLES30.GL_FLOAT, buffer)
+        checkGlError("readFlowGrid pixels")
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return FloatArray(count * 4).also { buffer.asFloatBuffer().get(it) }
+    }
+
+    /**
+     * Median of each flow component over a (2r+1)^2 tile window. Hand shake moves the whole frame smoothly,
+     * while single tiles jitter by a pixel or two in flat or noisy areas; sampled as is, that jitter breaks
+     * thin lines into offset 16-pixel pieces.
+     */
+    private fun medianSmoothFlow(flow: FloatArray, gridWidth: Int, gridHeight: Int, radius: Int): FloatArray {
+        val out = flow.copyOf()
+        val window = FloatArray((2 * radius + 1) * (2 * radius + 1))
+        for (y in 0 until gridHeight) for (x in 0 until gridWidth) {
+            for (c in 0..1) {
+                var n = 0
+                for (dy in -radius..radius) {
+                    val yy = y + dy
+                    if (yy < 0 || yy >= gridHeight) continue
+                    for (dx in -radius..radius) {
+                        val xx = x + dx
+                        if (xx < 0 || xx >= gridWidth) continue
+                        window[n++] = flow[(yy * gridWidth + xx) * 4 + c]
+                    }
+                }
+                java.util.Arrays.sort(window, 0, n)
+                out[(y * gridWidth + x) * 4 + c] = window[n / 2]
+            }
+        }
+        return out
+    }
+
+    private fun logFlowStats(flow: FloatArray, count: Int, role: HdrFrameRole, scale: Float) {
+        if (count <= 0) return
+        var sum = 0.0
+        var max = 0.0
+        for (i in 0 until count) {
+            // Flow is stored in guide pixels; the guide is half the input size.
+            val length = 2.0 * kotlin.math.hypot(flow[i * 4].toDouble(), flow[i * 4 + 1].toDouble())
+            sum += length
+            if (length > max) max = length
+        }
+        PLog.i(
+            TAG,
+            "HDR side align role=$role flow mean=${"%.2f".format(sum / count)} " +
+                "max=${"%.2f".format(max)} scale=${"%.3f".format(scale)}",
+        )
+    }
+
     private fun renderHdrSideFrameToTexture(
         yTexture: Int,
         cbCrTexture: Int,
         targetTexture: Int,
         label: String,
+        alignment: Alignment?,
     ) {
         val program = if (outputUpscaleEnabled) lanczosFrameOutputProgram else alignedFrameOutputProgram
         bindFramebufferOutput(targetTexture, label)
@@ -2152,6 +2317,8 @@ class GlesYuvStacker(
         GLES30.glUseProgram(program)
         bindTexture(program, "uCurrentY", 0, yTexture)
         bindTexture(program, "uCurrentCbCr", 1, cbCrTexture)
+        bindTexture(program, "uAlignment", 2, alignment?.texture ?: zeroFlowTexture)
+        GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uUseAlignment"), if (alignment != null) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uInputSize"), width, height)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uIsP010"), if (highPrecisionInput) 1 else 0)
         val transform = if (outputUpscaleEnabled) computeOutputResampleTransform() else computeRenderTransform()
@@ -2948,6 +3115,11 @@ class GlesYuvStacker(
         private const val ALIGN_LK_GRID_MIN = 1
         private const val MERGE_ALIGNMENT_GRID_MIN = 0
         private val ALIGN_PYRAMID_DOWNSAMPLE_STEPS = intArrayOf(2, 4, 4)
+        // Bracket brightness matching: a 1/8-size grey level is enough for the histogram.
+        private const val GRAY_MATCH_LEVEL = 2
+        private const val GRAY_LUT_SIZE = 1024
+        // 5x5 tiles of 16 px: smooth enough for thin lines, local enough for rotation and parallax.
+        private const val SIDE_FLOW_MEDIAN_RADIUS = 2
         private val ALIGN_LEVEL_TILE_STRIDES = intArrayOf(32, 32, 16, 8)
         private const val NOISE_ALPHA = 0.005f
         private const val NOISE_BETA = 0.001f
@@ -3509,6 +3681,8 @@ class GlesYuvStacker(
             precision highp float;
             uniform sampler2D uCurrentY;
             uniform sampler2D uCurrentCbCr;
+            uniform highp sampler2D uAlignment;
+            uniform int uUseAlignment;
             uniform ivec2 uInputSize;
             uniform int uIsP010;
             uniform int uDirectSource;
@@ -3516,6 +3690,8 @@ class GlesYuvStacker(
             uniform vec3 uTransformX;
             uniform vec3 uTransformY;
             out vec4 fragColor;
+
+            ${GlesYuvSpatialShaders.interpolatedFlow.prependIndent("            ")}
 
             vec3 sampleYcc(vec2 pixel) {
                 vec2 uv = (pixel + vec2(0.5)) / vec2(uInputSize);
@@ -3560,7 +3736,9 @@ class GlesYuvStacker(
             void main() {
                 ivec2 outP = ivec2(gl_FragCoord.xy);
                 vec2 maxInput = vec2(float(uInputSize.x - 1), float(uInputSize.y - 1));
-                vec2 source = clamp(referencePixel(outP), vec2(0.0), maxInput);
+                vec2 source = referencePixel(outP);
+                if (uUseAlignment != 0) source += interpolatedFlow(uAlignment, source);
+                source = clamp(source, vec2(0.0), maxInput);
                 vec3 ycc = sampleYcc(source);
                 fragColor = vec4(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0)), 1.0);
             }
