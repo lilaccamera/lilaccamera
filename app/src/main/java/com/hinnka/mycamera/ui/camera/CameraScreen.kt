@@ -807,6 +807,13 @@ fun CameraScreen(
                 previewMorphTo = previewBounds
                 previewMorphProgress.snapTo(1f)
                 closeCover()
+                // The cover's opacity follows a frame or more later: switch only once it is on screen, or the new
+                // layout shows uncovered first.
+                withTimeoutOrNull(200L) {
+                    snapshotFlow { previewTransitionCoverAlpha.value }.first { it >= 1f }
+                    withFrameNanos { }
+                    withFrameNanos { }
+                }
             }
             val token = previewTransitionToken
             onSwitch()
