@@ -245,11 +245,13 @@ internal fun LensSwitchTransitionOverlay(state: LensSwitchTransitionState, modif
 }
 
 internal suspend fun CameraGLSurfaceView.captureLastFrame(maxLongEdge: Int = SnapshotMaxLongEdge): Bitmap? {
-    if (width <= 0 || height <= 0 || !holder.surface.isValid) return null
-    val scale = minOf(1f, maxLongEdge.toFloat() / maxOf(width, height))
+    // Only the picture: the view can be larger than it.
+    val source = pictureRect ?: android.graphics.Rect(0, 0, width, height)
+    if (source.isEmpty || !holder.surface.isValid) return null
+    val scale = minOf(1f, maxLongEdge.toFloat() / maxOf(source.width(), source.height()))
     val bitmap = Bitmap.createBitmap(
-        (width * scale).roundToInt().coerceAtLeast(1),
-        (height * scale).roundToInt().coerceAtLeast(1),
+        (source.width() * scale).roundToInt().coerceAtLeast(1),
+        (source.height() * scale).roundToInt().coerceAtLeast(1),
         Bitmap.Config.ARGB_8888,
     )
     var retained = false
@@ -257,7 +259,7 @@ internal suspend fun CameraGLSurfaceView.captureLastFrame(maxLongEdge: Int = Sna
         // PixelCopy captures the last presented, fully graded frame. Wait for its callback
         // even on cancellation: recycling the destination while the copy runs is unsafe.
         val result = suspendCoroutine<Int> { continuation ->
-            PixelCopy.request(this, bitmap, { continuation.resume(it) }, Handler(Looper.getMainLooper()))
+            PixelCopy.request(this, source, bitmap, { continuation.resume(it) }, Handler(Looper.getMainLooper()))
         }
         if (result != PixelCopy.SUCCESS) {
             PLog.w("LensSwitchTransition", "Last preview frame unavailable: PixelCopy=$result")

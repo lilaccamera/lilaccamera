@@ -185,8 +185,18 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         }
     }
 
-    /** Whether the picture on screen was drawn at the view's current size, not stretched from an older size. */
-    fun hasDrawnAtCurrentSize(): Boolean = renderer.lastDrawnSize == ((width.toLong() shl 32) or height.toLong())
+    /** The picture's rectangle in this view, which can be larger than the picture; null = the whole view. */
+    var pictureRect: android.graphics.Rect? = null
+        private set
+
+    /** Main thread. The view keeps its size while the picture's shape changes; the renderer draws into [rect]. */
+    fun setPictureRect(rect: android.graphics.Rect?) {
+        if (rect == pictureRect) return
+        pictureRect = rect
+        val copy = rect?.let { android.graphics.Rect(it) }
+        queueEvent { renderer.setPictureRect(copy) }
+        requestRender()
+    }
 
     fun setCaptureAspectRatio(aspectRatio: Float) {
         queueEvent {

@@ -12,7 +12,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.Constraints
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -94,6 +100,10 @@ fun CameraPreviewGL(
     videoPreviewStabilizationEnabled: Boolean = false,
     videoPreviewStabilizationStrength: Float = 0f,
     videoPreviewStabilizationLookahead: Int = DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD,
+    // Where the preview surface sits, in root pixels. Set, the surface keeps this size and place while the picture
+    // (this composable's area) changes shape over it, and the renderer draws into the picture's rectangle; null, the
+    // surface is the picture.
+    surfaceBounds: androidx.compose.ui.geometry.Rect? = null,
     modifier: Modifier = Modifier
 ) {
     val rotationDegrees = OrientationObserver.rotationDegrees
@@ -167,12 +177,30 @@ fun CameraPreviewGL(
 
         Box(
             modifier = Modifier
-                .width(with(LocalDensity.current) { displayWidth.toDp() })
-                .height(with(LocalDensity.current) { displayHeight.toDp() })
+                .then(
+                    if (surfaceBounds != null) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .width(with(LocalDensity.current) { displayWidth.toDp() })
+                            .height(with(LocalDensity.current) { displayHeight.toDp() })
+                    }
+                )
                 .clipToBounds()
                 .onSizeChanged { size ->
                     viewWidth = size.width
                     viewHeight = size.height
+                }
+                .onGloballyPositioned { coordinates ->
+                    // The picture's place on the fixed surface, from the finished layout of this frame.
+                    if (surfaceBounds != null) {
+                        val origin = coordinates.positionInRoot()
+                        val left = origin.x.roundToInt() - surfaceBounds.left.roundToInt()
+                        val top = origin.y.roundToInt() - surfaceBounds.top.roundToInt()
+                        glSurfaceViewRef?.setPictureRect(
+                            android.graphics.Rect(left, top, left + coordinates.size.width, top + coordinates.size.height)
+                        )
+                    }
                 }
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -246,8 +274,6 @@ fun CameraPreviewGL(
                             }
                         }
 
-                        viewWidth = glSurfaceView.width
-                        viewHeight = glSurfaceView.height
                         glSurfaceView.setSensorOrientation(sensorOrientation)
                         glSurfaceView.setLensFacing(lensFacing)
                         glSurfaceView.setDeviceRotation(rotationDegrees.toInt())
@@ -341,7 +367,23 @@ fun CameraPreviewGL(
                         glSurfaceView.setFocusPeakingEnabled(focusPeakingEnabled)
                         glSurfaceView.setEyeFocusBusy(isEyeFocusBusy)
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = if (surfaceBounds == null) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier.layout { measurable, constraints ->
+                            val placeable = measurable.measure(
+                                Constraints.fixed(surfaceBounds.width.roundToInt(), surfaceBounds.height.roundToInt())
+                            )
+                            layout(constraints.maxWidth, constraints.maxHeight) {
+                                // Reading the position re-runs this placement whenever the picture moves; it can be
+                                // mid-layout here, so the picture rect is sent once layout is done (below).
+                                val origin = coordinates?.positionInRoot() ?: Offset.Zero
+                                val x = surfaceBounds.left.roundToInt() - origin.x.roundToInt()
+                                val y = surfaceBounds.top.roundToInt() - origin.y.roundToInt()
+                                placeable.place(x, y)
+                            }
+                        }
+                    }
                 )
             }
 
