@@ -1368,17 +1368,26 @@ fun CameraScreen(
             } else {
                 ((contentHeight - pictureHeight) / 2).coerceAtLeast(0.dp)
             }
-        val viewfinderTop = viewfinderTopFor(cardHeight, balance = !isXpan)
-        // The picture reaches up under the thumbwheel or pill (16:9, full screen): the wheel is drawn see-through.
-        val zoomOverPicture = viewfinderTop + cardHeight > contentHeight -
-            (CameraControlsLayoutDefaults.bottomPadding(zoomControl) +
-                (CameraControlsLayoutDefaults.ModeZoneHeight + CameraControlsLayoutDefaults.CaptureButtonSize) / 2 +
-                CameraControlsLayoutDefaults.zoomClearance(zoomControl))
         // The top line, the swipe-down row, the manual values and the guide pills stay where a 4:3 picture's
         // edges would put them, so they don't move when the aspect ratio changes.
         val overlayCardHeight = minOf(width * 4f / 3f, contentHeight)
         val overlayTop = viewfinderTopFor(overlayCardHeight, balance = true)
         val overlayBottom = overlayTop + overlayCardHeight
+        // A picture shorter than 4:3 (1:1) starts below the top line instead of under it, while it still clears
+        // the controls.
+        val viewfinderTop = viewfinderTopFor(cardHeight, balance = !isXpan).let { balanced ->
+            if (isXpan || cardHeight >= overlayCardHeight) {
+                balanced
+            } else {
+                val lowest = contentHeight - CameraControlsLayoutDefaults.collapsedControlsHeight(zoomControl) - cardHeight
+                maxOf(balanced, minOf(overlayTop + TopEdgeLineHeight, lowest))
+            }
+        }
+        // The picture reaches up under the thumbwheel or pill (16:9, full screen): the wheel is drawn see-through.
+        val zoomOverPicture = viewfinderTop + cardHeight > contentHeight -
+            (CameraControlsLayoutDefaults.bottomPadding(zoomControl) +
+                (CameraControlsLayoutDefaults.ModeZoneHeight + CameraControlsLayoutDefaults.CaptureButtonSize) / 2 +
+                CameraControlsLayoutDefaults.zoomClearance(zoomControl))
 
         val parameterRuler = @Composable { rulerModifier: Modifier ->
             val whiteBalanceCurrentValue = if (
