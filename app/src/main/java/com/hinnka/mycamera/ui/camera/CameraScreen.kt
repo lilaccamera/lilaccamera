@@ -2148,7 +2148,8 @@ fun CameraScreen(
                 sideControlInset = if (xpanFullSideWidth > 0.dp) {
                     lerp(
                         CameraControlsLayoutDefaults.SideMargin,
-                        (xpanFullSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2,
+                        // A slide that starts mid-slide can begin with strips narrower than a button.
+                        ((xpanFullSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2).coerceAtLeast(0.dp),
                         (xpanSideWidth / xpanFullSideWidth).coerceIn(0f, 1f)
                     )
                 } else {
