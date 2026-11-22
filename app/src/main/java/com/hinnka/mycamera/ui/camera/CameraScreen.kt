@@ -50,6 +50,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.hinnka.mycamera.ui.gallery.HeldFrameDim
+import com.hinnka.mycamera.ui.gallery.PHOTO_MORPH_MS
+import com.hinnka.mycamera.ui.gallery.PhotoMorphEasing
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -159,6 +161,12 @@ private const val HeldFrameRevealTimeoutMillis = 2_500L
 private const val PreviewMorphDurationMillis = 280
 // A ratio change on the running camera: the live picture is already under the held frame, so it only has to move.
 private const val QuickMorphDurationMillis = 160
+// XPAN's own controls come and go with the same fade as the camera screen returning from the viewer.
+private val XpanPartsFade = tween<Float>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
+private val XpanPartsMove = tween<androidx.compose.ui.unit.Dp>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
+
+// Where the XPAN side bars were last laid out, so they can fade out in place after XPAN is left.
+private class XpanSideLayout(val cardHeight: Dp, val sideControlsHeight: Dp, val sideWidth: Dp)
 private const val QuickRevealDurationMillis = 100
 // Eased progress at which the quick fade starts, so it ends about when the move does.
 private const val QuickRevealStartProgress = 0.85f
@@ -538,6 +546,9 @@ fun CameraScreen(
         else if (lux > WithdrawAboveLux && state.flashMode != 0) viewModel.setQuickFlash(false)
     }
     val isXpan = state.aspectRatio == AspectRatio.XPAN
+    val xpanSideLayoutHolder = remember { arrayOfNulls<XpanSideLayout>(1) }
+    // The zoom control XPAN hides fades out and back in rather than vanishing.
+    val zoomControlShown by animateFloatAsState(if (isXpan) 0f else 1f, XpanPartsFade, label = "zoomControlShown")
     // XPAN has no zoom control; its footer keeps the collar's spacing.
     val zoomControl = if (isXpan) ZoomControl.COLLAR else zoomControlChoice
     val burstCapturingCount = viewModel.burstImageCount
@@ -1900,7 +1911,12 @@ fun CameraScreen(
 
                     }
 
-                    if (isXpan) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isXpan,
+                        modifier = Modifier.fillMaxSize(),
+                        enter = fadeIn(XpanPartsFade),
+                        exit = fadeOut(XpanPartsFade)
+                    ) {
                         CornerOverlay(
                             modifier = Modifier.fillMaxSize(),
                             radius = XpanViewfinderInnerBorder,
@@ -1920,8 +1936,17 @@ fun CameraScreen(
                     contentHeight - CameraControlsLayoutDefaults.CaptureAreaHeight -
                         CameraControlsLayoutDefaults.CaptureClearance
                 )
-                val sideControlsHeight = (sideControlsBottom - viewfinderTop)
-                    .coerceIn(0.dp, cardHeight)
+                xpanSideLayoutHolder[0] = XpanSideLayout(
+                    cardHeight,
+                    (sideControlsBottom - viewfinderTop).coerceIn(0.dp, cardHeight),
+                    xpanSideWidth,
+                )
+            }
+            AnimatedVisibility(visible = isXpan, enter = fadeIn(XpanPartsFade), exit = fadeOut(XpanPartsFade)) {
+                val xpanSides = xpanSideLayoutHolder[0] ?: return@AnimatedVisibility
+                val cardHeight = xpanSides.cardHeight
+                val sideControlsHeight = xpanSides.sideControlsHeight
+                val xpanSideWidth = xpanSides.sideWidth
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2051,9 +2076,10 @@ fun CameraScreen(
                 onQuickSettingsClick = {
                     activePanel = if (activePanel == ActivePanel.SETTINGS) ActivePanel.NONE else ActivePanel.SETTINGS
                 },
-                zoomCollar = if (!isXpan && activePanel == ActivePanel.NONE) {
+                zoomCollar = if ((!isXpan || zoomControlShown > 0f) && activePanel == ActivePanel.NONE) {
                     { fold ->
-                        if (zoomControl == ZoomControl.COLLAR) ZoomCollar(
+                        // The user's own control while it fades out: XPAN itself always uses the collar.
+                        if (zoomControlChoice == ZoomControl.COLLAR) ZoomCollar(
                             viewModel = viewModel,
                             zoomRatio = viewModel.zoomRatioByMain,
                             availableCameras = state.availableCameras,
@@ -2061,9 +2087,10 @@ fun CameraScreen(
                             enabled = state.getCurrentCameraInfo() != null,
                             onZoom = { setZoomWithPreviewTransition(it) },
                             onStop = { animateZoomStopWithPreviewTransition(it) },
-                            fold = fold
+                            fold = fold,
+                            modifier = Modifier.graphicsLayer { alpha = zoomControlShown }
                         ) else ZoomDial(
-                            kind = zoomControl,
+                            kind = zoomControlChoice,
                             overPicture = zoomOverPicture,
                             viewModel = viewModel,
                             zoomRatio = viewModel.zoomRatioByMain,
@@ -2072,7 +2099,8 @@ fun CameraScreen(
                             enabled = state.getCurrentCameraInfo() != null,
                             onZoom = { setZoomWithPreviewTransition(it) },
                             onReading = { noteLine.say(it, icon = AppIcons.ZoomInLine, holdMs = 1000L) },
-                            fold = fold
+                            fold = fold,
+                            modifier = Modifier.graphicsLayer { alpha = zoomControlShown }
                         )
                     }
                 } else {
@@ -3020,7 +3048,10 @@ private fun Controls(
                 else -> CameraShootingMode.PHOTO
             }
             val line = modeLine
-            if (!isXpan) Spacer(Modifier.height(CameraControlsLayoutDefaults.zoomRise(zoomControl)))
+            val zoomRise by animateDpAsState(
+                if (isXpan) 0.dp else CameraControlsLayoutDefaults.zoomRise(zoomControl), XpanPartsMove, label = "zoomRise"
+            )
+            Spacer(Modifier.height(zoomRise))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
