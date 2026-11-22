@@ -166,6 +166,7 @@ internal fun CameraTopSheet(
     aspectRatio: AspectRatio,
     topSheetAspectRatios: List<AspectRatio>,
     onAspectRatioChange: (AspectRatio) -> Unit,
+    aspectRatioChangeRestartsCamera: (AspectRatio) -> Boolean,
     videoConfig: VideoConfig,
     videoCapabilities: VideoCapabilities,
     onVideoResolutionClick: () -> Unit,
@@ -295,8 +296,8 @@ internal fun CameraTopSheet(
         }
     }
 
-    // Each aspect change rebuilds the camera session, so taps only move the label; the last one
-    // applies once the taps pause. Kept outside the sheet so closing it still applies the choice.
+    // A ratio that rebuilds the camera session waits: taps only move the label, and the last one applies once
+    // the taps pause. Kept outside the sheet so closing it still applies the choice. Other ratios apply at once.
     var pendingAspect by remember { mutableStateOf<AspectRatio?>(null) }
     LaunchedEffect(pendingAspect) {
         val target = pendingAspect ?: return@LaunchedEffect
@@ -342,7 +343,13 @@ internal fun CameraTopSheet(
                 aspectRatio = shownAspect,
                 onAspectClick = {
                     val ratios = AspectRatio.sanitizeTopSheetRatios(topSheetAspectRatios)
-                    pendingAspect = ratios[(ratios.indexOf(shownAspect) + 1).mod(ratios.size)]
+                    val next = ratios[(ratios.indexOf(shownAspect) + 1).mod(ratios.size)]
+                    if (aspectRatioChangeRestartsCamera(next)) {
+                        pendingAspect = next
+                    } else {
+                        pendingAspect = null
+                        if (next != aspectRatio) onAspectRatioChange(next)
+                    }
                 },
                 // The front camera flashes with the screen: off or on, a torch left from the back camera counts as off.
                 flashMode = if (isFrontCamera && flashMode != 1) 0 else flashMode,
