@@ -537,6 +537,10 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     var onMeteringUpdated: ((Double, Double) -> Unit)? = null
     var onHighlightPointUpdated: ((Float, Float) -> Unit)? = null
     var onFirstFrameRendered: (() -> Unit)? = null
+    // Size of the last drawn picture, packed width shl 32 or height: after a resize the view shows its old picture
+    // stretched until a frame is drawn at the new size, which on lilac waits for the next camera frame.
+    @Volatile var lastDrawnSize = 0L
+        private set
 
     /**
      * Called on the GL thread when the driver has dropped this context after GPU faults. Adreno reports this
@@ -1452,6 +1456,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             )
         }
         checkGlContextAlive()
+        lastDrawnSize = (viewportWidth.toLong() shl 32) or viewportHeight.toLong()
         if (cameraFrameUpdated && !firstFrameRendered) {
             firstFrameRendered = true
             onFirstFrameRendered?.invoke()

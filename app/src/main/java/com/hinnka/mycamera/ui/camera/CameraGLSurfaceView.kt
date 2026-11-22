@@ -185,6 +185,9 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         }
     }
 
+    /** Whether the picture on screen was drawn at the view's current size, not stretched from an older size. */
+    fun hasDrawnAtCurrentSize(): Boolean = renderer.lastDrawnSize == ((width.toLong() shl 32) or height.toLong())
+
     fun setCaptureAspectRatio(aspectRatio: Float) {
         queueEvent {
             renderer.setCaptureAspectRatio(aspectRatio)

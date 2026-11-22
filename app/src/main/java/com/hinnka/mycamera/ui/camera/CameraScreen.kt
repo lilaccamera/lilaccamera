@@ -812,9 +812,12 @@ fun CameraScreen(
             onSwitch()
             if (!restartsCamera) {
                 // Nothing to wait for but the move: fade as it ends.
-                withTimeoutOrNull(QuickMorphDurationMillis + 300L) {
+                withTimeoutOrNull(QuickMorphDurationMillis + 600L) {
                     snapshotFlow { previewMorphProgress.value }.first { it < 1f }
                     snapshotFlow { previewMorphProgress.value }.first { it >= QuickRevealStartProgress }
+                    // The live view under the frame shows a stretched picture until it has drawn at its new size.
+                    while (viewModel.glSurfaceView?.hasDrawnAtCurrentSize() == false) withFrameNanos { }
+                    withFrameNanos { }
                 }
                 if (previewTransitionToken == token && previewTransitionActive) {
                     previewTransitionRevealing = true
