@@ -1041,7 +1041,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             prefs.separateVideoLutEnabled && update.lutId != null
         val targetAspectRatio = update.aspectRatio?.value
         val needsCameraReopen =
-            targetAspectRatio != null && targetAspectRatio != currentState.aspectRatio ||
+            targetAspectRatio != null && aspectRatioChangeRestartsCamera(targetAspectRatio) ||
                 desiredUseRaw != prefs.useRaw ||
                 desiredMultiFrameOutputScale != currentState.multiFrameOutputScale
 
@@ -1059,8 +1059,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             setLut(it.value, persist = false)
         }
 
+        val previewSizeBeforeRatio = cameraController.state.value.currentPreviewSize
         update.aspectRatio?.let {
             cameraController.setAspectRatio(it.value)
+        }
+        // A new viewfinder size rebuilds the preview view; the camera then opens on its new surface,
+        // as after a mode switch. Reopening on the old surface first would open it twice, with black between.
+        val reopenOnNewSurface = needsCameraReopen && !captureModeWillChange &&
+            cameraController.state.value.currentPreviewSize != previewSizeBeforeRatio
+        if (reopenOnNewSurface) {
+            currentSurfaceTexture = null
+            cameraController.closeCamera()
         }
 
         if (desiredUseMultipleExposure != prefs.useMultipleExposure) {
@@ -1161,7 +1170,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         // Reopen before saving: the camera reads the controller's state, not the saved settings, and
         // waiting for the settings write held every Photo/Pro switch for 0.25 to 0.3 s on lilac.
-        if (reconfigureCameraIfNeeded && needsCameraReopen && !captureModeWillChange) {
+        if (reconfigureCameraIfNeeded && needsCameraReopen && !captureModeWillChange && !reopenOnNewSurface) {
             reopenCamera()
         }
 
@@ -4214,6 +4223,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
     }
+
+    /** False when [ratio] keeps the open session's stream sizes: then only the crop changes, with no restart. */
+    fun aspectRatioChangeRestartsCamera(ratio: AspectRatio): Boolean =
+        ratio != state.value.aspectRatio && cameraController.aspectRatioChangeNeedsReopen(ratio)
 
     fun setTopSheetAspectRatios(ratios: List<AspectRatio>) {
         val sanitizedRatios = AspectRatio.sanitizeTopSheetRatios(ratios)

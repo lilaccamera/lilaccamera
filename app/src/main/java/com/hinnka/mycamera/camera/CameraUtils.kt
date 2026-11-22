@@ -59,8 +59,6 @@ object CameraUtils {
             val bestMatching = matchingSizes.filter { it.height <= 1080 }.maxByOrNull { it.width * it.height }
                 ?: matchingSizes.minByOrNull { it.width * it.height }
 
-            if (bestMatching != null) return bestMatching
-
             // 没有精确匹配的比例时（如 XPAN 65:24），需要选择一个能覆盖目标比例的预览尺寸。
             // 关键：必须与 getBestCaptureSize 使用相同的选择策略（选择最宽的尺寸），
             // 否则预览和拍摄从不同基础比例裁切到目标比例时，FOV 会不一致。
@@ -84,8 +82,14 @@ object CameraUtils {
                     .maxByOrNull { it.width * it.height }
                     ?: captureMatchingSizes.minByOrNull { it.width * it.height }
                 
-                if (bestCaptureMatching != null) return bestCaptureMatching
+                // A small exact-shape size (720x480 for 3:2) must not beat this stream cropped to the ratio.
+                fun Size.croppedPixels() =
+                    minOf(width.toFloat(), height * sensorRatio) * minOf(height.toFloat(), width / sensorRatio)
+                if (bestCaptureMatching != null &&
+                    (bestMatching == null || bestCaptureMatching.croppedPixels() > bestMatching.croppedPixels())
+                ) return bestCaptureMatching
             }
+            if (bestMatching != null) return bestMatching
 
             // 最终回退：选择高度 >= 1080 中最小的一个
             return previewSizes.filter { it.height >= 1080 }.minByOrNull { it.width } ?: Size(1440, 1080)

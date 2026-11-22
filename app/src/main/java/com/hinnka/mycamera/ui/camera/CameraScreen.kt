@@ -50,6 +50,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.hinnka.mycamera.ui.gallery.HeldFrameDim
+import com.hinnka.mycamera.ui.gallery.PHOTO_MORPH_MS
+import com.hinnka.mycamera.ui.gallery.PhotoMorphEasing
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -121,6 +123,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import java.io.File
 import kotlin.math.*
 import com.hinnka.mycamera.ui.icons.AppIcons
@@ -129,6 +133,7 @@ import com.hinnka.mycamera.ui.components.ThumbnailCorner
 import com.hinnka.mycamera.ui.components.ThumbnailEdgeRing
 import com.hinnka.mycamera.ui.settings.SettingsTarget
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.foundation.Canvas
@@ -155,6 +160,17 @@ internal enum class CameraShootingMode {
 private const val PreviewTransitionRevealDurationMillis = 130
 private const val HeldFrameRevealTimeoutMillis = 2_500L
 private const val PreviewMorphDurationMillis = 280
+// A ratio change on the running camera: the live picture is already under the held frame, so it only has to move.
+private const val QuickMorphDurationMillis = 160
+// XPAN's own controls come and go with the same fade as the camera screen returning from the viewer.
+private val XpanPartsFade = tween<Float>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
+private val XpanPartsMove = tween<androidx.compose.ui.unit.Dp>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
+
+// Where the XPAN side bars were last laid out, so they can fade out in place after XPAN is left.
+private class XpanSideLayout(val cardHeight: Dp, val sideControlsHeight: Dp, val sideWidth: Dp)
+private const val QuickRevealDurationMillis = 100
+// Eased progress at which the quick fade starts, so it ends about when the move does.
+private const val QuickRevealStartProgress = 0.85f
 private const val ControlsArrivalDurationMillis = 200
 private val ControlsArrivalEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
@@ -531,6 +547,9 @@ fun CameraScreen(
         else if (lux > WithdrawAboveLux && state.flashMode != 0) viewModel.setQuickFlash(false)
     }
     val isXpan = state.aspectRatio == AspectRatio.XPAN
+    val xpanSideLayoutHolder = remember { arrayOfNulls<XpanSideLayout>(1) }
+    // The zoom control XPAN hides fades out and back in rather than vanishing.
+    val zoomControlShown by animateFloatAsState(if (isXpan) 0f else 1f, XpanPartsFade, label = "zoomControlShown")
     // XPAN has no zoom control; its footer keeps the collar's spacing.
     val zoomControl = if (isXpan) ZoomControl.COLLAR else zoomControlChoice
     val burstCapturingCount = viewModel.burstImageCount
@@ -695,10 +714,14 @@ fun CameraScreen(
     val previewSize = state.currentPreviewSize
     val previewAspectRatio = state.getPreviewAspectRatio()
     // Black at start-up, the held frame at a switch; it fades out when the first live frame is drawn.
+    var previewMorphDurationMillis by remember { mutableIntStateOf(PreviewMorphDurationMillis) }
+    var previewRevealDurationMillis by remember { mutableIntStateOf(PreviewTransitionRevealDurationMillis) }
+    // The held frame moves over the live picture (no restart); black behind it hides the live edges until it fades.
+    var previewTransitionOverLive by remember { mutableStateOf(false) }
     val previewTransitionCoverAlpha = animateFloatAsState(
         targetValue = if (previewTransitionActive && previewTransitionCovered && !previewTransitionRevealing) 1f else 0f,
         animationSpec = if (previewTransitionActive && previewTransitionRevealing) {
-            tween(durationMillis = PreviewTransitionRevealDurationMillis, easing = LinearEasing)
+            tween(durationMillis = previewRevealDurationMillis, easing = LinearEasing)
         } else {
             snap()
         },
@@ -720,7 +743,7 @@ fun CameraScreen(
         previewMorphFrom = androidx.compose.ui.geometry.lerp(previewMorphFrom ?: shown, shown, previewMorphProgress.value)
         previewMorphTo = target
         previewMorphProgress.snapTo(0f)
-        previewMorphProgress.animateTo(1f, tween(PreviewMorphDurationMillis, easing = FastOutSlowInEasing))
+        previewMorphProgress.animateTo(1f, tween(previewMorphDurationMillis, easing = FastOutSlowInEasing))
     }
 
     fun cancelZoomStopAnimation() {
@@ -760,7 +783,7 @@ fun CameraScreen(
         if (!previewTransitionActive) previewTransitionFrame = null
     }
 
-    fun runPreviewTransition(covered: Boolean = true, onSwitch: () -> Unit) {
+    fun runPreviewTransition(covered: Boolean = true, restartsCamera: Boolean = true, onSwitch: () -> Unit) {
         cancelZoomStopAnimation()
         lensSwitchTransition.cancel()
         fun closeCover() {
@@ -768,8 +791,12 @@ fun CameraScreen(
             previewTransitionActive = true
             previewTransitionRevealing = false
             previewTransitionToken += 1
-            previewTransitionAwaitingResume = true
+            previewTransitionAwaitingResume = restartsCamera
             previewTransitionSawPause = false
+            previewTransitionOverLive = !restartsCamera
+            previewMorphDurationMillis = if (restartsCamera) PreviewMorphDurationMillis else QuickMorphDurationMillis
+            previewRevealDurationMillis =
+                if (restartsCamera) PreviewTransitionRevealDurationMillis else QuickRevealDurationMillis
         }
         if (!covered) closeCover()
         scope.launch {
@@ -780,8 +807,34 @@ fun CameraScreen(
                 previewMorphTo = previewBounds
                 previewMorphProgress.snapTo(1f)
                 closeCover()
+                // The cover's opacity follows a frame or more later: switch only once it is on screen, or the new
+                // layout shows uncovered first.
+                withTimeoutOrNull(200L) {
+                    snapshotFlow { previewTransitionCoverAlpha.value }.first { it >= 1f }
+                    withFrameNanos { }
+                    withFrameNanos { }
+                }
             }
+            val token = previewTransitionToken
             onSwitch()
+            if (!restartsCamera) {
+                // Nothing to wait for but the move: fade as it ends.
+                withTimeoutOrNull(QuickMorphDurationMillis + 600L) {
+                    snapshotFlow { previewMorphProgress.value }.first { it < 1f }
+                    snapshotFlow { previewMorphProgress.value }.first { it >= QuickRevealStartProgress }
+                    // The live view under the frame shows a stretched picture until it has drawn at its new size.
+                    while (viewModel.glSurfaceView?.hasDrawnAtCurrentSize() == false) withFrameNanos { }
+                    withFrameNanos { }
+                }
+                if (previewTransitionToken == token && previewTransitionActive) {
+                    previewTransitionRevealing = true
+                    delay(QuickRevealDurationMillis.toLong())
+                    if (previewTransitionToken == token) {
+                        previewTransitionActive = false
+                        previewTransitionOverLive = false
+                    }
+                }
+            }
         }
     }
 
@@ -971,12 +1024,22 @@ fun CameraScreen(
 
     fun presetRequiresPreviewTransition(preset: CameraPreset?): Boolean {
         if (state.captureMode == CaptureMode.VIDEO) return false
-        val targetAspectRatio = presetTargetAspectRatio(preset)
-        return targetAspectRatio != state.aspectRatio
+        return viewModel.aspectRatioChangeRestartsCamera(presetTargetAspectRatio(preset))
+    }
+
+    // A new viewfinder size or mode rebuilds the preview view, which stays black until it draws its first frame
+    // (its GL setup can finish well after the camera's first frame); the cover waits for that frame too.
+    val previewViewKey = Triple(previewSize.width, previewSize.height, state.captureMode)
+    var lastPreviewViewKey by remember { mutableStateOf(previewViewKey) }
+    LaunchedEffect(previewViewKey) {
+        if (previewViewKey != lastPreviewViewKey) {
+            lastPreviewViewKey = previewViewKey
+            viewModel.onPreviewViewGone()
+        }
     }
 
     val previewShowingFrames = state.isPreviewActive && state.previewFirstFrameTimestampNs != null
-    LaunchedEffect(previewTransitionToken, previewShowingFrames, previewTransitionAwaitingResume) {
+    LaunchedEffect(previewTransitionToken, previewShowingFrames, previewTransitionAwaitingResume, previewFrameRendered) {
         if (!previewTransitionAwaitingResume) return@LaunchedEffect
 
         if (!previewShowingFrames) {
@@ -984,7 +1047,7 @@ fun CameraScreen(
             return@LaunchedEffect
         }
 
-        if (previewTransitionSawPause) {
+        if (previewTransitionSawPause && previewFrameRendered) {
             // Reveal on the restarted camera's first frame, not a fixed 80 ms after it starts.
             previewTransitionRevealing = true
             delay(PreviewTransitionRevealDurationMillis.toLong())
@@ -1023,6 +1086,8 @@ fun CameraScreen(
     LaunchedEffect(previewTransitionToken) {
         if (previewTransitionToken == 0) return@LaunchedEffect
         delay(700)
+        // A rebuilt preview view gets more time to draw before the cover lifts anyway.
+        withTimeoutOrNull(HeldFrameRevealTimeoutMillis) { snapshotFlow { previewFrameRendered }.first { it } }
         if (previewTransitionAwaitingResume) {
             previewTransitionRevealing = true
             delay(PreviewTransitionRevealDurationMillis.toLong())
@@ -1310,17 +1375,26 @@ fun CameraScreen(
             } else {
                 ((contentHeight - pictureHeight) / 2).coerceAtLeast(0.dp)
             }
-        val viewfinderTop = viewfinderTopFor(cardHeight, balance = !isXpan)
-        // The picture reaches up under the thumbwheel or pill (16:9, full screen): the wheel is drawn see-through.
-        val zoomOverPicture = viewfinderTop + cardHeight > contentHeight -
-            (CameraControlsLayoutDefaults.bottomPadding(zoomControl) +
-                (CameraControlsLayoutDefaults.ModeZoneHeight + CameraControlsLayoutDefaults.CaptureButtonSize) / 2 +
-                CameraControlsLayoutDefaults.zoomClearance(zoomControl))
         // The top line, the swipe-down row, the manual values and the guide pills stay where a 4:3 picture's
         // edges would put them, so they don't move when the aspect ratio changes.
         val overlayCardHeight = minOf(width * 4f / 3f, contentHeight)
         val overlayTop = viewfinderTopFor(overlayCardHeight, balance = true)
         val overlayBottom = overlayTop + overlayCardHeight
+        // A picture shorter than 4:3 (1:1) starts below the top line instead of under it, while it still clears
+        // the controls.
+        val viewfinderTop = viewfinderTopFor(cardHeight, balance = !isXpan).let { balanced ->
+            if (isXpan || cardHeight >= overlayCardHeight) {
+                balanced
+            } else {
+                val lowest = contentHeight - CameraControlsLayoutDefaults.collapsedControlsHeight(zoomControl) - cardHeight
+                maxOf(balanced, minOf(overlayTop + TopEdgeLineHeight, lowest))
+            }
+        }
+        // The picture reaches up under the thumbwheel or pill (16:9, full screen): the wheel is drawn see-through.
+        val zoomOverPicture = viewfinderTop + cardHeight > contentHeight -
+            (CameraControlsLayoutDefaults.bottomPadding(zoomControl) +
+                (CameraControlsLayoutDefaults.ModeZoneHeight + CameraControlsLayoutDefaults.CaptureButtonSize) / 2 +
+                CameraControlsLayoutDefaults.zoomClearance(zoomControl))
 
         val parameterRuler = @Composable { rulerModifier: Modifier ->
             val whiteBalanceCurrentValue = if (
@@ -1857,7 +1931,12 @@ fun CameraScreen(
 
                     }
 
-                    if (isXpan) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isXpan,
+                        modifier = Modifier.fillMaxSize(),
+                        enter = fadeIn(XpanPartsFade),
+                        exit = fadeOut(XpanPartsFade)
+                    ) {
                         CornerOverlay(
                             modifier = Modifier.fillMaxSize(),
                             radius = XpanViewfinderInnerBorder,
@@ -1877,8 +1956,17 @@ fun CameraScreen(
                     contentHeight - CameraControlsLayoutDefaults.CaptureAreaHeight -
                         CameraControlsLayoutDefaults.CaptureClearance
                 )
-                val sideControlsHeight = (sideControlsBottom - viewfinderTop)
-                    .coerceIn(0.dp, cardHeight)
+                xpanSideLayoutHolder[0] = XpanSideLayout(
+                    cardHeight,
+                    (sideControlsBottom - viewfinderTop).coerceIn(0.dp, cardHeight),
+                    xpanSideWidth,
+                )
+            }
+            AnimatedVisibility(visible = isXpan, enter = fadeIn(XpanPartsFade), exit = fadeOut(XpanPartsFade)) {
+                val xpanSides = xpanSideLayoutHolder[0] ?: return@AnimatedVisibility
+                val cardHeight = xpanSides.cardHeight
+                val sideControlsHeight = xpanSides.sideControlsHeight
+                val xpanSideWidth = xpanSides.sideWidth
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2008,9 +2096,10 @@ fun CameraScreen(
                 onQuickSettingsClick = {
                     activePanel = if (activePanel == ActivePanel.SETTINGS) ActivePanel.NONE else ActivePanel.SETTINGS
                 },
-                zoomCollar = if (!isXpan && activePanel == ActivePanel.NONE) {
+                zoomCollar = if ((!isXpan || zoomControlShown > 0f) && activePanel == ActivePanel.NONE) {
                     { fold ->
-                        if (zoomControl == ZoomControl.COLLAR) ZoomCollar(
+                        // The user's own control while it fades out: XPAN itself always uses the collar.
+                        if (zoomControlChoice == ZoomControl.COLLAR) ZoomCollar(
                             viewModel = viewModel,
                             zoomRatio = viewModel.zoomRatioByMain,
                             availableCameras = state.availableCameras,
@@ -2018,9 +2107,10 @@ fun CameraScreen(
                             enabled = state.getCurrentCameraInfo() != null,
                             onZoom = { setZoomWithPreviewTransition(it) },
                             onStop = { animateZoomStopWithPreviewTransition(it) },
-                            fold = fold
+                            fold = fold,
+                            modifier = Modifier.graphicsLayer { alpha = zoomControlShown }
                         ) else ZoomDial(
-                            kind = zoomControl,
+                            kind = zoomControlChoice,
                             overPicture = zoomOverPicture,
                             viewModel = viewModel,
                             zoomRatio = viewModel.zoomRatioByMain,
@@ -2029,7 +2119,8 @@ fun CameraScreen(
                             enabled = state.getCurrentCameraInfo() != null,
                             onZoom = { setZoomWithPreviewTransition(it) },
                             onReading = { noteLine.say(it, icon = AppIcons.ZoomInLine, holdMs = 1000L) },
-                            fold = fold
+                            fold = fold,
+                            modifier = Modifier.graphicsLayer { alpha = zoomControlShown }
                         )
                     }
                 } else {
@@ -2085,8 +2176,26 @@ fun CameraScreen(
                     val to = previewMorphTo
                     if (cover <= 0f || from == null || to == null) return@Canvas
                     val rect = androidx.compose.ui.geometry.lerp(from, to, previewMorphProgress.value).translate(-layerOrigin)
-                    // Fades on the new camera's first frame, even while it is still moving.
-                    drawCenterCropped(frame, rect, alpha = cover)
+                    if (previewTransitionOverLive) {
+                        val target = to.translate(-layerOrigin)
+                        drawRect(Color.Black, target.topLeft, target.size, alpha = cover)
+                        // Same stream: the picture moves to where its scene sits in the new viewfinder, at that
+                        // scale, so it lines up with the live picture it fades into; the frame only crops it.
+                        val streamRatio = previewSize.let { minOf(it.width, it.height).toFloat() / maxOf(it.width, it.height) }
+                        val end = sameStreamPictureRect(from, to, streamRatio)
+                        val picture = androidx.compose.ui.geometry.lerp(from, end, previewMorphProgress.value).translate(-layerOrigin)
+                        clipRect(rect.left, rect.top, rect.right, rect.bottom) {
+                            drawImage(
+                                image = frame,
+                                dstOffset = IntOffset(picture.left.roundToInt(), picture.top.roundToInt()),
+                                dstSize = IntSize(picture.width.roundToInt(), picture.height.roundToInt()),
+                                alpha = cover
+                            )
+                        }
+                    } else {
+                        // Fades on the new camera's first frame, even while it is still moving.
+                        drawCenterCropped(frame, rect, alpha = cover)
+                    }
                     if (frame === returnFrameImage) drawRect(Color.Black, rect.topLeft, rect.size, alpha = HeldFrameDim * cover)
                 }
             }
@@ -2583,7 +2692,14 @@ fun CameraScreen(
             onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
             aspectRatio = state.aspectRatio,
             topSheetAspectRatios = topSheetAspectRatios,
-            onAspectRatioChange = { runPreviewTransition { viewModel.setAspectRatio(it) } },
+            aspectRatioChangeRestartsCamera = viewModel::aspectRatioChangeRestartsCamera,
+            onAspectRatioChange = {
+                if (it != state.aspectRatio) {
+                    runPreviewTransition(restartsCamera = viewModel.aspectRatioChangeRestartsCamera(it)) {
+                        viewModel.setAspectRatio(it)
+                    }
+                }
+            },
             videoConfig = state.videoConfig,
             videoCapabilities = state.videoCapabilities,
             onVideoResolutionClick = { cycleVideoResolution(state)?.let(viewModel::setVideoResolution) },
@@ -2967,7 +3083,10 @@ private fun Controls(
                 else -> CameraShootingMode.PHOTO
             }
             val line = modeLine
-            if (!isXpan) Spacer(Modifier.height(CameraControlsLayoutDefaults.zoomRise(zoomControl)))
+            val zoomRise by animateDpAsState(
+                if (isXpan) 0.dp else CameraControlsLayoutDefaults.zoomRise(zoomControl), XpanPartsMove, label = "zoomRise"
+            )
+            Spacer(Modifier.height(zoomRise))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3329,6 +3448,23 @@ private fun GraphicsLayerScope.makeRoom(side: Float, direction: Float) {
 }
 
 /** Fills [rect] with [image], cropped around its centre to the rectangle's shape. */
+/**
+ * Where the picture shown in [from] appears in the viewfinder [to] when both are centre crops of one stream
+ * ([streamRatio] = its short side over its long side, the viewfinder being upright).
+ */
+private fun sameStreamPictureRect(from: Rect, to: Rect, streamRatio: Float): Rect {
+    if (from.height <= 0f || to.height <= 0f || streamRatio <= 0f) return to
+    // A crop of the stream in stream heights: narrower shapes keep the full height, wider ones the full width.
+    fun crop(ratio: Float) = if (ratio <= streamRatio) {
+        androidx.compose.ui.geometry.Size(ratio, 1f)
+    } else {
+        androidx.compose.ui.geometry.Size(streamRatio, streamRatio / ratio)
+    }
+    val fromCrop = crop(from.width / from.height)
+    val scale = to.width / crop(to.width / to.height).width
+    return Rect(to.center - Offset(fromCrop.width * scale / 2f, fromCrop.height * scale / 2f), fromCrop * scale)
+}
+
 private fun DrawScope.drawCenterCropped(image: ImageBitmap, rect: Rect, alpha: Float = 1f) {
     if (rect.width <= 0f || rect.height <= 0f) return
     val scale = maxOf(rect.width / image.width, rect.height / image.height)

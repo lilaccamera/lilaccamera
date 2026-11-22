@@ -418,6 +418,18 @@ class Camera2Controller(private val context: Context) {
     // "streamCameraId:format" profiles whose high-resolution-only capture size failed session configuration
     private val failedHighResolutionCaptureProfiles = mutableSetOf<String>()
     private var activeHighResolutionCaptureProfile: String? = null
+
+    // What the open Photo session chose its viewfinder and capture sizes from; null while no Photo session is open.
+    private class PhotoStreamSizing(
+        val characteristics: CameraCharacteristics,
+        val rawSize: Size?,
+        val format: Int,
+        val includeHighResolution: Boolean,
+        val maxMegapixels: Int,
+        val previewSize: Size,
+        val captureSize: Size,
+    )
+    @Volatile private var photoStreamSizing: PhotoStreamSizing? = null
     private var cachedSensorOrientation: Int = 0
     private var cachedLensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
     private var cachedHardwareLevel: Int = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED
@@ -3743,6 +3755,14 @@ class Camera2Controller(private val context: Context) {
                 surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
                 previewBufferSize = previewSize
                 val highResolutionProfile = "$outputCameraIdForStreams:$captureFormat"
+                val maxCaptureMegapixels = if (
+                    outputCharacteristicsForStreams.get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_FRONT
+                ) {
+                    _state.value.activeFrontPhotoResolutionCapMp
+                } else {
+                    _state.value.photoResolutionCapMp
+                }
                 val captureSizeSelection = if (rawOutput != null) {
                     null
                 } else {
@@ -3751,17 +3771,15 @@ class Camera2Controller(private val context: Context) {
                         aspectRatio,
                         captureFormat,
                         includeHighResolution = highResolutionProfile !in failedHighResolutionCaptureProfiles,
-                        maxMegapixels = if (
-                            outputCharacteristicsForStreams.get(CameraCharacteristics.LENS_FACING) ==
-                            CameraCharacteristics.LENS_FACING_FRONT
-                        ) {
-                            _state.value.activeFrontPhotoResolutionCapMp
-                        } else {
-                            _state.value.photoResolutionCapMp
-                        },
+                        maxMegapixels = maxCaptureMegapixels,
                     )
                 }
                 val captureSize = rawOutput?.size ?: captureSizeSelection!!.size
+                photoStreamSizing = PhotoStreamSizing(
+                    outputCharacteristicsForStreams, rawOutput?.size, captureFormat,
+                    highResolutionProfile !in failedHighResolutionCaptureProfiles, maxCaptureMegapixels,
+                    previewSize, captureSize,
+                )
                 activeHighResolutionCaptureProfile =
                     highResolutionProfile.takeIf { captureSizeSelection?.isHighResolution == true }
                 captureSizeSelection?.let { selection ->
@@ -9032,7 +9050,29 @@ class Camera2Controller(private val context: Context) {
      * 设置画面比例
      */
     fun setAspectRatio(ratio: AspectRatio) {
-        _state.update { s -> s.copy(aspectRatio = ratio) }
+        // As in setCaptureMode: a new viewfinder size is published with the ratio, so the preview view is
+        // rebuilt before the camera reopens and the camera opens once, on the new surface, not twice.
+        val previewSize = photoStreamSizing?.takeIf { _state.value.captureMode == CaptureMode.PHOTO }
+            ?.let { CameraUtils.getFixedPreviewSize(it.characteristics, ratio) }
+        _state.update { s -> s.copy(aspectRatio = ratio, currentPreviewSize = previewSize ?: s.currentPreviewSize) }
+    }
+
+    /**
+     * Whether switching to [ratio] needs a new camera session. Photo ratios that pick the same viewfinder and
+     * capture sizes as the open session (on lilac's rear camera 4:3, 3:2, 1:1, 21:9 and XPAN all use 4000x3000)
+     * only change the crop, which the viewfinder and the save already take from the current ratio.
+     */
+    fun aspectRatioChangeNeedsReopen(ratio: AspectRatio): Boolean {
+        if (_state.value.captureMode != CaptureMode.PHOTO) return true
+        val sizing = photoStreamSizing ?: return true
+        val previewSize = CameraUtils.getFixedPreviewSize(sizing.characteristics, ratio)
+        val captureSize = sizing.rawSize ?: CameraUtils.selectCaptureSize(
+            sizing.characteristics, ratio, sizing.format, sizing.includeHighResolution, sizing.maxMegapixels,
+        ).size
+        val reopen = previewSize != sizing.previewSize || captureSize != sizing.captureSize
+        PLog.i(TAG, "Aspect ratio ${ratio.name}: viewfinder $previewSize, capture $captureSize, " +
+            "open session ${sizing.previewSize} / ${sizing.captureSize}, reopen=$reopen")
+        return reopen
     }
 
     /**
@@ -11779,6 +11819,7 @@ class Camera2Controller(private val context: Context) {
             stopShotSensors(closingCamera = true)
             pendingFrameMetadata.clear()
             cameraOpenGeneration++
+            photoStreamSizing = null
             val lifecycleBeforeClose = cameraDeviceLifecycle
             if (slowMotion != null && !slowMotionCycling && !_state.value.videoRecordingState.isRecording) abortSlowMotion()
             val keepVideoRecording = preserveVideoRecording && _state.value.videoRecordingState.isRecording
