@@ -2119,6 +2119,10 @@ fun CameraScreen(
                 onQuickSettingsClick = {
                     activePanel = if (activePanel == ActivePanel.SETTINGS) ActivePanel.NONE else ActivePanel.SETTINGS
                 },
+                onSettingsClick = {
+                    activePanel = ActivePanel.NONE
+                    onSettingsClick()
+                },
                 zoomCollar = if ((!isXpan || zoomControlShown > 0f) && activePanel == ActivePanel.NONE) {
                     { fold ->
                         // The user's own control while it fades out: XPAN itself always uses the collar.
@@ -3062,6 +3066,7 @@ private fun Controls(
     isXpan: Boolean,
     onLooksClick: () -> Unit,
     onQuickSettingsClick: () -> Unit,
+    onSettingsClick: () -> Unit,
     modeLine: ModeLineState,
     zoomCollar: (@Composable (fold: () -> Float) -> Unit)?,
     zoomControl: ZoomControl,
@@ -3351,8 +3356,15 @@ private fun Controls(
                     }
                 }
                 if (forCaller == null && !state.videoRecordingState.isRecording && !state.videoRecordingState.isProcessing) {
+                    val qContext = LocalContext.current
+                    val qVibration = remember(qContext) { VibrationHelper(qContext) }
                     PhysicalButton(
                         onClick = onQuickSettingsClick,
+                        onLongClick = {
+                            qVibration.vibrate(VibrationHelper.LIGHT_TICK_MS)
+                            onSettingsClick()
+                        },
+                        onLongClickLabel = stringResource(R.string.quick_settings_long_press),
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .padding(start = sideControlInset ?: CameraControlsLayoutDefaults.SideMargin)
