@@ -157,6 +157,11 @@ internal enum class CameraShootingMode {
 private const val PreviewTransitionRevealDurationMillis = 130
 private const val HeldFrameRevealTimeoutMillis = 2_500L
 private const val PreviewMorphDurationMillis = 280
+// A ratio change on the running camera: the live picture is already under the held frame, so it only has to move.
+private const val QuickMorphDurationMillis = 160
+private const val QuickRevealDurationMillis = 100
+// Eased progress at which the quick fade starts, so it ends about when the move does.
+private const val QuickRevealStartProgress = 0.85f
 private const val ControlsArrivalDurationMillis = 200
 private val ControlsArrivalEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
@@ -697,10 +702,14 @@ fun CameraScreen(
     val previewSize = state.currentPreviewSize
     val previewAspectRatio = state.getPreviewAspectRatio()
     // Black at start-up, the held frame at a switch; it fades out when the first live frame is drawn.
+    var previewMorphDurationMillis by remember { mutableIntStateOf(PreviewMorphDurationMillis) }
+    var previewRevealDurationMillis by remember { mutableIntStateOf(PreviewTransitionRevealDurationMillis) }
+    // The held frame moves over the live picture (no restart); black behind it hides the live edges until it fades.
+    var previewTransitionOverLive by remember { mutableStateOf(false) }
     val previewTransitionCoverAlpha = animateFloatAsState(
         targetValue = if (previewTransitionActive && previewTransitionCovered && !previewTransitionRevealing) 1f else 0f,
         animationSpec = if (previewTransitionActive && previewTransitionRevealing) {
-            tween(durationMillis = PreviewTransitionRevealDurationMillis, easing = LinearEasing)
+            tween(durationMillis = previewRevealDurationMillis, easing = LinearEasing)
         } else {
             snap()
         },
@@ -722,7 +731,7 @@ fun CameraScreen(
         previewMorphFrom = androidx.compose.ui.geometry.lerp(previewMorphFrom ?: shown, shown, previewMorphProgress.value)
         previewMorphTo = target
         previewMorphProgress.snapTo(0f)
-        previewMorphProgress.animateTo(1f, tween(PreviewMorphDurationMillis, easing = FastOutSlowInEasing))
+        previewMorphProgress.animateTo(1f, tween(previewMorphDurationMillis, easing = FastOutSlowInEasing))
     }
 
     fun cancelZoomStopAnimation() {
@@ -762,7 +771,7 @@ fun CameraScreen(
         if (!previewTransitionActive) previewTransitionFrame = null
     }
 
-    fun runPreviewTransition(covered: Boolean = true, onSwitch: () -> Unit) {
+    fun runPreviewTransition(covered: Boolean = true, restartsCamera: Boolean = true, onSwitch: () -> Unit) {
         cancelZoomStopAnimation()
         lensSwitchTransition.cancel()
         fun closeCover() {
@@ -770,8 +779,12 @@ fun CameraScreen(
             previewTransitionActive = true
             previewTransitionRevealing = false
             previewTransitionToken += 1
-            previewTransitionAwaitingResume = true
+            previewTransitionAwaitingResume = restartsCamera
             previewTransitionSawPause = false
+            previewTransitionOverLive = !restartsCamera
+            previewMorphDurationMillis = if (restartsCamera) PreviewMorphDurationMillis else QuickMorphDurationMillis
+            previewRevealDurationMillis =
+                if (restartsCamera) PreviewTransitionRevealDurationMillis else QuickRevealDurationMillis
         }
         if (!covered) closeCover()
         scope.launch {
@@ -783,7 +796,23 @@ fun CameraScreen(
                 previewMorphProgress.snapTo(1f)
                 closeCover()
             }
+            val token = previewTransitionToken
             onSwitch()
+            if (!restartsCamera) {
+                // Nothing to wait for but the move: fade as it ends.
+                withTimeoutOrNull(QuickMorphDurationMillis + 300L) {
+                    snapshotFlow { previewMorphProgress.value }.first { it < 1f }
+                    snapshotFlow { previewMorphProgress.value }.first { it >= QuickRevealStartProgress }
+                }
+                if (previewTransitionToken == token && previewTransitionActive) {
+                    previewTransitionRevealing = true
+                    delay(QuickRevealDurationMillis.toLong())
+                    if (previewTransitionToken == token) {
+                        previewTransitionActive = false
+                        previewTransitionOverLive = false
+                    }
+                }
+            }
         }
     }
 
@@ -2099,6 +2128,10 @@ fun CameraScreen(
                     val to = previewMorphTo
                     if (cover <= 0f || from == null || to == null) return@Canvas
                     val rect = androidx.compose.ui.geometry.lerp(from, to, previewMorphProgress.value).translate(-layerOrigin)
+                    if (previewTransitionOverLive) {
+                        val target = to.translate(-layerOrigin)
+                        drawRect(Color.Black, target.topLeft, target.size, alpha = cover)
+                    }
                     // Fades on the new camera's first frame, even while it is still moving.
                     drawCenterCropped(frame, rect, alpha = cover)
                     if (frame === returnFrameImage) drawRect(Color.Black, rect.topLeft, rect.size, alpha = HeldFrameDim * cover)
@@ -2598,10 +2631,10 @@ fun CameraScreen(
             aspectRatio = state.aspectRatio,
             topSheetAspectRatios = topSheetAspectRatios,
             onAspectRatioChange = {
-                if (viewModel.aspectRatioChangeRestartsCamera(it)) {
-                    runPreviewTransition { viewModel.setAspectRatio(it) }
-                } else {
-                    viewModel.setAspectRatio(it)
+                if (it != state.aspectRatio) {
+                    runPreviewTransition(restartsCamera = viewModel.aspectRatioChangeRestartsCamera(it)) {
+                        viewModel.setAspectRatio(it)
+                    }
                 }
             },
             videoConfig = state.videoConfig,
