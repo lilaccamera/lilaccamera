@@ -161,6 +161,7 @@ internal enum class CameraShootingMode {
 private const val PreviewTransitionRevealDurationMillis = 130
 private const val HeldFrameRevealTimeoutMillis = 2_500L
 private const val PreviewMorphDurationMillis = 280
+private val ShortPictureTopLineGap = 13.dp
 // XPAN's own controls come and go with the same fade as the camera screen returning from the viewer.
 private val XpanPartsFade = tween<Float>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
 private val XpanPartsMove = tween<androidx.compose.ui.unit.Dp>(PHOTO_MORPH_MS, easing = PhotoMorphEasing)
@@ -1377,14 +1378,14 @@ fun CameraScreen(
         val overlayCardHeight = minOf(width * 4f / 3f, contentHeight)
         val overlayTop = viewfinderTopFor(overlayCardHeight, balance = true)
         val overlayBottom = overlayTop + overlayCardHeight
-        // A picture shorter than 4:3 (1:1) starts below the top line instead of under it, while it still clears
-        // the controls.
+        // A picture shorter than 4:3 (1:1) starts below the top line instead of under it, with the line in the middle
+        // of the blank band above it (13 dp either side), while it still clears the controls.
         val targetViewfinderTop = viewfinderTopFor(targetCardHeight, balance = !isXpan).let { balanced ->
             if (isXpan || targetCardHeight >= overlayCardHeight) {
                 balanced
             } else {
                 val lowest = contentHeight - CameraControlsLayoutDefaults.collapsedControlsHeight(zoomControl) - targetCardHeight
-                maxOf(balanced, minOf(overlayTop + TopEdgeLineHeight, lowest))
+                maxOf(balanced, minOf(overlayTop + TopEdgeLineHeight + ShortPictureTopLineGap * 2, lowest))
             }
         }
         // During a ratio slide the card moves from the layout shown when it started; everything below follows it.
