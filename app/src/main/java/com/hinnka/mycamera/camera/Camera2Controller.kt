@@ -1533,7 +1533,10 @@ class Camera2Controller(private val context: Context) {
      */
     private fun zslFrameFilter(reference: CaptureResult): ((ZslFrame) -> Boolean)? {
         val pressNs = reference.get(CaptureResult.SENSOR_TIMESTAMP) ?: return null
-        val pressExposure = zslExposureProduct(reference)
+        var pressExposure = zslExposureProduct(reference)
+        // A focus tap also re-meters, and the shot locks AE after the press; with focus moving at the press no stored
+        // frame is taken, so the first frame after the press sets the exposure to match.
+        var matchFirstAfterPress = lensMoving(reference)
         var noExposureLogged = false
         var lensMovingAccepted = 0
         return accept@{ frame ->
@@ -1551,26 +1554,29 @@ class Camera2Controller(private val context: Context) {
                 PLog.d(TAG, "zsl reject ${frame.timestampNs}: ${key.name} differs from the press")
                 return@accept false
             }
-            if (lensMoving(frame.result)) {
-                if (frame.timestampNs - pressNs < ZSL_LENS_SETTLE_WAIT_NS) {
-                    PLog.d(TAG, "zsl reject ${frame.timestampNs}: lens moving")
-                    return@accept false
-                }
-                PLog.w(TAG, "zsl: lens moving, accepted after fallback (${++lensMovingAccepted})")
+            val lensMoving = lensMoving(frame.result)
+            if (lensMoving && frame.timestampNs - pressNs < ZSL_LENS_SETTLE_WAIT_NS) {
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: lens moving")
+                return@accept false
             }
             val exposure = zslExposureProduct(frame.result)
-            if (exposure == null || pressExposure == null) {
+            if (matchFirstAfterPress && exposure != null && frame.timestampNs > pressNs) {
+                matchFirstAfterPress = false
+                PLog.d(TAG, "zsl: focus moved at the press, matching exposure x ISO $exposure of the first frame after it")
+                pressExposure = exposure
+            }
+            val base = pressExposure
+            if (exposure == null || base == null) {
                 // lilac's front camera reports no exposure time or ISO
                 if (!noExposureLogged) {
                     noExposureLogged = true
                     PLog.d(TAG, "zsl: no exposure metadata, frames matched on time alone")
                 }
-                return@accept true
-            }
-            if (abs(exposure - pressExposure) > ZSL_EXPOSURE_TOLERANCE * pressExposure) {
-                PLog.d(TAG, "zsl reject ${frame.timestampNs}: exposure x ISO $exposure vs press $pressExposure")
+            } else if (abs(exposure - base) > ZSL_EXPOSURE_TOLERANCE * base) {
+                PLog.d(TAG, "zsl reject ${frame.timestampNs}: exposure x ISO $exposure vs press $base")
                 return@accept false
             }
+            if (lensMoving) PLog.w(TAG, "zsl: lens moving, accepted after fallback (${++lensMovingAccepted})")
             true
         }
     }
