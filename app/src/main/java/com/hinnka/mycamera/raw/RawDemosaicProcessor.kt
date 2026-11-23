@@ -5219,7 +5219,10 @@ class RawDemosaicProcessor {
             }
 
             val eglExtensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
-            val supportsLowPriorityContext =
+            // Not on the XZ1 Compact: its Adreno 540 driver corrupts preempted work in a low-priority context
+            // while the viewfinder draws (whole RAW stacks came out wrong, with GPU page faults); normal
+            // priority avoids it.
+            val supportsLowPriorityContext = !com.hinnka.mycamera.camera.DeviceQuirks.isLilac &&
                 eglExtensions.split(' ').contains("EGL_IMG_context_priority")
 
             // 配置属性
