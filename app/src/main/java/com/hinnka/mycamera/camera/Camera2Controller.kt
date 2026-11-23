@@ -137,6 +137,8 @@ class Camera2Controller(private val context: Context) {
         private const val ZSL_AFTER_FRAMES_TIMEOUT_MS = 1_000L
         private const val ZSL_AFTER_FRAME_TIMEOUT_MS = 300L
         private const val ZSL_AFTER_REJECTIONS_MAX = 3
+        // How long after the press a frame shot while focus moves is still left out; AF can hunt for seconds in dim light.
+        private const val ZSL_LENS_SETTLE_WAIT_NS = 500_000_000L
 
         @Volatile
         private var current: java.lang.ref.WeakReference<Camera2Controller>? = null
@@ -1162,6 +1164,7 @@ class Camera2Controller(private val context: Context) {
                     failPhotoCapture(shot, "capture result has no timestamp")
                     return
                 }
+                PLog.d(TAG, "shot frame $timestamp ${focusSummary(result)}")
                 shot.timestampByFrameNumber[result.frameNumber] = timestamp
                 if (result.frameNumber !in shot.lostImageFrameNumbers) {
                     shot.expectedImageTimestamps.add(timestamp)
@@ -1418,7 +1421,8 @@ class Camera2Controller(private val context: Context) {
         val room = CAPTURE_READER_MAX_IMAGES - zslReservedImages() - (shotImagesOccupied() - shot.reservedFrames)
         val maxTake = if (frameCount == 1) 1 else minOf(room, MultiFrameConfig.MAX_FRAME_COUNT)
         val taken = ring.takeNewest(maxTake, accept)
-        if (taken.isEmpty()) {
+        // With focus moving at the press every stored frame is soft; capture requests would be too, so wait for the stream.
+        if (taken.isEmpty() && !(reference != null && lensMoving(reference))) {
             PLog.d(TAG, "zsl: no ring frame matches the press, capturing with requests")
             logZslSkip("no matching frame")
             return false
@@ -1431,11 +1435,11 @@ class Camera2Controller(private val context: Context) {
         try {
             shot.fromStream = true
             shot.zslFramesBeforePress = taken.size
-            shot.zslPressTimestampNs = taken.last().timestampNs
+            shot.zslPressTimestampNs = taken.lastOrNull()?.timestampNs
             shot.zslAccept = accept
             shot.expectedFrames = total
             shot.reservedFrames = after
-            shot.animationCaptureResult = taken.last().result
+            shot.animationCaptureResult = taken.lastOrNull()?.result
             PLog.i(TAG, "zsl k=${taken.size} after=$after total=$total budgetMb=$zslBudgetMb")
             updateCaptureBusy()
             shot.zslLocksBefore = builder?.let { it.get(CaptureRequest.CONTROL_AE_LOCK) to it.get(CaptureRequest.CONTROL_AWB_LOCK) }
@@ -1481,11 +1485,14 @@ class Camera2Controller(private val context: Context) {
     private fun takeZslAfterFrame(shot: PhotoCaptureContext, frame: ZslFrame): Boolean {
         if (shot.failed || shot.frames.size >= shot.expectedFrames) return false
         if (shot.zslAccept?.invoke(frame) != true) {
+            // Focus moving is waited out by the filter's own bound, so only other rejections count here.
+            if (lensMoving(frame.result)) return false
             // AE may have locked away from the press; waiting would only reach the timeout.
             if (++shot.zslAfterRejections >= ZSL_AFTER_REJECTIONS_MAX) stackZslFramesHeld(shot, "rejected $ZSL_AFTER_REJECTIONS_MAX frames in a row")
             return false
         }
         shot.zslAfterRejections = 0
+        if (shot.animationCaptureResult == null) shot.animationCaptureResult = frame.result
         accountAcquiredPhotoImage(shot, frame.timestampNs)
         processAndTriggerCapture(frame.image, frame.result, shot)
         if (!shot.failed && shot.frames.size == shot.expectedFrames) endZslCollection(shot, successful = true)
@@ -1499,7 +1506,8 @@ class Camera2Controller(private val context: Context) {
             "${shot.expectedFrames - shot.zslFramesBeforePress}; stacking ${shot.frames.size}")
         shot.expectedFrames = shot.frames.size
         shot.reservedFrames = 0
-        endZslCollection(shot, successful = true)
+        // A shot that waited out focus may hold no frame at all.
+        endZslCollection(shot, successful = shot.frames.isNotEmpty())
     }
 
     /** Ends a stream shot as the end of a capture sequence would, then gives the viewfinder back its locks. */
@@ -1520,17 +1528,16 @@ class Camera2Controller(private val context: Context) {
 
     /**
      * Keeps stream frames that match the newest viewfinder result at the press: exposure time x ISO within 5 %,
-     * within 1.5 s, not mid AF sweep, and with the same crop, zoom and physical camera.
+     * within 1.5 s, not taken while focus moves (until [ZSL_LENS_SETTLE_WAIT_NS] after the press), and with the same
+     * crop, zoom and physical camera.
      */
     private fun zslFrameFilter(reference: CaptureResult): ((ZslFrame) -> Boolean)? {
         val pressNs = reference.get(CaptureResult.SENSOR_TIMESTAMP) ?: return null
         val pressExposure = zslExposureProduct(reference)
         var noExposureLogged = false
+        var lensMovingAccepted = 0
         return accept@{ frame ->
-            if (frame.result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
-                PLog.d(TAG, "zsl reject ${frame.timestampNs}: AF scanning")
-                return@accept false
-            }
+            PLog.d(TAG, "zsl frame ${frame.timestampNs} ${focusSummary(frame.result)}")
             if (abs(frame.timestampNs - pressNs) > ZSL_PRESS_WINDOW_NS) {
                 PLog.d(TAG, "zsl reject: frame ${frame.timestampNs} vs press $pressNs, more than 1.5 s apart")
                 return@accept false
@@ -1543,6 +1550,13 @@ class Camera2Controller(private val context: Context) {
             }?.let { key ->
                 PLog.d(TAG, "zsl reject ${frame.timestampNs}: ${key.name} differs from the press")
                 return@accept false
+            }
+            if (lensMoving(frame.result)) {
+                if (frame.timestampNs - pressNs < ZSL_LENS_SETTLE_WAIT_NS) {
+                    PLog.d(TAG, "zsl reject ${frame.timestampNs}: lens moving")
+                    return@accept false
+                }
+                PLog.w(TAG, "zsl: lens moving, accepted after fallback (${++lensMovingAccepted})")
             }
             val exposure = zslExposureProduct(frame.result)
             if (exposure == null || pressExposure == null) {
@@ -1566,6 +1580,17 @@ class Camera2Controller(private val context: Context) {
         CaptureResult.CONTROL_ZOOM_RATIO,
         CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID,
     )
+
+    /** Whether focus was moving while [result]'s frame was exposed: the lens says so, or AF is scanning. */
+    private fun lensMoving(result: CaptureResult): Boolean {
+        val af = result.get(CaptureResult.CONTROL_AF_STATE)
+        return result.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING ||
+            af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN || af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+    }
+
+    private fun focusSummary(result: CaptureResult): String =
+        "lens=${result.get(CaptureResult.LENS_STATE)} af=${result.get(CaptureResult.CONTROL_AF_STATE)} " +
+            "focus=${result.get(CaptureResult.LENS_FOCUS_DISTANCE)}"
 
     private fun zslExposureProduct(result: CaptureResult): Double? {
         val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L } ?: return null
