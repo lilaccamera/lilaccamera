@@ -479,7 +479,7 @@ object GalleryManager {
         val waitsForRender = withContext(Dispatchers.IO) {
             if (saved && hasQueuedRender(context, photoId)) return@withContext true
             // Remove only an unsuccessful capture's empty draft; never discard saved image/RAW data.
-            if (!saved && getOriginalImageFile(context, photoId) == null && getDngFile(context, photoId).length() == 0L) {
+            if (!saved && !hasSavedImage(context, photoId)) {
                 GalleryMediaStore.deleteMedia(context, photoId)
                 getPhotoDir(context, photoId).deleteRecursively()
             }
@@ -683,6 +683,10 @@ object GalleryManager {
         if (photoFile.exists() && photoFile.length() > 0L) return photoFile
         return null
     }
+
+    /** True when the photo has a non-empty image or DNG on disk. */
+    fun hasSavedImage(context: Context, photoId: String): Boolean =
+        getOriginalImageFile(context, photoId) != null || getDngFile(context, photoId).length() > 0L
 
     fun getHdrFile(context: Context, photoId: String): File {
         return File(getPhotoDir(context, photoId), HDR_FILE)
