@@ -742,37 +742,6 @@ class GlesYuvStacker(
             GlesYuvSpatialShaders.rejectionNoiseProbe,
             "yuv_spatial_rejection_noise_probe",
         )
-        rejectionDownsampleProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesYuvSpatialShaders.rejectionDownsample,
-            "yuv_spatial_rejection_downsample",
-        )
-        clippedGaussianProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesYuvSpatialShaders.clippedGaussian,
-            "yuv_spatial_pixel_difference_blur",
-        )
-        rejectionFilterDownsampleProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesMgcRawSpatialShaders.rejectionFilterDownsample,
-            "yuv_spatial_rejection_filter_downsample",
-        )
-        rejectionFilterProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesMgcRawSpatialShaders.rejectionFilter,
-            "yuv_spatial_rejection_filter",
-        )
-        rejectionPostprocessProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesMgcRawSpatialShaders.rejectionPostprocess,
-            "yuv_spatial_rejection_postprocess",
-        )
-        accumulateProgram = linkGraphicsProgram(
-            FULLSCREEN_VERTEX_SHADER,
-            GlesYuvSpatialShaders.merge,
-            "yuv_spatial_merge",
-        )
-        normalizeProgram = linkGraphicsProgram(FULLSCREEN_VERTEX_SHADER, NORMALIZE_FRAGMENT_SHADER, "normalize")
         readbackResolveProgram = linkGraphicsProgram(FULLSCREEN_VERTEX_SHADER, READBACK_RESOLVE_FRAGMENT_SHADER, "readback_resolve")
         if (outputUpscaleEnabled) {
             lanczosOutputProgram = linkGraphicsProgram(
