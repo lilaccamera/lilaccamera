@@ -1,79 +1,64 @@
 package com.hinnka.mycamera.raw
 
-/** Versioned HDRNet recipe shared by gallery metadata and the embedded Photon XMP summary. */
+/** Captured exposure gains shared by gallery metadata and embedded Photon XMP. */
 internal object RawPhotonHdrMetadata {
     private const val PROPERTY = "photonHdrNetRatio"
     private const val CONTRACT_PROPERTY = "photonHdrNetRatioContract"
-    private const val CURRENT_CONTRACT = "mgc_fast_moments_v25_portrait_mask_v1"
+    private const val CURRENT_CONTRACT = "scene_exposure_ratio"
     private const val SHORT_GAIN_PROPERTY = "photonHdrNetSourceToShortGain"
     private const val SHORT_GAIN_CONTRACT_PROPERTY = "photonHdrNetSourceToShortGainContract"
-    private const val CURRENT_SHORT_GAIN_CONTRACT = "mgc_fast_moments_v25_final_short_v1"
-    private const val POST_EXPOSURE_PROPERTY = "photonHdrNetPostExposureEv"
-    private const val POST_EXPOSURE_CONTRACT_PROPERTY =
-        "photonHdrNetPostExposureEvContract"
-    private const val CURRENT_POST_EXPOSURE_CONTRACT =
-        "hdrnet_post_dehaze_viewfinder_rolloff_v2"
-    private const val INPUT_EXPOSURE_PROPERTY = "photonHdrNetInputExposureEv"
-    private const val INPUT_EXPOSURE_CONTRACT_PROPERTY = "photonHdrNetInputExposureEvContract"
-    const val INPUT_EXPOSURE_CONTRACT = "hdrnet_input_viewfinder_v1"
+    private const val CURRENT_SHORT_GAIN_CONTRACT = "scene_exposure_source_to_short"
+    private const val LEGACY_SHORT_GAIN_CONTRACT = "mgc_fast_moments_v25_final_short_v1"
+    private const val SOLVER = "classic_histogram"
+    private const val SOLVER_FIELD = "sceneExposureSolver"
+    private const val SUMMARY_HEADER = "PhotonCamera RAW AE SummaryText v1"
+    private const val LEGACY_INPUT_EXPOSURE_PROPERTY = "photonHdrNetInputExposureEv"
     private const val LIMIT_PROPERTY = "photonHdrNetRatioLimit"
     private const val WANTED_PROPERTY = "photonHdrNetRatioWanted"
-    private const val SUMMARY_INPUT_EXPOSURE = "hdrNetInputExposureEv"
-    private const val SUMMARY_INPUT_EXPOSURE_CONTRACT = "hdrNetInputExposureEvContract"
 
     /** The HDR ratio limit in force at capture, and the ratio ML AE wanted before it; for the info card. */
     fun readLimit(properties: Map<String, String>): Float? = properties[LIMIT_PROPERTY]?.toFloatOrNull()
     fun readWanted(properties: Map<String, String>): Float? = properties[WANTED_PROPERTY]?.toFloatOrNull()
+    /** Viewfinder exposure saved by older captures; shown on the info card only. */
+    fun readInputExposureEv(properties: Map<String, String>): Float? =
+        properties[LEGACY_INPUT_EXPOSURE_PROPERTY]?.toFloatOrNull()?.takeIf { it.isFinite() }
 
     fun read(properties: Map<String, String>): Float? = properties[PROPERTY]
         ?.toFloatOrNull()
         ?.takeIf { it.isFinite() && it >= 1f }
 
     fun readFinalShortGain(properties: Map<String, String>): Float? {
-        if (properties[SHORT_GAIN_CONTRACT_PROPERTY] != CURRENT_SHORT_GAIN_CONTRACT) return null
+        val contract = properties[SHORT_GAIN_CONTRACT_PROPERTY]
+        if (contract != CURRENT_SHORT_GAIN_CONTRACT && contract != LEGACY_SHORT_GAIN_CONTRACT) return null
         return properties[SHORT_GAIN_PROPERTY]
             ?.toFloatOrNull()
             ?.takeIf { it.isFinite() && it > 0f }
-    }
-
-    fun readPostExposureEv(properties: Map<String, String>): Float? {
-        // An input-exposure recipe must never resurrect a stale post-exposure value.
-        if (INPUT_EXPOSURE_CONTRACT_PROPERTY in properties) return null
-        if (properties[POST_EXPOSURE_CONTRACT_PROPERTY] !=
-            CURRENT_POST_EXPOSURE_CONTRACT
-        ) return null
-        return properties[POST_EXPOSURE_PROPERTY]
-            ?.toFloatOrNull()
-            ?.takeIf {
-                it.isFinite() && it in
-                    MeteringSystem.RAW_EXPOSURE_MIN_EV..MeteringSystem.RAW_EXPOSURE_MAX_EV
-            }
-    }
-
-    fun readInputExposureEv(properties: Map<String, String>): Float? {
-        if (properties[INPUT_EXPOSURE_CONTRACT_PROPERTY] != INPUT_EXPOSURE_CONTRACT ||
-            !isCurrentCaptureContract(properties) ||
-            read(properties) == null || readFinalShortGain(properties) == null
-        ) return null
-        return properties[INPUT_EXPOSURE_PROPERTY]?.toFloatOrNull()?.takeIf(::isValidExposureEv)
     }
 
     fun write(
         properties: Map<String, String>,
         hdrRatio: Float?,
         finalShortGain: Float? = null,
-        postExposureEv: Float? = null,
-        inputExposureEv: Float? = null,
+        sceneExposureSummary: String? = null,
+    ): Map<String, String> {
+        return write(properties, hdrRatio, finalShortGain, CURRENT_SHORT_GAIN_CONTRACT, sceneExposureSummary)
+    }
+
+    fun hasCurrentExposure(properties: Map<String, String>): Boolean =
+        properties[SHORT_GAIN_CONTRACT_PROPERTY] == CURRENT_SHORT_GAIN_CONTRACT &&
+            readFinalShortGain(properties) != null && read(properties) != null
+
+    private fun write(
+        properties: Map<String, String>,
+        hdrRatio: Float?,
+        finalShortGain: Float?,
+        shortGainContract: String,
         sceneExposureSummary: String? = null,
     ): Map<String, String> {
         val validRatio = hdrRatio?.takeIf { it.isFinite() && it >= 1f } ?: return properties
         fun summaryValue(key: String) = sceneExposureSummary?.lineSequence()
             ?.firstOrNull { it.startsWith("$key=") }?.substringAfter('=')?.toFloatOrNull()?.takeIf { it.isFinite() }
         val validShortGain = finalShortGain?.takeIf { it.isFinite() && it > 0f }
-        val validInputExposureEv = inputExposureEv?.takeIf(::isValidExposureEv)
-        if (inputExposureEv != null &&
-            (validInputExposureEv == null || validShortGain == null)
-        ) return properties
         var result = properties + mapOf(
             PROPERTY to validRatio.toString(),
             CONTRACT_PROPERTY to CURRENT_CONTRACT,
@@ -83,68 +68,69 @@ internal object RawPhotonHdrMetadata {
         if (validShortGain != null) {
             result += mapOf(
                 SHORT_GAIN_PROPERTY to validShortGain.toString(),
-                SHORT_GAIN_CONTRACT_PROPERTY to CURRENT_SHORT_GAIN_CONTRACT,
-            )
-        }
-        val validPostExposureEv = postExposureEv?.takeIf(::isValidExposureEv)
-        if (validInputExposureEv != null) {
-            result = result - POST_EXPOSURE_PROPERTY - POST_EXPOSURE_CONTRACT_PROPERTY
-            result += mapOf(
-                INPUT_EXPOSURE_PROPERTY to validInputExposureEv.toString(),
-                INPUT_EXPOSURE_CONTRACT_PROPERTY to INPUT_EXPOSURE_CONTRACT,
-            )
-        } else if (validPostExposureEv != null) {
-            result = result - INPUT_EXPOSURE_PROPERTY - INPUT_EXPOSURE_CONTRACT_PROPERTY
-            result += mapOf(
-                POST_EXPOSURE_PROPERTY to validPostExposureEv.toString(),
-                POST_EXPOSURE_CONTRACT_PROPERTY to CURRENT_POST_EXPOSURE_CONTRACT,
+                SHORT_GAIN_CONTRACT_PROPERTY to shortGainContract,
             )
         }
         return result
     }
 
-    /** Only called for an imported DNG containing a valid embedded Photon PGTM. */
-    fun restoreFromSummary(
-        properties: Map<String, String>,
-        summary: String?,
-    ): Map<String, String> {
+    fun captureSummary(shortGain: Float, hdrRatio: Float, reference: RawCaptureCfaMeter?): String = buildString {
+        appendLine(SUMMARY_HEADER)
+        appendLine("hdrNetExposureTarget=GPU_AE")
+        appendLine("$SOLVER_FIELD=$SOLVER")
+        appendLine("hdrNetFinalShortGain=$shortGain")
+        appendLine("hdrNetFinalLongGain=${shortGain * hdrRatio}")
+        appendLine("hdrNetFinalHdrRatio=$hdrRatio")
+        if (reference != null) {
+            appendLine("referenceExposureTimeNs=${reference.metadata.shutterSpeed}")
+            appendLine("referenceSensitivityIso=${reference.metadata.iso}")
+            appendLine("referenceAperture=${reference.metadata.aperture}")
+        }
+    }.trimEnd()
+
+    data class SavedExposure(
+        val shortGain: Float,
+        val hdrRatio: Float,
+        val usesCurrentSolver: Boolean,
+        val referenceShutterNs: Long?,
+        val referenceIso: Int?,
+        val referenceAperture: Float?,
+    ) {
+        fun withReferenceExposure(metadata: RawMetadata): RawMetadata {
+            val shutter = referenceShutterNs ?: return metadata
+            val iso = referenceIso ?: return metadata
+            val aperture = referenceAperture ?: return metadata
+            return metadata.copy(shutterSpeed = shutter, iso = iso, aperture = aperture)
+        }
+    }
+
+    fun readSummary(summary: String?): SavedExposure? {
         if (summary == null || summary.length > 256 * 1024 ||
-            summary.lineSequence().firstOrNull()?.trim() != "PhotonCamera RAW AE SummaryText v1"
-        ) return properties
+            summary.lineSequence().firstOrNull()?.trim() != SUMMARY_HEADER
+        ) return null
         val fields = mutableMapOf<String, String>()
         for (line in summary.lineSequence()) {
             val separator = line.indexOf('=')
             if (separator <= 0) continue
             val key = line.substring(0, separator).trim()
-            if (fields.put(key, line.substring(separator + 1).trim()) != null) return properties
+            if (fields.put(key, line.substring(separator + 1).trim()) != null) return null
         }
         val shortGain = (fields["hdrNetFinalShortGain"] ?: fields["finalShortGain"])
-            ?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f } ?: return properties
+            ?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f } ?: return null
         val ratio = (fields["hdrNetFinalHdrRatio"] ?: fields["finalHdrRatio"])
-            ?.toFloatOrNull()?.takeIf { it.isFinite() && it >= 1f } ?: return properties
-        if (SUMMARY_INPUT_EXPOSURE in fields || SUMMARY_INPUT_EXPOSURE_CONTRACT in fields) {
-            if (fields[SUMMARY_INPUT_EXPOSURE_CONTRACT] != INPUT_EXPOSURE_CONTRACT) return properties
-            val inputEv = fields[SUMMARY_INPUT_EXPOSURE]?.toFloatOrNull()
-                ?.takeIf(::isValidExposureEv) ?: return properties
-            return write(properties, ratio, shortGain, inputExposureEv = inputEv)
-        }
-        // Earlier Photon summaries used this name exclusively for downstream exposure.
-        // Keep it in the legacy field so regeneration can rebuild the old brightness target.
-        val legacyPostEv = fields["hdrNetPostExposureEv"]?.toFloatOrNull()
-            ?.takeIf(::isValidExposureEv)
-        return write(properties, ratio, shortGain, postExposureEv = legacyPostEv)
+            ?.toFloatOrNull()?.takeIf { it.isFinite() && it >= 1f } ?: return null
+        return SavedExposure(
+            shortGain, ratio, fields[SOLVER_FIELD] == SOLVER,
+            fields["referenceExposureTimeNs"]?.toLongOrNull()?.takeIf { it > 0L },
+            fields["referenceSensitivityIso"]?.toIntOrNull()?.takeIf { it > 0 },
+            fields["referenceAperture"]?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f },
+        )
     }
 
-    fun appendInputExposureSummary(summary: StringBuilder, inputExposureEv: Float?) {
-        val exposureEv = inputExposureEv?.takeIf(::isValidExposureEv) ?: return
-        summary.appendLine("$SUMMARY_INPUT_EXPOSURE=$exposureEv")
-        summary.appendLine("$SUMMARY_INPUT_EXPOSURE_CONTRACT=$INPUT_EXPOSURE_CONTRACT")
-    }
-
-    private fun isValidExposureEv(value: Float): Boolean = value.isFinite() && value in
-        MeteringSystem.RAW_EXPOSURE_MIN_EV..MeteringSystem.RAW_EXPOSURE_MAX_EV
-
-    fun isCurrentCaptureContract(properties: Map<String, String>): Boolean {
-        return properties[CONTRACT_PROPERTY] == CURRENT_CONTRACT
+    /** Only called for an imported DNG containing a valid embedded Photon PGTM. */
+    fun restoreFromSummary(properties: Map<String, String>, summary: String?): Map<String, String> {
+        val saved = readSummary(summary) ?: return properties
+        val contract = if (saved.usesCurrentSolver) CURRENT_SHORT_GAIN_CONTRACT else LEGACY_SHORT_GAIN_CONTRACT
+        return write(properties, saved.hdrRatio, saved.shortGain, contract)
     }
 }

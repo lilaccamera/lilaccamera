@@ -43,6 +43,7 @@ internal data class PreviewMeteringMapping(
     val centerX: Int,
     val centerY: Int,
     val visibleRegion: CameraCoordinateRect,
+    val activeArray: CameraCoordinateRect,
     val sensorOrientationDegrees: Int = 0,
     val isFrontFacing: Boolean = false,
 )
@@ -87,15 +88,13 @@ internal object PreviewMeteringMapper {
         // A front preview is shown mirrored: undo the mirror on the view's own x axis before rotating.
         val uiX = normalizedX.coerceIn(0f, 1f).let { if (isFrontFacing) 1f - it else it }
         val uiY = normalizedY.coerceIn(0f, 1f)
-        val (rotatedX, rotatedY) = when (Math.floorMod(sensorOrientationDegrees, 360)) {
+        val (sensorX, sensorY) = when (Math.floorMod(sensorOrientationDegrees, 360)) {
             0 -> uiX to uiY
             90 -> uiY to (1f - uiX)
             180 -> (1f - uiX) to (1f - uiY)
             270 -> (1f - uiY) to uiX
             else -> uiX to uiY
         }
-        val sensorX = rotatedX
-        val sensorY = rotatedY
 
         return PreviewMeteringMapping(
             centerX = mapNormalizedCoordinate(
@@ -109,6 +108,7 @@ internal object PreviewMeteringMapper {
                 length = visibleRegion.height,
             ),
             visibleRegion = visibleRegion,
+            activeArray = activeArray,
             sensorOrientationDegrees = sensorOrientationDegrees,
             isFrontFacing = isFrontFacing,
         )

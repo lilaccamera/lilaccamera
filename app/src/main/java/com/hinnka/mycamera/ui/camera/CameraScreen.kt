@@ -317,9 +317,11 @@ fun CameraScreen(
     val portraitBokehStyle by preferenceValue { BokehStyle.fromPersistedName(it.portraitBokehStyle) }
     val eyeFocusEnabled by preferenceValue { it.eyeFocusEnabled }
     val keepScreenOn by preferenceValue { it.keepScreenOn }
-    val currentLutId by viewModel.currentLutId.collectAsState()
+    val lookSelection by viewModel.lutLookSelection.collectAsState()
+    val currentLutId = lookSelection.lutId
+    val currentLutLook by viewModel.currentLutLook.collectAsState()
     val lutSwipeState = rememberLutSwipeState()
-    val currentRecipeParams by viewModel.currentRecipeParams.collectAsState()
+    val currentRecipeParams = currentLutLook.recipe
     val activePresetId by preferenceValue { it.activePresetId }
     val activePresetModified by viewModel.isActivePresetModified.collectAsState()
     val customPresets by preferenceValue { it.customPresets }
@@ -350,6 +352,7 @@ fun CameraScreen(
     val rawDcpId by preferenceValue { it.rawDcpId }
     val rawDcpIdsByLens by preferenceValue { it.rawDcpIdsByLens }
     val rawHncsFilmCurveMode by preferenceValue { it.rawHncsFilmCurveMode }
+    val rawExposureCompensation by preferenceValue { it.rawExposureCompensation }
     val rawColorEngine by preferenceValue { it.rawRenderingEngine }
     val rawToneMappingParameters by preferenceValue { it.rawToneMappingParameters }
     val rawSpectralFilmStock by preferenceValue { it.rawSpectralFilmStock }
@@ -685,7 +688,7 @@ fun CameraScreen(
                         processedBitmap = if (animationStyle == DevelopAnimationStyle.INSTANT_PRINT) {
                             viewModel.renderCaptureAnimationFrame(bitmap, metadata)
                         } else {
-                            viewModel.applyLut(bitmap)
+                            viewModel.applyCaptureLook(bitmap, metadata)
                         }
                         processedBitmap.copyForCaptureAnimation()?.let {
                             captureAnimationSnapshot = CaptureAnimationSnapshot(
@@ -1737,9 +1740,10 @@ fun CameraScreen(
                                 ?: 0,
                             lensFacing = if (state.getCurrentCameraInfo()?.lensFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT) 0 else 1,
                             calibrationOffset = calibrationOffset,
+                            frameOpticalInversionResolver = viewModel::isFrameOpticallyInverted,
                             baselineLut = viewModel.currentBaselineLutConfig,
-                            currentLut = viewModel.currentLutConfig,
-                            enginePreviewPlan = viewModel.currentEnginePreviewPlan,
+                            currentLut = currentLutLook.config,
+                            enginePreviewSettings = viewModel.currentEnginePreviewSettings,
                             baselineColorRecipeParams = currentBaselineRecipeParams,
                             colorRecipeParams = previewRecipeParamsOverride ?: currentRecipeParams,
                             focusPoint = state.focusPoint,
@@ -1761,7 +1765,9 @@ fun CameraScreen(
                             subjectOverlay = subjectOverlay,
                             smileScore = smileScore?.score,
                             smileThreshold = viewModel.smileThreshold,
-                            meteringMode = state.effectiveMeteringMode,
+                            previewMeteringPoint = state.previewMeteringPoint,
+                            previewMeteringMode = state.previewMeteringMode,
+                            previewMeteringUsesEye = state.previewMeteringUsesEye,
                             onSurfaceTextureReady = { surfaceTexture ->
                                 if (previewSurfaceTexture == null) com.hinnka.mycamera.utils.PLog.i(com.hinnka.mycamera.viewmodel.THUMB_MOTION, "preview surface attached")
                                 previewSurfaceTexture = surfaceTexture
@@ -2746,6 +2752,7 @@ fun CameraScreen(
             rawDcpLensOptions = rawDcpLensOptions(state.availableCameras),
             availableDcps = viewModel.availableDcps,
             rawHncsFilmCurveMode = rawHncsFilmCurveMode,
+            rawExposureCompensation = rawExposureCompensation,
             rawRenderingEngine = rawColorEngine,
             rawToneMappingParameters = rawToneMappingParameters,
             rawSpectralFilmSelection = rawSpectralFilmSelection ?: SpectralFilmSelection(rawSpectralFilmStock ?: "kodak_portra_400"),

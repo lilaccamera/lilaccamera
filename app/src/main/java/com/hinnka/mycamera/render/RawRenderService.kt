@@ -11,7 +11,6 @@ import android.os.Process
 import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.gallery.db.GalleryMediaStore
-import com.hinnka.mycamera.raw.RawColorCalibrationPolicy
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.utils.RenderProcess
 import kotlinx.coroutines.CoroutineScope
@@ -88,7 +87,6 @@ class RawRenderService : Service() {
         return try {
             val job = RenderJob.read(this, photoId) ?: return Stage.FAILED
             check(job.state == RenderJob.State.QUEUED) { "Render job for $photoId is ${job.state}" }
-            RawColorCalibrationPolicy.mode = job.rawColorCalibrationMode
             val photoDir = RenderJob.photoDir(this, photoId)
             // Tried before the saved JPEG: the checkpoint also keeps the HDR outputs.
             val checkpoint = if (job.rawRendered) RawRenderCheckpoint.read(this, photoId) else null
@@ -220,7 +218,7 @@ class RawRenderService : Service() {
         try {
             // The same post-JPEG steps renderRawDngPhotoOutputs runs, from the saved JPEG.
             broadcast(photoId, Stage.HDR)
-            if ((metadata.computationalAperture ?: 0f) > 0f && !GalleryManager.getBokehFile(this, photoId).isFile) {
+            if ((metadata.computationalAperture ?: 0f) > 0f && GalleryManager.getCachedBokehFile(this, photoId, metadata) == null) {
                 GalleryManager.generateBokehPhoto(this, photoId, metadata, jpeg)
             }
             GalleryManager.updateThumbnail(this, photoId, photoProcessor, metadata, jpeg)

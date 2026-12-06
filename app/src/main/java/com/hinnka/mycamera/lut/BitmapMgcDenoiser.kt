@@ -1,9 +1,9 @@
 package com.hinnka.mycamera.lut
 
-import android.content.Context
 import android.opengl.GLES30
 import android.util.Half
 import com.hinnka.mycamera.processor.DenoiseStrength
+import com.hinnka.mycamera.raw.GlesMgcDenoise
 import com.hinnka.mycamera.raw.MgcBitmapNoiseModel
 import com.hinnka.mycamera.raw.MgcFullResolutionDenoise
 import com.hinnka.mycamera.raw.RawFloatTextureTransfer
@@ -11,8 +11,6 @@ import com.hinnka.mycamera.raw.RawFullscreenQuad
 import com.hinnka.mycamera.raw.RawGlesProgram
 import com.hinnka.mycamera.utils.PLog
 import kotlin.math.ceil
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * MGC luma/chroma denoise for ISP-rendered bitmaps on the caller's GL context.
@@ -25,18 +23,18 @@ import kotlin.math.roundToInt
  *     map lowers MGC's spatial strength (a Q8 noise scale), so Pecan and ChromaDenoise keep
  *     texture; in noise it stays 1. At low SNR structure cannot be told from noise and the map
  *     stays near 1;
- *  3. tiles, each with [TILE_SUPPORT_PX] of overlap, are decoded to linear RGBA16F, denoised by
- *     [MgcFullResolutionDenoise.denoiseLinearBitmap] and their cores written to a full linear image;
- *  4. GCam's low-frequency chroma branch over the whole image: the linear result box-downsampled
- *     by 2^[LOW_FREQUENCY_LOG2] is chroma-denoised again and its correction upsampled back;
- *  5. the linear result plus that correction is encoded into the output, keeping source alpha.
+ *  3. the full image is decoded to linear RGBA16F on GPU and denoised in one unified
+ *     [GlesMgcDenoise] pass sequence (Pecan luma pyramid and/or full-resolution + 2^[LOW_FREQUENCY_LOG2]
+ *     low-frequency chroma pyramids, sharing YUV conversion and the GPU strength map);
+ *  4. the linear result is encoded into the output, keeping source alpha.
  */
 internal class BitmapMgcDenoiser {
     private val quad = RawFullscreenQuad()
     private val transfer = RawFloatTextureTransfer(RawFloatTextureTransfer.Layout.HALF)
+    private val mgcDenoise = GlesMgcDenoise()
     private val programs = HashMap<String, Int>()
 
-    /** An immutable RGBA16F texture with its framebuffer (the transfer's upload requires immutability). */
+    /** An immutable RGBA16F texture with its framebuffer (the transfer's read requires immutability). */
     private class Surface(val label: String) {
         var texture = 0
         var framebuffer = 0
@@ -45,27 +43,13 @@ internal class BitmapMgcDenoiser {
     }
 
     private val linear = Surface("bitmap MGC linear")
+    private val denoisedLinear = Surface("bitmap MGC denoised linear")
     private val output = Surface("bitmap MGC output")
-    private val tile = Surface("bitmap MGC tile")
     private val half = Surface("bitmap MGC half")
     private val quarter = Surface("bitmap MGC quarter")
     private val map = Surface("bitmap MGC detail map")
     private val mean = Surface("bitmap MGC mean")
     private val outputTexture get() = output.texture
-
-    private data class Tile(
-        val coreLeft: Int,
-        val coreTop: Int,
-        val coreRight: Int,
-        val coreBottom: Int,
-        val workLeft: Int,
-        val workTop: Int,
-        val workRight: Int,
-        val workBottom: Int,
-    ) {
-        val workWidth get() = workRight - workLeft
-        val workHeight get() = workBottom - workTop
-    }
 
     /**
      * Returns a texture owned by this denoiser holding the denoised, re-encoded image, or
@@ -73,7 +57,6 @@ internal class BitmapMgcDenoiser {
      * (EXIF/metadata), or null when unknown.
      */
     fun denoise(
-        context: Context,
         sourceTextureId: Int,
         width: Int,
         height: Int,
@@ -85,63 +68,44 @@ internal class BitmapMgcDenoiser {
         val chroma = DenoiseStrength.clamp(chromaStrength)
         if (luma <= 0f && chroma <= 0f) return sourceTextureId
         require(width > 0 && height > 0)
-        check(MgcFullResolutionDenoise.ensureInitialized(context)) {
-            "MGC RunFullResolutionDenoise is not initialized"
-        }
         val startNs = System.nanoTime()
-        val tiles = planTiles(width, height)
-        val maxWorkWidth = tiles.maxOf { it.workWidth }
-        val maxWorkHeight = tiles.maxOf { it.workHeight }
         ensureFullTextures(width, height)
-        ensureTile(maxWorkWidth, maxWorkHeight)
         val noiseModel = MgcBitmapNoiseModel.forIso(sensorIso)
         val snr = noiseModel.tuningSnr(meanLinearLuma(sourceTextureId, width, height))
-        val strengthMap = detailStrengthMap(sourceTextureId, width, height, noiseModel)
-        try {
-            transfer.prepare(maxWorkWidth, maxWorkHeight)
-            for (tile in tiles) {
-                decodeTile(sourceTextureId, tile)
-                var succeeded = false
-                transfer.read(
-                    texture = this.tile.texture,
-                    width = tile.workWidth,
-                    height = tile.workHeight,
-                    capacityPixels = maxWorkWidth.toLong() * maxWorkHeight,
-                    label = "MGC bitmap tile",
-                ) { mapped ->
-                    succeeded = MgcFullResolutionDenoise.denoiseLinearBitmap(
-                        rgba16f = mapped,
-                        width = tile.workWidth,
-                        height = tile.workHeight,
-                        globalOriginX = tile.workLeft,
-                        globalOriginY = tile.workTop,
-                        fullWidth = width,
-                        fullHeight = height,
-                        noiseModel = noiseModel.denoiserModel,
-                        spatialStrengthQ8 = strengthMap,
-                        tuningSnr = snr,
-                        lumaStrengthScale = luma,
-                        chromaStrengthScale = chroma,
-                    )
-                }
-                check(succeeded) { "MGC bitmap denoise failed for tile $tile of ${width}x$height" }
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                transfer.upload(this.tile.texture, tile.workWidth, tile.workHeight)
-                copyTileCore(tile)
-            }
-        } finally {
-            transfer.releaseBuffers()
-        }
-        val lowFrequency = chroma > 0f &&
-            lowFrequencyChroma(width, height, noiseModel, strengthMap, snr, chroma)
-        encodeOutput(sourceTextureId, width, height, lowFrequency)
+        renderDetailStrengthMap(sourceTextureId, width, height, noiseModel)
+        decodeFull(sourceTextureId, width, height)
+        val denoiseConfig = checkNotNull(
+            MgcFullResolutionDenoise.prepareBitmapGpuDenoiseConfig(
+                fullWidth = width,
+                fullHeight = height,
+                lowFrequencyLog2 = LOW_FREQUENCY_LOG2,
+                noiseModel = noiseModel.denoiserModel,
+                spatialStrengthQ8 = null,
+                tuningSnr = snr,
+                lumaStrengthScale = luma,
+                chromaStrengthScale = chroma,
+            ),
+        ) { "MGC bitmap GPU denoise config failed for ${width}x$height" }
+        mgcDenoise.render(
+            source = linear.texture,
+            target = denoisedLinear.texture,
+            width = width,
+            height = height,
+            globalOriginX = 0,
+            globalOriginY = 0,
+            fullWidth = width,
+            fullHeight = height,
+            config = denoiseConfig,
+            bitmapStrengthTexture = map.texture,
+        )
+        encodeOutput(sourceTextureId, denoisedLinear.texture, width, height)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         RawGlesProgram.logErrors("BitmapMgcDenoiser")
         PLog.i(
             TAG,
-            "MGC bitmap denoise ${width}x$height tiles=${tiles.size} iso=$sensorIso " +
+            "MGC bitmap GPU denoise ${width}x$height iso=$sensorIso " +
                 "modelIso=${noiseModel.iso} snr=$snr luma=$luma chroma=$chroma " +
-                "detailMap=${strengthMap.averageQ8()} lowFrequency=$lowFrequency " +
+                "lowFrequency=${chroma > 0f} " +
                 "took=${(System.nanoTime() - startNs) / 1_000_000}ms",
         )
         return outputTexture
@@ -150,35 +114,9 @@ internal class BitmapMgcDenoiser {
     fun release() {
         programs.values.forEach { program -> if (program != 0) GLES30.glDeleteProgram(program) }
         programs.clear()
-        listOf(linear, output, tile, half, quarter, map, mean).forEach(::releaseSurface)
+        mgcDenoise.release()
+        listOf(linear, denoisedLinear, output, half, quarter, map, mean).forEach(::releaseSurface)
         transfer.release()
-    }
-
-    private fun planTiles(width: Int, height: Int): List<Tile> {
-        val columns = ceil(width / TILE_CORE_PX.toDouble()).toInt()
-        val rows = ceil(height / TILE_CORE_PX.toDouble()).toInt()
-        return buildList {
-            for (row in 0 until rows) {
-                val coreTop = row * height / rows
-                val coreBottom = (row + 1) * height / rows
-                for (column in 0 until columns) {
-                    val coreLeft = column * width / columns
-                    val coreRight = (column + 1) * width / columns
-                    add(
-                        Tile(
-                            coreLeft = coreLeft,
-                            coreTop = coreTop,
-                            coreRight = coreRight,
-                            coreBottom = coreBottom,
-                            workLeft = (coreLeft - TILE_SUPPORT_PX).coerceAtLeast(0),
-                            workTop = (coreTop - TILE_SUPPORT_PX).coerceAtLeast(0),
-                            workRight = min(coreRight + TILE_SUPPORT_PX, width),
-                            workBottom = min(coreBottom + TILE_SUPPORT_PX, height),
-                        ),
-                    )
-                }
-            }
-        }
     }
 
     /** Mean linear MGC luma of the whole image: a GPU cell reduction read back as halves. */
@@ -208,16 +146,16 @@ internal class BitmapMgcDenoiser {
     }
 
     /**
-     * Q8 spatial strength over the ((width + 3) / 4) x ((height + 3) / 4) grid MGC expects:
-     * 256 where the local luma variance is explained by noise, down to [DETAIL_MIN_STRENGTH] where
-     * structure exceeds it by [DETAIL_HIGH_EXCESS] at both the 2x and 4x box scales.
+     * Renders the detail scale over the quarter-resolution grid. The MGC strength pass smooths
+     * it and converts it to Q8. Values range from 1 where noise explains the local luma variance
+     * to [DETAIL_MIN_STRENGTH] where structure dominates at both the 2x and 4x box scales.
      */
-    private fun detailStrengthMap(
+    private fun renderDetailStrengthMap(
         sourceTextureId: Int,
         width: Int,
         height: Int,
         model: MgcBitmapNoiseModel.Calibration,
-    ): ShortArray {
+    ) {
         val halfWidth = (width + 1) / 2
         val halfHeight = (height + 1) / 2
         val gridWidth = (width + 3) / 4
@@ -255,93 +193,19 @@ internal class BitmapMgcDenoiser {
                 kotlin.math.ln(DETAIL_HIGH_EXCESS),
             )
         }
-        val strength = FloatArray(gridWidth * gridHeight)
-        readHalves(map, "MGC bitmap detail map") { halves ->
-            for (index in strength.indices) strength[index] = Half.toFloat(halves.get(index * 4))
-        }
-        // 3x3 box with edge clamp: no block-shaped steps between neighbouring map cells.
-        return ShortArray(strength.size) { index ->
-            val x = index % gridWidth
-            val y = index / gridWidth
-            var sum = 0f
-            for (dy in -1..1) {
-                val yy = (y + dy).coerceIn(0, gridHeight - 1)
-                for (dx in -1..1) {
-                    sum += strength[yy * gridWidth + (x + dx).coerceIn(0, gridWidth - 1)]
-                }
-            }
-            (sum / 9f * 256f).roundToInt().coerceIn(0, 256).toShort()
-        }
     }
 
-    private fun decodeTile(sourceTextureId: Int, tile: Tile) {
-        draw("decode", DECODE_SHADER, this.tile, 0, 0, tile.workWidth, tile.workHeight) { program ->
+    private fun decodeFull(sourceTextureId: Int, width: Int, height: Int) {
+        draw("decode", DECODE_SHADER, linear, 0, 0, width, height) { program ->
             bindTexture(program, "uSource", 0, sourceTextureId)
-            GLES30.glUniform2i(location(program, "uSourceOffset"), tile.workLeft, tile.workTop)
+            GLES30.glUniform2i(location(program, "uSourceOffset"), 0, 0)
         }
     }
 
-    private fun copyTileCore(tile: Tile) {
-        draw(
-            "copyCore", COPY_CORE_SHADER, linear,
-            tile.coreLeft, tile.coreTop, tile.coreRight - tile.coreLeft, tile.coreBottom - tile.coreTop,
-        ) { program ->
-            bindTexture(program, "uTile", 0, this.tile.texture)
-            GLES30.glUniform2i(location(program, "uTileOrigin"), tile.workLeft, tile.workTop)
-        }
-    }
-
-    /** Leaves the upsampling correction in [half]; returns whether it ran. */
-    private fun lowFrequencyChroma(
-        width: Int,
-        height: Int,
-        model: MgcBitmapNoiseModel.Calibration,
-        strengthMap: ShortArray,
-        snr: Float,
-        chroma: Float,
-    ): Boolean {
-        val factor = 1 shl LOW_FREQUENCY_LOG2
-        val lowWidth = (width + factor - 1) / factor
-        val lowHeight = (height + factor - 1) / factor
-        ensureSurface(half, lowWidth, lowHeight)
-        draw("boxRgb", BOX_RGB_SHADER, half, 0, 0, lowWidth, lowHeight) { program ->
-            bindTexture(program, "uLinear", 0, linear.texture)
-            GLES30.glUniform2i(location(program, "uImageSize"), width, height)
-            GLES30.glUniform1i(location(program, "uFactor"), factor)
-        }
-        var succeeded = false
-        try {
-            transfer.read(half.texture, lowWidth, lowHeight, label = "MGC bitmap low frequency") { mapped ->
-                succeeded = MgcFullResolutionDenoise.lowFrequencyChromaBitmap(
-                    rgba16f = mapped,
-                    lowWidth = lowWidth,
-                    lowHeight = lowHeight,
-                    fullWidth = width,
-                    fullHeight = height,
-                    log2Downsample = LOW_FREQUENCY_LOG2,
-                    noiseModel = model.denoiserModel,
-                    spatialStrengthQ8 = strengthMap,
-                    tuningSnr = snr,
-                    chromaStrengthScale = chroma,
-                )
-            }
-            check(succeeded) { "MGC bitmap low-frequency chroma failed for ${width}x$height" }
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            transfer.upload(half.texture, lowWidth, lowHeight)
-        } finally {
-            transfer.releaseBuffers()
-        }
-        return true
-    }
-
-    private fun encodeOutput(sourceTextureId: Int, width: Int, height: Int, lowFrequency: Boolean) {
+    private fun encodeOutput(sourceTextureId: Int, linearTextureId: Int, width: Int, height: Int) {
         draw("encode", ENCODE_SHADER, output, 0, 0, width, height) { program ->
-            bindTexture(program, "uLinear", 0, linear.texture)
+            bindTexture(program, "uLinear", 0, linearTextureId)
             bindTexture(program, "uSource", 1, sourceTextureId)
-            bindTexture(program, "uCorrection", 2, if (lowFrequency) half.texture else linear.texture)
-            GLES30.glUniform1i(location(program, "uApplyCorrection"), if (lowFrequency) 1 else 0)
-            GLES30.glUniform2i(location(program, "uCorrectionSize"), half.width, half.height)
-            GLES30.glUniform1i(location(program, "uFactor"), 1 shl LOW_FREQUENCY_LOG2)
         }
     }
 
@@ -388,10 +252,9 @@ internal class BitmapMgcDenoiser {
 
     private fun ensureFullTextures(width: Int, height: Int) {
         ensureSurface(linear, width, height)
+        ensureSurface(denoisedLinear, width, height)
         ensureSurface(output, width, height)
     }
-
-    private fun ensureTile(width: Int, height: Int) = ensureSurface(tile, width, height)
 
     private fun ensureSurface(surface: Surface, width: Int, height: Int) {
         if (surface.texture != 0 && surface.width == width && surface.height == height) return
@@ -430,15 +293,8 @@ internal class BitmapMgcDenoiser {
         surface.height = 0
     }
 
-    private fun ShortArray.averageQ8(): String =
-        "%.3f".format(if (isEmpty()) 1.0 else sumOf { it.toInt() } / (size * 256.0))
-
     companion object {
         private const val TAG = "BitmapMgcDenoiser"
-        /** Tile core edge; with its apron a tile stays near 2.3k px (about 40 MiB of PBO). */
-        private const val TILE_CORE_PX = 2048
-        /** MGC pyramid reach, the same apron RAW tiles give the full-resolution denoise. */
-        private const val TILE_SUPPORT_PX = 112
         private const val MEAN_GRID = 64
         /** GCam's low-frequency chroma branch factor (2x): 4x drains small saturated detail. */
         private const val LOW_FREQUENCY_LOG2 = 1
@@ -491,40 +347,14 @@ internal class BitmapMgcDenoiser {
             }
         """.trimIndent()
 
-        private val COPY_CORE_SHADER = PREAMBLE + """
-            uniform highp sampler2D uTile;
-            uniform ivec2 uTileOrigin;
-
-            void main() {
-                fragColor = vec4(texelFetch(uTile, ivec2(gl_FragCoord.xy) - uTileOrigin, 0).rgb, 1.0);
-            }
-        """.trimIndent()
-
-        // Adds the low-frequency correction with AddUpsampledChromaCorrection's bilinear sampling.
         private val ENCODE_SHADER = PREAMBLE + """
             uniform highp sampler2D uLinear;
             uniform highp sampler2D uSource;
-            uniform highp sampler2D uCorrection;
-            uniform int uApplyCorrection;
-            uniform ivec2 uCorrectionSize;
-            uniform int uFactor;
             $SRGB_TRANSFER
 
             void main() {
                 ivec2 p = ivec2(gl_FragCoord.xy);
                 vec3 linear = texelFetch(uLinear, p, 0).rgb;
-                if (uApplyCorrection != 0) {
-                    vec2 l = clamp((vec2(p) + 0.5) / float(uFactor) - 0.5, vec2(0.0),
-                        vec2(uCorrectionSize - ivec2(1)));
-                    ivec2 p0 = ivec2(l);
-                    ivec2 p1 = min(p0 + ivec2(1), uCorrectionSize - ivec2(1));
-                    vec2 f = l - vec2(p0);
-                    vec3 top = mix(texelFetch(uCorrection, p0, 0).rgb,
-                        texelFetch(uCorrection, ivec2(p1.x, p0.y), 0).rgb, f.x);
-                    vec3 bottom = mix(texelFetch(uCorrection, ivec2(p0.x, p1.y), 0).rgb,
-                        texelFetch(uCorrection, p1, 0).rgb, f.x);
-                    linear += mix(top, bottom, f.y);
-                }
                 fragColor = vec4(srgbEncode(linear), texelFetch(uSource, p, 0).a);
             }
         """.trimIndent()
@@ -548,27 +378,6 @@ internal class BitmapMgcDenoiser {
                     }
                 }
                 fragColor = vec4(sum / max(count, 1.0), 0.0, 0.0, 1.0);
-            }
-        """.trimIndent()
-
-        // Mean linear RGB of each uFactor x uFactor block of the denoised image.
-        private val BOX_RGB_SHADER = PREAMBLE + """
-            uniform highp sampler2D uLinear;
-            uniform ivec2 uImageSize;
-            uniform int uFactor;
-
-            void main() {
-                ivec2 origin = ivec2(gl_FragCoord.xy) * uFactor;
-                ivec2 end = min(origin + ivec2(uFactor), uImageSize);
-                vec3 sum = vec3(0.0);
-                float count = 0.0;
-                for (int y = origin.y; y < end.y; ++y) {
-                    for (int x = origin.x; x < end.x; ++x) {
-                        sum += texelFetch(uLinear, ivec2(x, y), 0).rgb;
-                        count += 1.0;
-                    }
-                }
-                fragColor = vec4(sum / max(count, 1.0), 1.0);
             }
         """.trimIndent()
 

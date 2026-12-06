@@ -4,22 +4,23 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -30,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.ui.camera.ViewfinderTextShadow
+import com.hinnka.mycamera.ui.icons.AppIcons
 import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.ui.theme.PremiumGold
 
@@ -45,38 +47,59 @@ internal fun LookThumbnailItem(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     onEditClick: (() -> Unit)? = null,
+    editIcon: ImageVector = AppIcons.Tune,
     isVip: Boolean = false,
+    thumbnailVisible: State<Boolean>? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(12.dp)
+    val edit = onEditClick.takeIf { selected }
     val border = animateColorAsState(
         if (selected) AccentColor else Color.White.copy(alpha = 0.15f), label = "lookItemBorder"
     )
+    val thumbnailVisibility = if (thumbnailVisible == null) Modifier else Modifier.drawWithContent {
+        if (thumbnailVisible.value) drawContent()
+    }
     Column(
-        modifier = modifier.width(56.dp).combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        modifier = modifier.width(56.dp).combinedClickable(
+            onClick = edit ?: onClick,
+            onClickLabel = if (edit != null) stringResource(R.string.edit) else null,
+            onLongClick = onLongClick
+        ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Box(
-            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(shape)
+            modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                .then(thumbnailVisibility)
+                .clip(shape)
                 .background(Color(0xFF252A31)),
             contentAlignment = Alignment.Center
         ) {
             content()
             // Draw the border above the preview image, so selection remains visible.
-            Box(Modifier.matchParentSize().border(if (selected) 1.2.dp else 1.dp, border.value, shape))
-            if (selected && onEditClick != null) {
+            Box(Modifier.matchParentSize().border(if (selected) 1.5.dp else 1.dp, border.value, shape))
+            if (edit != null) {
                 Box(
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(2.dp).size(28.dp)
-                        .clip(CircleShape).background(Color.Black.copy(alpha = 0.7f)).clickable(onClick = onEditClick),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .size(20.dp)
+                        .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                        .border(1.dp, AccentColor.copy(alpha = 0.85f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.Edit, stringResource(R.string.edit), tint = Color.White, modifier = Modifier.size(15.dp))
+                    Icon(
+                        imageVector = editIcon,
+                        contentDescription = null,
+                        tint = AccentColor,
+                        modifier = Modifier.size(12.dp)
+                    )
                 }
             } else if (selected) {
                 Icon(
                     Icons.Default.Check, null, tint = Color.Black,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp).size(18.dp)
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp).size(18.dp)
                         .background(AccentColor, CircleShape).padding(3.dp)
                 )
             }

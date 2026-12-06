@@ -4,11 +4,11 @@ import android.content.Context
 import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.net.Uri
-import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.core.net.toUri
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
+import com.hinnka.mycamera.gallery.GalleryPhotoDirectories
 import com.hinnka.mycamera.gallery.MediaData
 import com.hinnka.mycamera.gallery.MediaMetadata
 import com.hinnka.mycamera.gallery.MediaType
@@ -37,7 +37,6 @@ object GalleryMediaStore {
     private const val TAG = "GalleryMediaStore"
     private const val PREFS_NAME = "gallery_media_store"
     private const val KEY_FILE_INDEXED = "file_indexed_v2"
-    private const val PHOTOS_DIR = "photos"
     private const val BURST_DIR = "burst"
     private const val PHOTO_FILE = "original.jpg"
     private const val HIGH_QUALITY_PHOTO_FILE = "original.heic"
@@ -65,13 +64,9 @@ object GalleryMediaStore {
                 val dao = GalleryDatabase.getInstance(appContext).galleryMediaDao()
                 val shouldIndex = !prefs.getBoolean(KEY_FILE_INDEXED, false) || dao.count() == 0
                 if (shouldIndex) {
-                    val entities = getPhotosBaseDir(appContext)
-                        .listFiles()
-                        ?.asSequence()
-                        ?.filter { it.isDirectory }
-                        ?.mapNotNull { buildMigrateEntity(appContext, it) }
-                        ?.toList()
-                        ?: emptyList()
+                    val entities = GalleryPhotoDirectories.list(appContext)
+                        .mapNotNull { buildMigrateEntity(appContext, it) }
+                        .toList()
                     if (entities.isNotEmpty()) dao.upsertAll(entities)
                     prefs.edit().putBoolean(KEY_FILE_INDEXED, true).apply()
                     PLog.d(TAG, "File gallery index complete: ${entities.size} records")
@@ -84,7 +79,7 @@ object GalleryMediaStore {
     suspend fun loadMetadata(context: Context, photoId: String): MediaMetadata? {
         // :render reads back its own unapplied saves, so updateMetadata builds on them.
         if (RenderProcess.isCurrent) {
-            val file = File(getPhotoDir(context, photoId), RENDER_RESULT_FILE)
+            val file = File(GalleryPhotoDirectories.resolve(context, photoId), RENDER_RESULT_FILE)
             withContext(Dispatchers.IO) {
                 file.takeIf { it.isFile }?.let {
                     renderResultGson.fromJson(it.readText(), GalleryMediaEntity::class.java).toMetadata()
@@ -143,7 +138,7 @@ object GalleryMediaStore {
 
     private suspend fun saveRenderResult(context: Context, photoId: String, metadata: MediaMetadata): Boolean =
         withContext(Dispatchers.IO) {
-            val file = File(getPhotoDir(context, photoId), RENDER_RESULT_FILE)
+            val file = File(GalleryPhotoDirectories.resolve(context, photoId), RENDER_RESULT_FILE)
             val temp = File(file.parentFile, "$RENDER_RESULT_FILE.tmp")
             try {
                 // The flat Room row, not MediaMetadata: plain columns round-trip safely, and the main
@@ -168,7 +163,7 @@ object GalleryMediaStore {
         check(RenderProcess.isMain) { "Render results are applied by the main process" }
         ensureMigrated(context)
         return withContext(Dispatchers.IO) {
-            val file = File(getPhotoDir(context, photoId), RENDER_RESULT_FILE)
+            val file = File(GalleryPhotoDirectories.resolve(context, photoId), RENDER_RESULT_FILE)
             if (!file.isFile) return@withContext null
             try {
                 val result = renderResultGson.fromJson(file.readText(), GalleryMediaEntity::class.java)
@@ -241,16 +236,16 @@ object GalleryMediaStore {
         if (!metadataFile.exists()) return null
         val content = metadataFile.readText()
         val metadata = MediaMetadata.fromLegacyJson(content) ?: return null
-        return buildEntity(context, photoDir.name, metadata)
+        return buildEntity(context, photoDir.name, metadata, photoDir = photoDir)
     }
 
     private fun buildEntity(
         context: Context,
         photoId: String,
         metadata: MediaMetadata,
-        existingDateAdded: Long? = null
+        existingDateAdded: Long? = null,
+        photoDir: File = GalleryPhotoDirectories.resolve(context, photoId),
     ): GalleryMediaEntity {
-        val photoDir = getPhotoDir(context, photoId)
         val photoFile = File(photoDir, PHOTO_FILE)
         val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
         val videoFile = File(photoDir, VIDEO_FILE)
@@ -293,6 +288,7 @@ object GalleryMediaStore {
             lutId = metadata.lutId,
             tonemapMode = metadata.tonemapMode,
             colorRecipeParams = metadata.colorRecipeParams,
+            photoColorRecipeEdits = metadata.photoColorRecipeEdits,
             baselineTarget = metadata.baselineTarget?.name,
             baselineLutId = metadata.baselineLutId,
             baselineColorRecipeParams = metadata.baselineColorRecipeParams,
@@ -303,11 +299,8 @@ object GalleryMediaStore {
             rawDenoiseValue = metadata.rawDenoiseValue,
             rawChromaDenoiseValue = metadata.rawChromaDenoiseValue,
             rawExposureCompensation = metadata.rawExposureCompensation,
-            rawAutoExposure = metadata.rawAutoExposure,
-            rawAutoExposureMode = RawAdaptiveExposureMode.resolve(
-                usePhotonHdr = metadata.rawToneMappingParameters.usePhotonHdr,
-                useLegacyAutoExposure = metadata.rawAutoExposure ?: true,
-            ).persistedValue,
+            rawAutoExposure = false,
+            rawAutoExposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode.persistedValue,
             rawHighlightsAdjustment = metadata.rawHighlightsAdjustment,
             rawShadowsAdjustment = metadata.rawShadowsAdjustment,
             rawBlackPointCorrection = metadata.rawBlackPointCorrection,
@@ -376,6 +369,7 @@ object GalleryMediaStore {
             exportedUris = GalleryDelimitedCodec.encodeList(metadata.exportedUris),
             computationalAperture = metadata.computationalAperture,
             computationalBokehStyle = metadata.computationalBokehStyle,
+            computationalDepthModel = metadata.computationalDepthModel,
             focusPointX = metadata.focusPointX,
             focusPointY = metadata.focusPointY,
             postCropLeft = metadata.postCropRegion?.left,
@@ -413,15 +407,13 @@ object GalleryMediaStore {
             spectralFilmEnabled = false,
             spectralFilmStock = metadata.spectralFilmStock,
             spectralFilmPrint = metadata.spectralFilmPrint,
-            spectralFilmCDensityGain = metadata.spectralFilmCDensityGain,
-            spectralFilmMDensityGain = metadata.spectralFilmMDensityGain,
-            spectralFilmYDensityGain = metadata.spectralFilmYDensityGain,
+            spectralFilmParameters = metadata.spectralFilmParameters,
             fotufilmDocument = metadata.fotufilmDocument
         )
     }
 
     private fun GalleryMediaEntity.toMediaData(context: Context, metadata: MediaMetadata): MediaData? {
-        val photoDir = getPhotoDir(context, id)
+        val photoDir = GalleryPhotoDirectories.resolve(context, id)
         val photoFile = File(photoDir, PHOTO_FILE)
         val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
         val videoFile = File(photoDir, VIDEO_FILE)
@@ -492,20 +484,18 @@ object GalleryMediaStore {
     }
 
     private fun GalleryMediaEntity.toMetadata(): MediaMetadata {
-        val resolvedRawAutoExposure = rawAutoExposureMode?.let { mode ->
-            when {
-                mode.equals(RawAdaptiveExposureMode.PHOTON_HDR.persistedValue, true) -> false
-                mode.equals(RawAdaptiveExposureMode.LEGACY_AUTO_EXPOSURE.persistedValue, true) ->
-                    true
-                else -> !mode.equals("OFF", ignoreCase = true)
-            }
-        } ?: rawAutoExposure
+        val isGoogleLtmMode = rawAutoExposureMode
+            ?.equals(RawAdaptiveExposureMode.GOOGLE_LTM.persistedValue, true) == true
+        val isQualcommAdrcMode = rawAutoExposureMode
+            ?.equals(RawAdaptiveExposureMode.QUALCOMM_ADRC.persistedValue, true) == true
+        val resolvedRawAutoExposure = false
         return MediaMetadata(
             version = version.takeIf { it > 0 } ?: MediaMetadata().version,
             mediaType = runCatching { MediaType.valueOf(mediaType) }.getOrDefault(MediaType.IMAGE),
             lutId = lutId,
             tonemapMode = tonemapMode,
             colorRecipeParams = colorRecipeParams,
+            photoColorRecipeEdits = photoColorRecipeEdits,
             baselineTarget = baselineTarget?.let { runCatching { BaselineColorCorrectionTarget.valueOf(it) }.getOrNull() },
             baselineLutId = baselineLutId,
             baselineColorRecipeParams = baselineColorRecipeParams,
@@ -550,7 +540,9 @@ object GalleryMediaStore {
                 hncsColorMatchingEnabled = rawHncsColorMatchingEnabled,
                 canonUseR5ColorMatrix = rawCanonUseR5ColorMatrix,
                 leicaUseM9ColorMatrix = rawLeicaUseM9ColorMatrix,
-                usePhotonHdr = rawPhotonHdr || legacyPhotonToneMap
+                useGoogleLtm = isGoogleLtmMode,
+                useQualcommAdrc = isQualcommAdrcMode,
+                usePhotonHdr = !isGoogleLtmMode && !isQualcommAdrcMode && (rawPhotonHdr || legacyPhotonToneMap)
             ).normalized(),
             frameId = frameId,
             width = width,
@@ -585,6 +577,7 @@ object GalleryMediaStore {
             exportedUris = GalleryDelimitedCodec.decodeList(exportedUris),
             computationalAperture = computationalAperture,
             computationalBokehStyle = computationalBokehStyle,
+            computationalDepthModel = computationalDepthModel,
             focusPointX = focusPointX,
             focusPointY = focusPointY,
             postCropRegion = rectOrNull(postCropLeft, postCropTop, postCropRight, postCropBottom),
@@ -619,9 +612,7 @@ object GalleryMediaStore {
             applyEffectsToVideo = applyEffectsToVideo,
             spectralFilmStock = spectralFilmStock,
             spectralFilmPrint = spectralFilmPrint,
-            spectralFilmCDensityGain = spectralFilmCDensityGain,
-            spectralFilmMDensityGain = spectralFilmMDensityGain,
-            spectralFilmYDensityGain = spectralFilmYDensityGain,
+            spectralFilmParameters = spectralFilmParameters,
             fotufilmDocument = fotufilmDocument
         )
     }
@@ -629,14 +620,6 @@ object GalleryMediaStore {
     private fun rectOrNull(left: Int?, top: Int?, right: Int?, bottom: Int?): Rect? {
         if (left == null || top == null || right == null || bottom == null) return null
         return Rect(left, top, right, bottom)
-    }
-
-    private fun getPhotosBaseDir(context: Context): File {
-        return File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), PHOTOS_DIR)
-    }
-
-    private fun getPhotoDir(context: Context, photoId: String): File {
-        return File(getPhotosBaseDir(context), photoId)
     }
 
     private fun hasBurstPhotos(photoDir: File): Boolean {

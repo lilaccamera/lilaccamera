@@ -89,11 +89,14 @@ data class RawCaptureExposureInputs(
 
 /** Metadata generated before a RAW buffer is written as DNG. */
 data class RawDngProfilePreparationOptions(
-    val generatePhotonPgtm: Boolean = false,
+    val adaptiveExposureMode: RawAdaptiveExposureMode = RawAdaptiveExposureMode.OFF,
     /** One Bayer-phase-preserving crop shared by AE, Fast Moments, HDRNet and PGTM. */
     val statsBounds: Rect? = null,
     val captureProfilePreparer: RawDngCaptureProfilePreparer? = null,
-)
+) {
+    val generatePhotonPgtm: Boolean
+        get() = adaptiveExposureMode.generatesProfileGainTableMap
+}
 
 fun interface RawDngCaptureProfilePreparer {
     suspend fun prepare(input: RawDngCaptureProfileInput): RawDngCaptureProfileResult?
@@ -108,8 +111,7 @@ data class RawDngCaptureProfileInput(
     val metadata: RawMetadata,
     val meteringRenderPlan: DcpRenderPlan,
     val gpuLinearRgbSource: GpuLinearRgbSource? = null,
-    val fastMomentsRawStats: RawSceneAERawStats? = null,
-    val sceneExposureDeviceLimits: RawSceneExposureDeviceLimits? = null,
+    val captureFrameNumber: Long? = null,
 )
 
 /**
@@ -125,16 +127,10 @@ data class GpuDemosaicedRawSource(
 )
 
 data class RawDngCaptureProfileResult(
-    /** Scalar viewfinder-match EV relative to the source baseline; null for Photon HDR. */
-    val exposureOffsetEv: Float?,
-    /** Photon HDR long/short TET ratio; always null for classic auto exposure. */
+    /** HDRNet long/short exposure ratio, present in HDRNet mode. */
     val hdrRatio: Float?,
-    /** Physical source/short gain before the independent HDRNet input exposure. */
+    /** Physical source-to-short gain, present in HDRNet mode. */
     val finalShortGain: Float?,
-    /** Legacy downstream exposure, retained only to reconstruct older rendering targets. */
-    val hdrNetPostExposureEv: Float? = null,
-    /** Exposure applied before HDRNet inference, independently of the physical short gain. */
-    val hdrNetInputExposureEv: Float? = null,
     /** Capture-time MGC AE inputs and results serialized as photon:SummaryText in the DNG XMP. */
     val rawSceneExposureSummaryText: String? = null,
     val profileGainTableMap: DngProfileGainTableMap?,
@@ -156,9 +152,6 @@ data class RawDngProfilePreparation(
     val baselineExposureEv: Float,
     val hdrRatio: Float?,
     val finalShortGain: Float?,
-    val hdrNetPostExposureEv: Float? = null,
-    /** Exposure applied before HDRNet inference, independently of the physical short gain. */
-    val hdrNetInputExposureEv: Float? = null,
     val rawSceneExposureSummaryText: String? = null,
     val profileGainTableMap: DngProfileGainTableMap?,
     val gpuDemosaicedRawSource: GpuDemosaicedRawSource? = null,

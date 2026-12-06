@@ -1,64 +1,76 @@
 package com.hinnka.mycamera.raw
 
-import com.hinnka.mycamera.processor.PhotonSharpenCurve
 import com.hinnka.mycamera.processor.PhotonSharpenTuning
+import com.hinnka.mycamera.processor.photonDetailSnrNodes
+import com.hinnka.mycamera.processor.photonSharpenContrastKnots
+import com.hinnka.mycamera.processor.photonV25SharpenSnrNodes
 
-/** Converts Photon's named controls to the original Halide [point, frequency, coordinate] ABI. */
+/** Interpolates the contrast response for each sharpening band at the selected SNR. */
 internal object MgcSharpenCurveBuilder {
     data class Selection(
-        val points: FloatArray,
+        /** Three bands in sequence, each with photonSharpenContrastKnots.size input knots. */
+        val inputKnots: FloatArray,
+        /** Output minus input at the corresponding contrast knots. */
+        val contrastDeltas: FloatArray,
         val lowerSnr: Float,
         val upperSnr: Float,
         val interpolation: Float,
-    ) {
-        val mainGains: List<Float>
-            get() = (0..2).map { points[17 + 5 * it] / points[2 + 5 * it] }
-    }
+    )
 
-    fun build(snr: Float, tuning: PhotonSharpenTuning): Selection {
+    fun build(snr: Float, tuning: PhotonSharpenTuning, curveStrength: Float = 1f): Selection {
         require(snr.isFinite() && snr >= 0f)
-        val nodes = tuning.nodes
-        // Revalidate the list at the boundary: callers may have supplied a mutable List.
-        require(nodes.isNotEmpty() && nodes.zipWithNext().all { (a, b) -> a.snr < b.snr })
-        val upperIndex = nodes.indexOfFirst { it.snr >= snr }
-            .let { if (it < 0) nodes.lastIndex else it }
-        val lowerIndex = if (snr >= nodes.last().snr) nodes.lastIndex
+        require(curveStrength in RawSharpeningDefaults.valueRange)
+        val effectiveStrength = curveStrength * tuning.strengthScale
+        val v25 = tuning.v25Nodes
+        val snrNodes = if (v25 == null) photonDetailSnrNodes else photonV25SharpenSnrNodes
+        val upperIndex = snrNodes.indexOfFirst { it >= snr }
+            .let { if (it < 0) snrNodes.lastIndex else it }
+        val lowerIndex = if (snr >= snrNodes.last()) snrNodes.lastIndex
             else (upperIndex - 1).coerceAtLeast(0)
-        val lower = nodes[lowerIndex]
-        val upper = nodes[upperIndex]
-        val t = if (lowerIndex == upperIndex) 0f else (snr - lower.snr) / (upper.snr - lower.snr)
-        val result = FloatArray(30)
+        val lowerSnr = snrNodes[lowerIndex]
+        val upperSnr = snrNodes[upperIndex]
+        val t = if (lowerIndex == upperIndex) 0f else (snr - lowerSnr) / (upperSnr - lowerSnr)
+        val count = photonSharpenContrastKnots.size
+        val inputs = FloatArray(3 * count)
+        val deltas = FloatArray(3 * count)
         for (band in 0..2) {
-            val a = points(lower[band])
-            val b = points(upper[band])
-            val amount = tuning.amount[band]
-            for (point in 0..4) {
-                // Interpolate actual x/y points, never gains or an amount-scaled SNR fraction.
-                val x = a[point] * (1f - t) + b[point] * t
-                val y = a[point + 5] * (1f - t) + b[point + 5] * t
-                val adjusted = when (amount) {
-                    0f -> x
-                    1f -> y // Preserve the original default's Float rounding.
-                    else -> x + amount * (y - x)
+            val offset = band * count
+            if (v25 == null) {
+                val lower = tuning.nodes[lowerIndex][band]
+                val upper = tuning.nodes[upperIndex][band]
+                for (point in photonSharpenContrastKnots.indices) {
+                    inputs[offset + point] = photonSharpenContrastKnots[point]
+                    deltas[offset + point] = interpolate(lower[point], upper[point], t) * effectiveStrength
                 }
-                require(x.isFinite() && adjusted.isFinite() && adjusted >= 0f) {
-                    "Invalid sharpen response at band=$band point=$point amount=$amount"
+            } else {
+                val lower = v25[lowerIndex].bands[band]
+                val upper = v25[upperIndex].bands[band]
+                for (point in lower.inputKnots.indices) {
+                    val input = interpolate(lower.inputKnots[point], upper.inputKnots[point], t)
+                    val output = interpolate(lower.outputKnots[point], upper.outputKnots[point], t)
+                    inputs[offset + point] = input
+                    deltas[offset + point] = (output - input) * effectiveStrength
                 }
-                result[point + 5 * band] = x
-                result[point + 5 * band + 15] = adjusted
-                require(point == 0 || x > result[point - 1 + 5 * band]) {
-                    "Sharpen input knots collapsed at band=$band point=$point"
+                // The curve continues with unit slope beyond the last native knot.
+                for (point in lower.inputKnots.size until count) {
+                    val index = offset + point
+                    inputs[index] = inputs[index - 1] + 1f
+                    deltas[index] = deltas[index - 1]
+                }
+            }
+            for (point in 0 until count) {
+                val index = offset + point
+                val input = inputs[index]
+                val output = input + deltas[index]
+                require(input.isFinite() && (point == 0 || input > inputs[index - 1]))
+                require(output.isFinite() && output >= 0f) {
+                    "Invalid sharpen response at band=$band point=$point strength=$effectiveStrength"
                 }
             }
         }
-        return Selection(result, lower.snr, upper.snr, t)
+        return Selection(inputs, deltas, lowerSnr, upperSnr, t)
     }
 
-    private fun points(curve: PhotonSharpenCurve): FloatArray = with(curve) {
-        floatArrayOf(
-            0f, lowContrastInput, mainContrastInput, highContrastInput, highContrastInput + tailSpan,
-            0f, lowContrastInput * lowContrastGain, mainContrastInput * mainContrastGain,
-            highContrastInput * highContrastGain, highContrastInput * highContrastGain + tailSpan,
-        )
-    }
+    private fun interpolate(lower: Float, upper: Float, fraction: Float): Float =
+        lower * (1f - fraction) + upper * fraction
 }

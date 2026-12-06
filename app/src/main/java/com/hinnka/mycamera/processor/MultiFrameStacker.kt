@@ -11,7 +11,6 @@ import com.hinnka.mycamera.model.SafeImage
 import com.hinnka.mycamera.raw.DngProfileGainTableMap
 import com.hinnka.mycamera.raw.MgcSpatialStrengthMap
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
-import com.hinnka.mycamera.raw.RawSceneAERawStats
 import com.hinnka.mycamera.utils.BitmapUtils
 
 enum class RawStackBufferLayout {
@@ -100,10 +99,11 @@ data class RawStackResult(
     val inputRowStepSamples: Int? = null,
     val inputColStepSamples: Int? = null,
     val baselineExposureEv: Float? = null,
+    /** Converts reference-frame samples to the stored merge's exposure domain. */
+    val exposureNormalizationScale: Float = 1f,
     val gpuLinearRgbSource: GpuLinearRgbSource? = null,
     val gpuBayerSource: GpuBayerSource? = null,
     /** Reference-frame sensor maxima used by MGC Fast Moments after a LinearRaw merge. */
-    val fastMomentsRawStats: RawSceneAERawStats? = null,
     /** True only when lens-shading gain has already been multiplied into the fused pixels. */
     val lensShadingCorrectionApplied: Boolean = false,
     val mergedFrameCount: Int = 1,
@@ -127,13 +127,13 @@ data class RawStackResult(
      */
     val mgcSpatialStrengthMap: MgcSpatialStrengthMap? = null,
     /**
-     * Merged output-frame SNR used by MGC FinishRaw to select luma/chroma tuning.
-     * This is the linear signal-domain SNR, not ISO or sensor gain.
+     * Merged output-frame SNR derived from the propagated noise model.
+     * Stored as a linear SNR for diagnostics and RAW rendering metadata.
      */
     val mgcDenoiseTuningSnr: Float? = null,
-    /** Reference-frame SNR for original MGC sharpen curve selection; not the merged SNR. */
+    /** FinishRaw input SNR for V25, or reference-frame SNR for a legacy sharpening curve. */
     val mgcSharpenTuningSnr: Float? = null,
-    /** MGC-derived attenuation applied to the final sharpen kernel. */
+    /** Capture-dependent halo bound retained by legacy sharpening curves. */
     val mgcSharpenAttenuationScale: Float? = null,
     /**
      * True only for the debug reference-only isolation path. This state is process-local and is
@@ -300,6 +300,9 @@ object MultiFrameStacker {
         exportGpuLinearRgbSource: Boolean = false,
         gpuLinearRgbStorage: GpuLinearRgbStorage = GpuLinearRgbStorage.RGBA16UI,
         enableHdrFusion: Boolean = true,
+        imagingTuning: PhotonImagingProfile = PhotonCoreImagingTuning.defaultProfile,
+        /** Borrows the selected CFA before merge owns and closes its image. False aborts the merge. */
+        prepareBaseFrame: ((RawStackFrame) -> Boolean)? = null,
     ): RawStackResult? {
         if (frames.isEmpty()) return null
         val images = frames.map { it.image }
@@ -340,6 +343,7 @@ object MultiFrameStacker {
             whiteBalanceGains = whiteBalanceGains,
             cameraWhite = cameraWhite,
             noiseProfileSelection = noiseProfileSelection,
+            imagingTuning = imagingTuning,
             lensShading = stackLensShading,
             lensShadingWidth = if (stackLensShading != null) lensShadingWidth else 0,
             lensShadingHeight = if (stackLensShading != null) lensShadingHeight else 0,
@@ -348,6 +352,7 @@ object MultiFrameStacker {
             useCurrentGlContext = useCurrentGlContext,
             exportGpuLinearRgbSource = exportGpuLinearRgbSource,
             gpuLinearRgbStorage = gpuLinearRgbStorage,
+            prepareBaseFrame = prepareBaseFrame,
         ).processFrames(frames)
     }
 

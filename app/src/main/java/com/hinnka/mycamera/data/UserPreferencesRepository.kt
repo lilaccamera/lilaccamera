@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
+import com.hinnka.mycamera.utils.DeviceUtil
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.utils.RenderProcess
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +32,11 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
         if (!RenderProcess.isMain) emptyList() else listOf(
             RemovedAiServicePreferencesMigration(),
             BuiltInDeviceConfigurationMigration.create(context),
+            OplusRawBlackLevelMigration(DeviceUtil.isOplusFamily),
+            PresetPreferencesMigration(),
+            UltraHighResolutionPreferencesMigration(),
+            RawTuningPreferencesMigration(),
+            IszLensIdPreferencesMigration(),
         )
     },
 )
@@ -95,6 +101,9 @@ enum class CaptureButtonStyle {
  * 设置项的读写逻辑都在 [UserPreferences] 中声明，使用点直接读写字段。
  */
 class UserPreferencesRepository(private val context: Context) {
+    init {
+        RawTuningConfiguration.initialize(context.applicationContext)
+    }
 
     val userPreferences: Flow<UserPreferences> = context.dataStore.data
         .map { preferences -> UserPreferences(preferences) }

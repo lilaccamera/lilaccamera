@@ -14,6 +14,9 @@
     <string name="timer">Timer</string>
     <string name="smile">Smile</string>
     <string name="smile_waiting">Shoots on each smile. Press to stop.</string>
+    <string name="capture_mode_ultra_high_resolution">Ultra HD</string>
+    <string name="camera_ultra_high_resolution_retry">The Ultra HD shot did not complete. Press the shutter again.</string>
+    <string name="camera_ultra_high_resolution_unavailable">Ultra HD is unavailable for this lens. The camera has returned to standard resolution.</string>
     <string name="toolbox_title">Toolbox</string>
     <string name="toolbox_description">Utility tools and creative features</string>
     <string name="film_library_title">Film Library</string>
@@ -52,11 +55,14 @@
     <!-- Exposure Controls -->
     <string name="camera_parameter_exposure" translatable="false">EV</string>
     <string name="camera_parameter_shutter" translatable="false">Tv</string>
+    <string name="camera_aperture_f_number" translatable="false">f/%1$s</string>
     <string name="camera_parameter_iso" translatable="false">ISO</string>
     <string name="camera_parameter_focus" translatable="false">AF</string>
     <string name="camera_parameter_focus_auto">Auto</string>
     <string name="camera_parameter_white_balance" translatable="false">AWB</string>
     <string name="camera_parameter_aperture" translatable="false">Av</string>
+    <string name="camera_white_balance_auto">Auto</string>
+    <string name="camera_white_balance_kelvin" translatable="false">%1$d K</string>
     <string name="camera_parameter_auto" translatable="false">A</string>
     <string name="camera_parameter_hyperfocal_mark" translatable="false">H</string>
 
@@ -107,6 +113,7 @@
     <string name="video_microphone_line_in">Line In</string>
     <string name="video_microphone_external">External</string>
     <string name="video_bitrate_chip">Bitrate</string>
+    <string name="video_bitrate_value">%1$d Mbps</string>
 
     <!-- Permissions -->
     <string name="camera_permission_required">Camera and Microphone permissions are required</string>
@@ -214,6 +221,8 @@
     <string name="none">None</string>
     <string name="show_app_branding">Show App Branding</string>
     <string name="import_photo">Import</string>
+    <string name="import_from_photo_library">Photo Library</string>
+    <string name="import_from_files">Files</string>
     <string name="watermark_adjustment">Watermark Adjustment</string>
     <string name="logo">LOGO</string>
     <string name="text_content">Text Content</string>
@@ -299,9 +308,12 @@
     <string name="settings_external_lens_stabilization_configured">%1$s · %2$s external magnification</string>
     <string name="settings_external_lens_stabilization_enabled">Teleconverter installed</string>
     <string name="settings_external_lens_stabilization_enabled_description">Disable this after removing the external lens, otherwise EIS+ will apply incorrect optical calibration.</string>
+    <string name="settings_external_lens_stabilization_inverted">Inverted image (180°)</string>
+    <string name="settings_external_lens_stabilization_inverted_description">Rotate the viewfinder, photos, and videos by 180° and correct the EIS+ stabilization axes. If you set Photo Orientation manually, reset it to 0°.</string>
     <string name="settings_external_lens_stabilization_physical_lens">Physical lens</string>
     <string name="settings_external_lens_stabilization_physical_lens_description">Select the physical Camera ID actually covered by the external lens.</string>
     <string name="settings_external_lens_stabilization_magnification">External magnification</string>
+    <string name="settings_external_lens_stabilization_magnification_value" translatable="false">%1$s×</string>
     <string name="settings_external_lens_stabilization_magnification_description">Use the real optical magnification of the teleconverter. This corrects focal length and OIS motion for EIS+.</string>
     <string name="settings_external_lens_stabilization_custom_magnification">Custom magnification</string>
     <string name="settings_external_lens_stabilization_custom_magnification_hint">Greater than 1.0x</string>
@@ -313,10 +325,21 @@
     <string name="settings_section_quality_perf">Quality &amp; Performance</string>
     <string name="settings_section_photo_mode">Photo mode settings</string>
     <string name="settings_section_professional_mode">Professional mode settings</string>
+    <string name="settings_section_ultra_high_resolution_mode">Ultra HD mode settings</string>
+    <string name="settings_raw_preview_stream">Preview stream</string>
+    <string name="settings_raw_preview_stream_description">Image source for the standard Professional mode viewfinder. RAW capture is available with YUV preview.</string>
+    <string name="settings_raw_capture_format">RAW format</string>
+    <string name="settings_raw_capture_format_description">Used for RAW capture and the RAW viewfinder. Auto tries RAW12, RAW10, then RAW_SENSOR. An unavailable selection falls back to Auto.</string>
+    <string name="settings_raw_capture_format_auto">Auto</string>
+    <string name="settings_raw_capture_format_raw12" translatable="false">RAW12</string>
+    <string name="settings_raw_capture_format_raw10" translatable="false">RAW10</string>
+    <string name="settings_raw_capture_format_raw_sensor" translatable="false">RAW_SENSOR</string>
+    <string name="settings_raw_preview_stream_raw" translatable="false">RAW</string>
+    <string name="settings_raw_preview_stream_yuv" translatable="false">YUV</string>
     <string name="settings_professional_parameters">Professional parameters</string>
     <string name="preset_professional_mode_only">Only available in Professional mode</string>
-    <string name="settings_professional_group_max_hdr">HDR+ Capture</string>
-    <string name="settings_professional_group_image_quality">HDR+ Image Quality</string>
+    <string name="settings_professional_group_max_hdr">Multi-frame capture</string>
+    <string name="settings_professional_group_image_quality">Image quality</string>
     <string name="settings_section_interface">Interface Styles</string>
     <string name="settings_section_system_control">System &amp; Controls</string>
     <string name="settings_section_data_maintenance">Data Maintenance</string>
@@ -327,6 +350,8 @@
     <string name="settings_level_description">Show horizontal level indicator while shooting</string>
     <string name="settings_focus_peaking">Focus Peaking</string>
     <string name="settings_focus_peaking_description">Show focus peaking highlights during manual focus</string>
+    <string name="settings_focus_magnifier">Manual Focus Magnifier</string>
+    <string name="settings_focus_magnifier_description">Show a magnified view of the center over the viewfinder during manual focus</string>
     <string name="settings_photo_preview_stabilization">Photo Preview Stabilization</string>
     <string name="camera_preview_stabilization">Preview Stabilization</string>
     <string name="photo_resolution">Resolution</string>
@@ -335,15 +360,15 @@
     <string name="settings_grid_lines">Grid Lines</string>
     <string name="settings_grid_description">Show grid lines for composition</string>
     <string name="settings_grid_style">Grid Style</string>
+    <string name="grid_style_off">Off</string>
     <string name="grid_style_thirds">Rule of Thirds</string>
     <string name="grid_style_diagonals">Diagonals</string>
     <string name="grid_style_golden_ratio">Golden Ratio</string>
     <string name="grid_style_golden_triangle">Golden Triangle</string>
     <string name="grid_style_golden_spiral">Golden Spiral</string>
     <string name="settings_use_jpg_max">Multi-frame denoise</string>
-    <string name="settings_use_raw_max">HDR+</string>
-    <string name="settings_raw_max_spatial_mode">HDR+ merge mode</string>
-    <string name="settings_raw_max_spatial_mode_description">Spatial supports bracket exposure to preserve highlight and shadow detail. Sabre merges same-exposure frames for noise reduction and disables bracket exposure.</string>
+    <string name="settings_raw_max_spatial_mode">Merge mode</string>
+    <string name="settings_raw_max_spatial_mode_description">Spatial supports exposure bracketing to preserve highlight and shadow detail. Sabre merges frames with the same exposure to reduce noise.</string>
     <string name="settings_raw_max_mode_sabre">Sabre</string>
     <string name="settings_raw_max_mode_spatial">Spatial</string>
     <string name="settings_use_multiple_exposure">Multiple Exposure</string>
@@ -356,37 +381,35 @@
     <string name="multiple_exposure_needs_two">Done needs 2 shots</string>
     <string name="settings_multiple_exposure_count">Multiple Exposure Count</string>
     <string name="settings_multiple_exposure_count_description">How many exposures to combine for one final image. Default is 2 for a classic double exposure workflow.</string>
-    <string name="settings_raw_max_output_scale">HDR+ output scale</string>
-    <string name="settings_raw_max_output_scale_description">Adjusts the size of HDR+ photos. A higher scale produces larger photos and files, and may take longer to process.</string>
+    <string name="settings_raw_max_output_scale">Output scale</string>
+    <string name="settings_raw_max_output_scale_description">1× keeps the original dimensions. Higher values increase image dimensions and file size and may take longer to process.</string>
     <string name="settings_raw_max_output_scale_value">%1$.2f×</string>
     <string name="settings_raw_output_upscale_mode">Super resolution</string>
     <string name="settings_raw_output_upscale_mode_description">Selects the super-resolution algorithm for professional mode. RAISR and Lanczos-3 magnification are mutually exclusive.</string>
     <string name="settings_raw_output_upscale_mode_lanczos">Lanczos-3</string>
     <string name="settings_raw_output_upscale_mode_raisr">RAISR</string>
-    <string name="settings_raw_color_calibration_mode">Color calibration</string>
-    <string name="settings_raw_color_calibration_mode_description">Selects the source of the RAW color matrices. Auto detects and ignores placeholder matrices reported by the camera; DNG default prefers ForwardMatrix without placeholder detection; Built-in fix always uses a built-in calibration matrix.</string>
-    <string name="settings_raw_color_calibration_mode_auto">Auto</string>
-    <string name="settings_raw_color_calibration_mode_dng_default">DNG default</string>
-    <string name="settings_raw_color_calibration_mode_built_in">Built-in fix</string>
     <string name="settings_raw_max_output_scale_description_raisr">RAISR magnifies only at 2×, so the output scale is fixed while it is selected.</string>
     <string name="settings_multi_frame_denoise_frame_count">Multi-frame denoise frames</string>
     <string name="settings_multi_frame_denoise_frame_count_description">Number of frames used for multi-frame denoising in Photo mode. Setting it turns multi-frame denoise on. More frames reduce noise further but take longer to process.</string>
     <string name="settings_jpg_multi_frame_denoise_output_scale">Multi-frame denoise output scale</string>
     <string name="settings_jpg_multi_frame_denoise_output_scale_description">1x keeps the original dimensions. Up to 2x width and height. Applies only to multi-frame denoising.</string>
     <string name="settings_jpg_multi_frame_denoise_output_scale_value">%1$.2f×</string>
-    <string name="settings_hdr_plus_frame_count">HDR+ frames</string>
-    <string name="settings_hdr_plus_frame_count_description">Number of frames captured by HDR+. With bracket exposure enabled, 2 frames use normal plus long exposure when available, and 3 or more use the complete bracket plan.</string>
-    <string name="settings_hdr_plus_bracket_exposure">HDR+ bracket exposure</string>
-    <string name="settings_hdr_plus_bracket_exposure_description">Capture bracketed exposures to preserve more highlight and shadow detail. Off by default.</string>
-    <string name="settings_hdr_plus_bracket_exposure_sabre_disabled">Sabre does not support bracket exposure. Select Spatial to enable it.</string>
+    <string name="settings_hdr_plus_frame_count">Capture frame count</string>
+    <string name="settings_hdr_plus_frame_count_description">With bracketing on, a 2-frame shot uses a standard exposure and a longer exposure when possible. At 3 frames or more, a shorter exposure is also captured.</string>
+    <string name="settings_hdr_plus_bracket_exposure">Exposure bracketing</string>
+    <string name="settings_hdr_plus_bracket_exposure_description">Capture frames at different exposures to preserve more detail in highlights and shadows.</string>
+    <string name="settings_hdr_plus_bracket_exposure_sabre_disabled">Switch to Spatial to use exposure bracketing.</string>
     <string name="settings_hdr_plus_long_frame_ev">Long frame exposure</string>
     <string name="settings_hdr_plus_long_frame_ev_description">Exposure offset from the normal frame. The sensor shutter and ISO limits still apply.</string>
     <string name="settings_hdr_plus_short_frame_ev">Short frame exposure</string>
     <string name="settings_hdr_plus_short_frame_ev_description">Exposure offset from the normal frame for preserving highlights.</string>
     <string name="settings_ml_ae_max_hdr_ratio">HDR Ratio limit</string>
-    <string name="settings_ml_ae_max_hdr_ratio_description">Maximum long-to-short exposure ratio in ML AE. Large face detection may reduce this limit further.</string>
+    <string name="settings_ml_ae_max_hdr_ratio_description">Limits the long-to-short exposure ratio when balancing the exposure targets calculated by the model.</string>
     <string name="settings_use_live_photo">Live Photo</string>
     <string name="settings_use_live_photo_description">Capture a short video clip along with your photo for a dynamic live photo effect.</string>
+    <string name="settings_live_photo_format">Live Photo format</string>
+    <string name="settings_live_photo_format_auto">Auto (device format)</string>
+    <string name="settings_live_photo_format_google">Google Motion Photo</string>
     <string name="settings_develop_animation">Develop Animation</string>
     <string name="settings_develop_animation_description">Show a photo animation after capture.</string>
     <string name="settings_develop_animation_style">Animation style</string>
@@ -782,6 +805,12 @@
     <string name="delete_dcp_confirm_message">Delete DCP \"%s\"?</string>
     <string name="rename_dialog_title">Rename</string>
     <string name="export_lut_cube">Export LUT</string>
+    <string name="film_lut_generate">Save as Photo Filter</string>
+    <string name="film_lut_generate_description">Save the current %1$s colors and tones as a photo filter. Grain, halation, diffusion, and other spatial effects are omitted.</string>
+    <string name="film_lut_generate_action_description">Add the current film look to the filter library</string>
+    <string name="film_lut_generate_progress">Generating filter…</string>
+    <string name="film_lut_generate_success">Filter added to library</string>
+    <string name="film_lut_generate_failed">Could not generate filter</string>
     <string name="export_lut_title">Export Filter Preset</string>
     <string name="export_mode_raw_cube">Export original .cube</string>
     <string name="export_mode_plut">Export lossless .plut</string>
@@ -814,6 +843,8 @@
     <string name="favorite_empty_title">No favorites yet</string>
     <string name="favorite_empty_message">Tap the star on a filter to find it here.</string>
     <string name="built_in">Built-in</string>
+    <string name="lut_category_digital">Digital</string>
+    <string name="lut_category_film">Film</string>
     <string name="custom">Custom</string>
     <string name="uncategorized">Uncategorized</string>
     <string name="input_curve">Input Curve</string>
@@ -1002,7 +1033,7 @@
     <string name="settings_raw_shadows_adjustment">Shadows</string>
     <string name="settings_raw_color_engine">Rendering Engine</string>
     <string name="settings_raw_color_engine_adobe_curve">Adobe Curve</string>
-    <string name="settings_raw_color_engine_adobe_curve_description">Classic RAW curve pipeline with DCP camera profiles.</string>
+    <string name="settings_raw_color_engine_adobe_curve_description">Classic curve-based rendering with support for DCP camera profiles.</string>
     <string name="settings_raw_color_engine_agx">AgX</string>
     <string name="settings_raw_color_engine_agx_description">Blender AgX tone formation， Soft highlight roll-off.</string>
     <string name="settings_raw_color_engine_darktable_sigmoid">Sigmoid</string>
@@ -1028,6 +1059,15 @@
     <string name="settings_raw_profile_tone_map_oppo_master">OPPO Master</string>
     <string name="settings_raw_photon_hdr">Dynamic Range Optimization</string>
     <string name="settings_raw_photon_hdr_edit_description">Apply HDRNet dynamic range optimization to this imported RAW. Off by default.</string>
+    <string name="settings_raw_adaptive_exposure_mode">Dynamic Range Optimization</string>
+    <string name="settings_raw_short_exposure_target_ev">Short exposure target EV</string>
+    <string name="settings_raw_long_exposure_target_ev">Long exposure target EV</string>
+    <string name="settings_raw_exposure_target_ev_description">Overrides the matching RAW tuning value. Double-tap the slider to restore the tuning value.</string>
+    <string name="settings_raw_exposure_target_ev_value" translatable="false">%+.1f EV</string>
+    <string name="settings_raw_adaptive_exposure_mode_description">Adjusts exposure and local tones in the professional viewfinder and when developing RAW photos.</string>
+    <string name="settings_raw_adaptive_exposure_mode_qualcomm_adrc">Qualcomm ADRC</string>
+    <string name="settings_raw_adaptive_exposure_mode_photon_hdr">HDRNet</string>
+    <string name="settings_raw_adaptive_exposure_mode_google_ltm" translatable="false">Google LTM</string>
     <string name="settings_raw_agx_white_relative_exposure">AgX White Relative Exposure</string>
     <string name="settings_raw_agx_black_relative_exposure">AgX Black Relative Exposure</string>
     <string name="settings_raw_agx_shoulder">AgX Shoulder</string>
@@ -1040,37 +1080,34 @@
     <string name="settings_print_paper">Print Medium</string>
     <string name="settings_spectral_film_tuning">Film Tuning</string>
     <string name="settings_spectral_film_tuning_description">Fine-tune the selected film stock color response.</string>
-    <string name="settings_spectral_film_c_density_gain">Cyan Density</string>
-    <string name="settings_spectral_film_m_density_gain">Magenta Density</string>
-    <string name="settings_spectral_film_y_density_gain">Yellow Density</string>
     <string name="settings_raw_auto_exposure">Auto Exposure</string>
     <string name="settings_raw_auto_exposure_description">Automatically meters RAW linear data during development and applies exposure compensation.</string>
     <string name="settings_raw_min_shutter_speed">Minimum Shutter Speed</string>
-    <string name="settings_raw_min_shutter_speed_description">For RAW capture only, keeps the capture shutter near this limit and automatically balances ISO for the selected speed.</string>
+    <string name="settings_raw_min_shutter_speed_description">When shutter speed and ISO are both set to Auto, the camera adjusts ISO to keep the shutter speed near this setting.</string>
     <string name="settings_raw_dro">Dynamic Range Optimization</string>
     <string name="settings_raw_dro_description">Intelligently lifts shadows while protecting highlights in high-contrast scenes.</string>
     <string name="settings_raw_blacks_adjustment">Blacks</string>
     <string name="settings_raw_whites_adjustment">Whites</string>
     <string name="settings_raw_lens_shading_correction">Lens Shading Correction</string>
-    <string name="settings_raw_lens_shading_correction_description">Apply lens shading gain maps during RAW development, including RAW multi-frame processing.</string>
+    <string name="settings_raw_lens_shading_correction_description">Compensate for darkening toward the edges of the image, including in multi-frame processing.</string>
     <string name="settings_export_dng_with_raw_export">Export format</string>
     <string name="settings_export_dng_with_raw_export_description">Choose the files exported to the system gallery for Professional mode photos.</string>
     <string name="settings_professional_export_jpg">JPG</string>
     <string name="settings_professional_export_raw_jpg">RAW+JPG</string>
     <string name="settings_raw_black_level_correction">Black Level Correction</string>
-    <string name="settings_raw_black_level_correction_description">Manually set the black level for RAW development to fix color cast issues. Applied per camera lens.</string>
+    <string name="settings_raw_black_level_correction_description">Set the black level for each lens to correct color casts during development.</string>
     <string name="settings_black_level_default">Default</string>
     <string name="settings_black_level_custom">Custom</string>
     <string name="settings_raw_white_level_correction">White Level Correction</string>
-    <string name="settings_raw_white_level_correction_description">Override the RAW sensor saturation level used for DNG metadata and RAW development. Applied per camera lens.</string>
+    <string name="settings_raw_white_level_correction_description">Set the sensor saturation level used for development and DNG metadata for each lens.</string>
     <string name="settings_white_level_default">Default</string>
-    <string name="settings_white_level_raw10">RAW10</string>
-    <string name="settings_white_level_raw12">RAW12</string>
-    <string name="settings_white_level_raw14">RAW14</string>
-    <string name="settings_white_level_raw_sensor">RAW Sensor(65535)</string>
+    <string name="settings_white_level_raw10">10-bit (1023)</string>
+    <string name="settings_white_level_raw12">12-bit (4095)</string>
+    <string name="settings_white_level_raw14">14-bit (16383)</string>
+    <string name="settings_white_level_raw_sensor">16-bit (65535)</string>
     <string name="settings_white_level_custom">Custom</string>
     <string name="settings_raw_cfa_correction">CFA Channel Correction</string>
-    <string name="settings_raw_cfa_correction_description">Override the RAW CFA channel pattern written to DNG. Applied per camera lens.</string>
+    <string name="settings_raw_cfa_correction_description">Set the color filter pattern written to DNG for each lens.</string>
     <string name="settings_raw_dng_metadata_corrections">CFA, Black &amp; White Level Correction</string>
     <string name="settings_raw_dng_metadata_corrections_description">Configure the CFA pattern and black and white levels separately for each lens.</string>
     <string name="settings_raw_dng_metadata_corrections_summary">CFA: %1$s · Black: %2$s · White: %3$s</string>
@@ -1232,6 +1269,12 @@
     <string name="portrait_guide_edit">The original is kept. Change the blur, its focus and the bokeh style in the photo editor.</string>
     <string name="depth_model_download_title">Depth Model</string>
     <string name="depth_model_download_description">Depth-aware blur requires the Depth Anything 3 depth model (about 55 MB). It will be downloaded, verified and stored privately by the app.</string>
+    <string name="depth_model_da3_name" translatable="false">Depth Anything V3</string>
+    <string name="depth_model_apple_name" translatable="false">Apple Depth Pro 2</string>
+    <string name="depth_model_apple_license_url" translatable="false">https://huggingface.co/apple/DepthPro2-B/blob/main/LICENSE</string>
+    <string name="depth_model_apple_download_description">The app will download and verify the model, then store it privately.</string>
+    <string name="depth_model_apple_research_notice">For non-commercial scientific research and academic development only.</string>
+    <string name="depth_model_apple_license_action">View Apple’s model license</string>
     <string name="depth_model_download_action">Download</string>
     <string name="depth_model_downloading">Downloading model…</string>
     <string name="depth_model_downloading_progress">Downloading model… %1$d%%</string>
@@ -1319,6 +1362,7 @@
     <string name="preset_builtin_leica_m9_moment">Leica Moment</string>
     <string name="preset_save">Save</string>
     <string name="preset_reset">Reset</string>
+    <string name="preset_revert">Revert</string>
     <string name="preset_update">Update</string>
     <string name="preset_save_as">Save As</string>
 
@@ -1331,15 +1375,43 @@
     <string name="preset_custom_badge">Custom</string>
     <string name="preset_builtin_badge">Built-in</string>
     <string name="gallery">Gallery</string>
-    <string name="settings_raw_max_default_sharpening">HDR+ default sharpening</string>
-    <string name="settings_raw_max_default_sharpening_description">Sharpening applied by default when developing HDR+ captures.</string>
+    <string name="settings_raw_max_default_sharpening">Default sharpening</string>
+    <string name="settings_raw_tuning_title">Configuration File</string>
+    <string name="settings_raw_tuning_scope">Editing scope</string>
+    <string name="settings_raw_tuning_common">All cameras</string>
+    <string name="settings_raw_tuning_sensor_small">Small sensor (small)</string>
+    <string name="settings_raw_tuning_sensor_medium">Medium sensor (medium)</string>
+    <string name="settings_raw_tuning_sensor_large">Large sensor (large)</string>
+    <string name="settings_raw_tuning_camera_id">Camera %1$s</string>
+    <string name="settings_raw_tuning_reset_common">Restore these defaults</string>
+    <string name="settings_raw_tuning_reset_camera">Clear these camera overrides</string>
+    <string name="settings_raw_tuning_default_name">Default configuration</string>
+    <string name="settings_raw_tuning_import">Import (.jsonc)</string>
+    <string name="settings_raw_tuning_export">Export (.jsonc)</string>
+    <string name="settings_raw_tuning_import_success">Configuration file imported</string>
+    <string name="settings_raw_tuning_import_success_count">Imported %1$d configuration files</string>
+    <string name="settings_raw_tuning_import_partial">Imported %1$d, failed %2$d</string>
+    <string name="settings_raw_tuning_export_success">Configuration file exported</string>
+    <string name="settings_raw_tuning_import_failed">Could not import the configuration file</string>
+    <string name="settings_raw_tuning_export_failed">Could not export the configuration file</string>
+    <string name="settings_raw_tuning_select_failed">Could not load the selected configuration file</string>
+    <string name="settings_raw_tuning_rename_title">Rename Configuration</string>
+    <string name="settings_raw_tuning_name_hint">Configuration name</string>
+    <string name="settings_raw_tuning_rename_failed">Could not rename the configuration file</string>
+    <string name="settings_raw_tuning_delete_confirm_message">Are you sure you want to delete \"%1$s\"?</string>
+    <string name="settings_raw_tuning_delete_success">Configuration file deleted</string>
+    <string name="settings_raw_tuning_delete_failed">Could not delete the configuration file</string>
+    <string name="settings_raw_tuning_missing_profiles">Configuration file imported. Unavailable noise profiles use the default calibration until installed.</string>
+    <string name="settings_raw_tuning_profile_unavailable">Noise profile unavailable (%1$s). Using the default calibration.</string>
+    <string name="settings_raw_tuning_inherit_noise_profile">Use common noise profile</string>
+    <string name="settings_raw_max_default_sharpening_description">Set how much fine detail is sharpened during development.</string>
     <string name="settings_raw_group_development">Rendering &amp; Color</string>
     <string name="settings_raw_group_capture_output">Output</string>
     <string name="settings_raw_group_sensor_correction">Sensor Correction</string>
-    <string name="settings_raw_max_default_luma_denoise">HDR+ baked luma denoise</string>
-    <string name="settings_raw_max_default_luma_denoise_description">Adjusts luminance noise reduction for HDR+ photos.</string>
-    <string name="settings_raw_max_default_chroma_denoise">HDR+ baked chroma denoise</string>
-    <string name="settings_raw_max_default_chroma_denoise_description">Adjusts color noise reduction for HDR+ photos.</string>
+    <string name="settings_raw_max_default_luma_denoise">Luminance noise reduction</string>
+    <string name="settings_raw_max_default_luma_denoise_description">Reduce grain after merging. The result is saved in the DNG.</string>
+    <string name="settings_raw_max_default_chroma_denoise">Color noise reduction</string>
+    <string name="settings_raw_max_default_chroma_denoise_description">Reduce colored speckles after merging. The result is saved in the DNG.</string>
     <string name="preset_import">Import Preset</string>
     <string name="preset_export">Export Preset</string>
     <string name="preset_import_success">Imported %1$d presets</string>
@@ -1352,11 +1424,13 @@
     <string name="settings_language_system">Follow system</string>
     <string name="settings_language_english" translatable="false">English</string>
     <string name="settings_language_german" translatable="false">Deutsch</string>
+    <string name="settings_language_spanish" translatable="false">Español</string>
     <string name="settings_language_french" translatable="false">Français</string>
     <string name="settings_language_indonesian" translatable="false">Bahasa Indonesia</string>
     <string name="settings_language_japanese" translatable="false">日本語</string>
     <string name="settings_language_korean" translatable="false">한국어</string>
     <string name="settings_language_portuguese_brazil" translatable="false">Português (Brasil)</string>
+    <string name="settings_language_russian" translatable="false">Русский</string>
     <string name="settings_language_thai" translatable="false">ไทย</string>
     <string name="settings_language_chinese_simplified" translatable="false">简体中文</string>
     <string name="settings_language_chinese_hong_kong" translatable="false">繁體中文（香港）</string>
@@ -1503,11 +1577,11 @@
     <string name="settings_raw_color_engine_leica">Leica M9</string>
     <string name="settings_raw_color_engine_leica_description">Leica M9 color and tone.</string>
     <string name="settings_raw_canon_color_matrix">Color matrix</string>
-    <string name="settings_raw_canon_color_matrix_description">Choose the capture device or EOS R5 color matrix for RAW color calibration.</string>
+    <string name="settings_raw_canon_color_matrix_description">Use the color matrix from the camera that took the photo or from the EOS R5.</string>
     <string name="settings_raw_canon_color_matrix_device">Default</string>
     <string name="settings_raw_canon_color_matrix_r5">EOS R5</string>
     <string name="settings_raw_leica_color_matrix">Color matrix</string>
-    <string name="settings_raw_leica_color_matrix_description">Choose the capture device or M9 color matrix for RAW color calibration.</string>
+    <string name="settings_raw_leica_color_matrix_description">Use the color matrix from the camera that took the photo or from the M9.</string>
     <string name="settings_raw_leica_color_matrix_device">Default</string>
     <string name="settings_raw_leica_color_matrix_m9">M9</string>
     <string name="camera_focus_point_label">Focus</string>

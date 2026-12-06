@@ -49,6 +49,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.hinnka.mycamera.ui.icons.AppIcons
+import com.hinnka.mycamera.lut.DIGITAL_LUT_CATEGORY
+import com.hinnka.mycamera.lut.FILM_LUT_CATEGORY
 
 internal sealed class LutCategoryTab {
     data object Favorite : LutCategoryTab()
@@ -121,6 +123,13 @@ internal val LutPanelOptionSelectedBorder = Color.White
 /**
  * LUT 面板右上角的编辑入口。相机页与跨应用 LUT 面板共享同一套样式。
  */
+@Composable
+internal fun lutCategoryTitle(category: String): String = when (category) {
+    DIGITAL_LUT_CATEGORY -> stringResource(R.string.lut_category_digital)
+    FILM_LUT_CATEGORY -> stringResource(R.string.lut_category_film)
+    else -> category
+}
+
 @Composable
 fun LutEditButton(
     onClick: () -> Unit,

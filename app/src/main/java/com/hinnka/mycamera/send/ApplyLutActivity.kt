@@ -59,12 +59,12 @@ import com.hinnka.mycamera.data.UserPreferencesRepository
 import com.hinnka.mycamera.gallery.ExifWriter
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.gallery.MediaMetadata
-import com.hinnka.mycamera.livephoto.GoogleLivePhotoCreator
 import com.hinnka.mycamera.livephoto.MotionPhotoWriter
 import com.hinnka.mycamera.livephoto.VivoLivePhotoCreator
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.groupLutsForDisplay
 import com.hinnka.mycamera.lut.sortLutsByUserOrder
+import com.hinnka.mycamera.ui.components.lutCategoryTitle
 import com.hinnka.mycamera.ui.theme.PhotonCameraTheme
 import com.hinnka.mycamera.utils.PLog
 import kotlinx.coroutines.Dispatchers
@@ -346,19 +346,18 @@ class ApplyLutActivity : AppCompatActivity() {
                 videoFile.exists() -> {
                     val tempMotionPhotoFile = File(cacheDir, "temp_motion_${System.nanoTime()}.jpg")
                     try {
-                        val creator = if (Build.MANUFACTURER.lowercase().contains("vivo")) {
-                            GoogleLivePhotoCreator()
-                        } else {
-                            null
-                        }
+                        val creator = MotionPhotoWriter.getCreator(
+                            this,
+                            userPreferencesRepository.latest().livePhotoFormat,
+                            allowSeparateVideo = false,
+                        )
                         val latestMetadata = GalleryManager.loadMetadata(this, photoId) ?: metadata
                         val success = MotionPhotoWriter.write(
                             tempExportFile.absolutePath,
                             videoFile.absolutePath,
                             tempMotionPhotoFile.absolutePath,
                             latestMetadata.presentationTimestampUs ?: 0L,
-                            this,
-                            creator
+                            livePhotoCreator = creator,
                         )
                         val outputFile = if (success) tempMotionPhotoFile else tempExportFile
                         contentResolver.openOutputStream(uri, "wt")?.use { outputStream ->
@@ -796,18 +795,12 @@ private fun ApplyLutScreen(
     }
     val lutData by sortedLutsFlow.collectAsState(initial = Triple(emptyList(), emptyList(), null))
     val listState = rememberLazyListState()
-    val builtInText = androidx.compose.ui.res.stringResource(R.string.built_in)
     val uncategorizedText = androidx.compose.ui.res.stringResource(R.string.uncategorized)
-    val frequentText = androidx.compose.ui.res.stringResource(R.string.frequent_filters)
-    val frequentUsage by com.hinnka.mycamera.ui.prefs.preferenceValue { it.frequentLutUsage }
-    val groupedLuts = remember(lutData.first, lutData.second, builtInText, uncategorizedText, frequentText, frequentUsage) {
+    val groupedLuts = remember(lutData.first, lutData.second, uncategorizedText) {
         groupLutsForDisplay(
             luts = lutData.first,
             categoryOrder = lutData.second,
-            builtInText = builtInText,
             uncategorizedText = uncategorizedText,
-            frequentText = frequentText,
-            frequentUsage = frequentUsage
         )
     }
 
@@ -857,7 +850,7 @@ private fun ApplyLutScreen(
                     groupedLuts.forEach { (groupTitle, luts) ->
                         item(key = "header_$groupTitle") {
                             Text(
-                                text = groupTitle,
+                                text = lutCategoryTitle(groupTitle),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color.White.copy(alpha = 0.6f),
                                 modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)

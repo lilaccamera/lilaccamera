@@ -134,7 +134,7 @@ import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.raw.RawRenderingEngine
-import com.hinnka.mycamera.ui.settings.presetDisplayName
+import com.hinnka.mycamera.ui.components.presetDisplayName
 import com.hinnka.mycamera.ui.camera.ChoiceScroller
 import com.hinnka.mycamera.ui.camera.NoteLineState
 import com.hinnka.mycamera.ui.camera.NoteLine
@@ -180,7 +180,6 @@ private data class PreviewRenderSignature(
     val editNoiseReduction: Float,
     val editChromaNoiseReduction: Float,
     val editRawExposureCompensation: Float,
-    val editRawAutoExposure: Boolean,
     val editRawHighlightsAdjustment: Float,
     val editRawShadowsAdjustment: Float,
     val editRawBlackPointCorrection: Float,
@@ -293,7 +292,6 @@ fun GalleryEditScreen(
     val editNoiseReduction by viewModel.editNoiseReduction.collectAsState()
     val editChromaNoiseReduction by viewModel.editChromaNoiseReduction.collectAsState()
     val editRawExposureCompensation by viewModel.editRawExposureCompensation.collectAsState()
-    val editRawAutoExposure by viewModel.editRawAutoExposure.collectAsState()
     val editRawHighlightsAdjustment by viewModel.editRawHighlightsAdjustment.collectAsState()
     val editRawShadowsAdjustment by viewModel.editRawShadowsAdjustment.collectAsState()
     val editRawBlackPointCorrection by viewModel.editRawBlackPointCorrection.collectAsState()
@@ -318,9 +316,7 @@ fun GalleryEditScreen(
     val editRawSpectralFilmStock by viewModel.editRawSpectralFilmStock.collectAsState()
     val editRawSpectralFilmPrint by viewModel.editRawSpectralFilmPrint.collectAsState()
     val editRawFotufilmDocument by viewModel.editRawFotufilmDocument.collectAsState()
-    val editRawSpectralFilmCDensityGain by viewModel.editRawSpectralFilmCDensityGain.collectAsState()
-    val editRawSpectralFilmMDensityGain by viewModel.editRawSpectralFilmMDensityGain.collectAsState()
-    val editRawSpectralFilmYDensityGain by viewModel.editRawSpectralFilmYDensityGain.collectAsState()
+    val editRawSpectralFilmTuning by viewModel.editRawSpectralFilmTuning.collectAsState()
     val availableDcps = viewModel.availableDcps
     
     val editComputationalAperture by viewModel.editComputationalAperture.collectAsState()
@@ -458,7 +454,6 @@ fun GalleryEditScreen(
             editNoiseReduction = 0f,
             editChromaNoiseReduction = 0f,
             editRawExposureCompensation = if (fast || rawDevelopIsBaked) 0f else editRawExposureCompensation,
-            editRawAutoExposure = if (fast || rawDevelopIsBaked) false else editRawAutoExposure,
             editRawHighlightsAdjustment = if (fast || rawDevelopIsBaked) 0f else editRawHighlightsAdjustment,
             editRawShadowsAdjustment = if (fast || rawDevelopIsBaked) 0f else editRawShadowsAdjustment,
             editRawBlackPointCorrection = if (fast || rawDevelopIsBaked) 0f else editRawBlackPointCorrection,
@@ -638,13 +633,13 @@ fun GalleryEditScreen(
     val editDepthOfField by viewModel.editDepthOfField.collectAsState()
     val editState = remember(
         editLutId, editPhotoRecipeParams, editFrameId, applyEffectsToVideo, editSharpening, editNoiseReduction,
-        editChromaNoiseReduction, editAiDenoiseEnabled, editRawExposureCompensation, editRawAutoExposure,
+        editChromaNoiseReduction, editAiDenoiseEnabled, editRawExposureCompensation,
         editRawHighlightsAdjustment, editRawShadowsAdjustment, editRawBlackPointCorrection, editRawWhitePointCorrection,
         editRawLensShadingCorrectionEnabled, editRawDROMode, editRawBlackLevelMode, editRawCustomBlackLevel,
         editRawWhiteLevelMode, editRawCustomWhiteLevel, editRawCfaCorrectionMode, editRawDcpId, editRawEmbeddedDngProfileId,
         editRawHncsProfileId, editRawHncsRenderIntent, editRawHncsFilmCurveMode, editRawBaselineLutId, editRawColorEngine,
-        editRawToneMappingParameters, editRawSpectralFilmStock, editRawSpectralFilmPrint, editRawSpectralFilmCDensityGain,
-        editRawSpectralFilmMDensityGain, editRawSpectralFilmYDensityGain, editRawFotufilmDocument, editComputationalAperture,
+        editRawToneMappingParameters, editRawSpectralFilmStock, editRawSpectralFilmPrint, editRawSpectralFilmTuning,
+        editRawFotufilmDocument, editComputationalAperture,
         editBokehStyle, editFocusX, editFocusY, editCropRect, editCropAspectOption, editRotationDegrees,
         editStraightenDegrees, editMirrorHorizontal, editPortraitQuick, editDepthOfField,
     ) { viewModel.editStateKey() }

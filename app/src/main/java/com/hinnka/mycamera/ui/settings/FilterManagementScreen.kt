@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,14 +44,16 @@ import com.hinnka.mycamera.ui.theme.PremiumGold
 import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.ui.theme.OnAccentColor
 import com.hinnka.mycamera.R
-import com.hinnka.mycamera.video.VideoLogProfile
-import com.hinnka.mycamera.color.TransferCurve
 import com.hinnka.mycamera.data.CustomImportManager
 import com.hinnka.mycamera.data.ZipCubeImportManager
-import com.hinnka.mycamera.lut.frequentLuts
+import com.hinnka.mycamera.lut.DIGITAL_LUT_CATEGORY
 import com.hinnka.mycamera.lut.LutInfo
+import com.hinnka.mycamera.lut.builtInLutCategories
+import com.hinnka.mycamera.lut.inLutCategory
 import com.hinnka.mycamera.lut.orderedLutCategoryTitles
-import com.hinnka.mycamera.raw.ColorSpace
+import com.hinnka.mycamera.ui.components.FileLutImportDialog
+import com.hinnka.mycamera.ui.components.lutCategoryTitle
+import com.hinnka.mycamera.ui.components.sanitizeCustomLutCategoryInput
 import com.hinnka.mycamera.ui.camera.autoRotate
 import com.hinnka.mycamera.ui.camera.LutEditBottomSheet
 import com.hinnka.mycamera.utils.PLog
@@ -69,28 +72,12 @@ private data class CategoryManagementItem(
     val isFixed: Boolean
 )
 
-private fun sanitizeCustomLutCategoryInput(
-    category: String,
-    favoriteText: String,
-    frequentText: String,
-    builtInText: String,
-    uncategorizedText: String
-): String {
-    val trimmedCategory = category.trim()
-    return if (trimmedCategory == frequentText || trimmedCategory == favoriteText || trimmedCategory == builtInText || trimmedCategory == uncategorizedText) {
-        ""
-    } else {
-        trimmedCategory
-    }
-}
-
 private fun sanitizeCategoryOrder(
     order: List<String>,
-    builtInText: String,
     reservedCategoryNames: Set<String>
 ): List<String> {
     return order
-        .filter { it.isNotBlank() && (it == builtInText || it !in reservedCategoryNames) }
+        .filter { it.isNotBlank() && it !in reservedCategoryNames }
         .distinct()
 }
 
@@ -123,11 +110,9 @@ fun FilterManagementScreen(
     val isPurchased by viewModel.isPurchased.collectAsState()
     val availableLuts = viewModel.availableLutList
     val fallbackLutId = availableLuts.firstOrNull { it.isDefault }?.id
-    val selectedLutId = if (manageVideoLut) {
-        videoLutId ?: photoLutId ?: fallbackLutId
-    } else {
-        photoLutId ?: fallbackLutId
-    }
+    val selectedLutId = videoLutId.takeIf { manageVideoLut && availableLuts.any { lut -> lut.id == it } }
+        ?: photoLutId.takeIf { availableLuts.any { lut -> lut.id == it } }
+        ?: fallbackLutId
     val customImportManager = viewModel.getCustomImportManager()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -204,18 +189,15 @@ fun FilterManagementScreen(
     var showCategoryDialog by remember { mutableStateOf(false) }
     var categorizingIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var categoryText by remember { mutableStateOf("") }
-    var showImportCategoryDialog by remember { mutableStateOf(false) }
+    var importInitialCategory by remember { mutableStateOf("") }
     var pendingImportUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var pendingZipUris by remember { mutableStateOf<Set<Uri>>(emptySet()) }
-
-    val lazyListState = rememberLazyListState()
 
     LaunchedEffect(pendingLutImportUris) {
         if (pendingLutImportUris.isNotEmpty()) {
             pendingImportUris = pendingLutImportUris
             pendingZipUris = pendingLutImportUris.filter { isZipImportUri(context, it) }.toSet()
-            categoryText = ""
-            showImportCategoryDialog = true
+            importInitialCategory = ""
             onLutImportHandled()
         }
     }
@@ -230,85 +212,51 @@ fun FilterManagementScreen(
 
     // 分类管理状态
     val categoryOrder by preferenceValue { it.categoryOrder }
-    val frequentUsage by preferenceValue { it.frequentLutUsage }
     var showCategoryManagement by remember { mutableStateOf(false) }
 
     val builtInText = stringResource(R.string.built_in)
     val uncategorizedText = stringResource(R.string.uncategorized)
     val favoriteText = stringResource(R.string.favorite)
-    val frequentText = stringResource(R.string.frequent_filters)
-    val reservedCategoryNames = remember(frequentText, favoriteText, builtInText, uncategorizedText) {
-        setOf(frequentText, favoriteText, builtInText, uncategorizedText)
+    val reservedCategoryNames = remember(favoriteText, builtInText, uncategorizedText) {
+        setOf(favoriteText, builtInText, uncategorizedText)
     }
+    val categoryTitles = builtInLutCategories.associateWith { lutCategoryTitle(it) }
 
-    var selectedCategory by remember { mutableStateOf<String?>(null) }
-    val categories = remember(localLutList, categoryOrder, favoriteText, builtInText, uncategorizedText, reservedCategoryNames) {
+    var selectedCategory by rememberSaveable(locateLutId) { mutableStateOf<String?>(null) }
+    val categories = remember(localLutList, categoryOrder, favoriteText, uncategorizedText) {
         orderedLutCategoryTitles(
             luts = localLutList,
             categoryOrder = categoryOrder,
-            builtInText = builtInText,
             uncategorizedText = uncategorizedText,
             favoriteText = favoriteText,
             includeEmptyCategories = true,
-            frequentText = frequentText
         )
     }
-    val currentTabIndex = categories.indexOf(selectedCategory).takeIf { it >= 0 } ?: 0
+    val locateCategory = locateLutId
+        ?.takeIf { selectedCategory == null && it.isNotEmpty() }
+        ?.let { id -> localLutList.firstOrNull { it.id == id } }
+        ?.let { lut -> if (lut.isFavorite) favoriteText else lut.category.ifEmpty { uncategorizedText } }
+    val currentTabIndex = categories.indexOf(selectedCategory ?: locateCategory ?: DIGITAL_LUT_CATEGORY)
+        .takeIf { it >= 0 } ?: 0
     val currentCategory = categories[currentTabIndex]
-    val commonCategories = categories.filter { it !in reservedCategoryNames }
-    val managedCategories = categories.filter { it != frequentText && it != favoriteText && it != uncategorizedText }
+    val managedCategories = categories.filter { it !in reservedCategoryNames }
     LaunchedEffect(currentCategory) {
         selectedIds = emptySet()
     }
-    val filteredLutList = remember(currentCategory, localLutList, reservedCategoryNames, frequentUsage) {
-        when (currentCategory) {
-            frequentText -> frequentLuts(localLutList, frequentUsage)
-            favoriteText -> localLutList.filter { it.isFavorite }
-            builtInText -> localLutList.filter { it.isBuiltIn }
-            uncategorizedText -> localLutList.filter { !it.isBuiltIn && it.category.isEmpty() }
-            else -> localLutList.filter { it.category == currentCategory }
-        }
+    val filteredLutList = remember(currentCategory, localLutList, uncategorizedText, favoriteText) {
+        localLutList.inLutCategory(currentCategory, uncategorizedText, favoriteText)
     }
 
-    var hasLocated by remember(locateLutId) { mutableStateOf(false) }
-
-    // 自动定位到指定滤镜
-    LaunchedEffect(locateLutId, categories) {
-        if (!locateLutId.isNullOrEmpty() && !hasLocated && categories.isNotEmpty()) {
-            // 确保本地列表已同步且包含目标项
-            val targetLut = localLutList.find { it.id == locateLutId }
-            if (targetLut != null) {
-                // 等待页面入场动画完成 (约 350ms)，避免与 Navigation 切换动画抢占资源导致掉帧卡顿
-                kotlinx.coroutines.delay(350)
-                
-                // 查找目标所属分类
-                val categoryName = if (targetLut.isFavorite) favoriteText
-                                 else if (targetLut.isBuiltIn) builtInText
-                                 else if (targetLut.category.isEmpty()) uncategorizedText
-                                 else targetLut.category
-                val categoryIndex = categories.indexOf(categoryName)
-                
-                if (categoryIndex >= 0 && currentCategory != categoryName) {
-                    selectedCategory = categoryName
-                    // 等待 Tab 切换引起的列表重组完成
-                    kotlinx.coroutines.delay(150) 
-                }
-                
-                // 重新获取当前分类下的列表并定位
-                val filteredLutsNow = when (categoryName) {
-                    favoriteText -> localLutList.filter { it.isFavorite }
-                    builtInText -> localLutList.filter { it.isBuiltIn }
-                    uncategorizedText -> localLutList.filter { !it.isBuiltIn && it.category.isEmpty() }
-                    else -> localLutList.filter { it.category == categoryName }
-                }
-                
-                val indexInFiltered = filteredLutsNow.indexOfFirst { it.id == locateLutId }
-                if (indexInFiltered >= 0) {
-                    // 使用带动画的滚动，给用户一个明确的"定位"视觉反馈
-                    lazyListState.animateScrollToItem(maxOf(0, indexInFiltered - 1))
-                }
+    // Each category has its own item animator so outgoing rows cannot overlay the next tab.
+    val lazyListState = key(currentCategory) { rememberLazyListState() }
+    if (currentCategory == locateCategory) {
+        val targetIndex = filteredLutList.indexOfFirst { it.id == locateLutId }
+        if (targetIndex >= 0) {
+            val precedingRows = if (importResult != null) 1 else 0
+            SideEffect {
+                lazyListState.requestScrollToItem((targetIndex - 1).coerceAtLeast(0) + precedingRows)
+                selectedCategory = currentCategory
             }
-            hasLocated = true // 标记为已定位，避免后续数据变化时反复触发
         }
     }
 
@@ -319,8 +267,8 @@ fun FilterManagementScreen(
         if (uris.isNotEmpty()) {
             pendingImportUris = uris
             pendingZipUris = uris.filter { isZipImportUri(context, it) }.toSet()
-            categoryText = currentCategory.takeIf { it !in reservedCategoryNames }.orEmpty()
-            showImportCategoryDialog = true
+            importInitialCategory = if (currentCategory in reservedCategoryNames) "" else
+                categoryTitles[currentCategory] ?: currentCategory
         }
     }
 
@@ -353,7 +301,6 @@ fun FilterManagementScreen(
 
     // 拖拽排序状态
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        if (currentCategory == frequentText) return@rememberReorderableLazyListState
         val fromId = from.key as? String ?: return@rememberReorderableLazyListState
         val toId = to.key as? String ?: return@rememberReorderableLazyListState
 
@@ -445,11 +392,15 @@ fun FilterManagementScreen(
                         )
                     }
                     // 批量分类
-                    IconButton(onClick = {
-                        categorizingIds = selectedIds.toList()
-                        categoryText = ""
-                        showCategoryDialog = true
-                    }) {
+                    val selectedCustomLutIds = availableLuts.filter { it.id in selectedIds && !it.isBuiltIn }.map { it.id }
+                    IconButton(
+                        enabled = selectedCustomLutIds.isNotEmpty(),
+                        onClick = {
+                            categorizingIds = selectedCustomLutIds
+                            categoryText = ""
+                            showCategoryDialog = true
+                        }
+                    ) {
                         Icon(
                             imageVector = AppIcons.Label,
                             contentDescription = "Batch Categorize",
@@ -578,7 +529,7 @@ fun FilterManagementScreen(
                         },
                         text = {
                             Text(
-                                text = category,
+                                text = lutCategoryTitle(category),
                                 fontSize = 14.sp,
                                 fontWeight = if (currentTabIndex == index) FontWeight.Bold else FontWeight.Normal
                             )
@@ -745,10 +696,10 @@ fun FilterManagementScreen(
                                     }
                                 }
                             } else null,
-                            onEditCategory = if (!isSelectionMode) {
+                            onEditCategory = if (!lutInfo.isBuiltIn && !isSelectionMode) {
                                 {
                                     categorizingIds = listOf(lutInfo.id)
-                                    categoryText = lutInfo.category
+                                    categoryText = categoryTitles[lutInfo.category] ?: lutInfo.category
                                     showCategoryDialog = true
                                 }
                             } else null,
@@ -766,8 +717,7 @@ fun FilterManagementScreen(
                                     }
                                 }
                             } else null,
-                            showCategory = categories.getOrNull(currentTabIndex) == builtInText && lutInfo.category.isNotEmpty(),
-                            dragModifier = if (isSelectionMode || currentCategory == frequentText || lutInfo.id == "none") null else Modifier.draggableHandle()
+                            dragModifier = if (isSelectionMode || lutInfo.id == "none") null else Modifier.draggableHandle()
                         )
                     }
                 }
@@ -1093,7 +1043,7 @@ fun FilterManagementScreen(
                         Spacer(modifier = Modifier.height(8.dp))
 
                         // 常用分类快速选择
-                        if (commonCategories.isNotEmpty()) {
+                        if (managedCategories.isNotEmpty()) {
                             Text(
                                 text = stringResource(R.string.common_categories),
                                 fontSize = 12.sp,
@@ -1115,11 +1065,12 @@ fun FilterManagementScreen(
                                     )
                                 }
 
-                                commonCategories.forEach { cat ->
+                                managedCategories.forEach { cat ->
+                                    val title = categoryTitles[cat] ?: cat
                                     InputChip(
-                                        selected = categoryText == cat,
-                                        onClick = { categoryText = cat },
-                                        label = { Text(cat) },
+                                        selected = categoryText == title,
+                                        onClick = { categoryText = title },
+                                        label = { Text(title) },
                                     )
                                 }
                             }
@@ -1140,10 +1091,8 @@ fun FilterManagementScreen(
                         onClick = {
                             val sanitizedCategory = sanitizeCustomLutCategoryInput(
                                 category = categoryText,
-                                favoriteText = favoriteText,
-                                frequentText = frequentText,
-                                builtInText = builtInText,
-                                uncategorizedText = uncategorizedText
+                                reservedCategoryNames = reservedCategoryNames,
+                                categoryTitles = categoryTitles,
                             )
                             scope.launch {
                                 withContext(Dispatchers.IO) {
@@ -1174,242 +1123,76 @@ fun FilterManagementScreen(
         }
 
         // 导入时分类选择对话框
-        if (showImportCategoryDialog && pendingImportUris.isNotEmpty()) {
-            var selectedLogProfile by remember { mutableStateOf(VideoLogProfile.APPLE_LOG2) }
-            var selectedLutType by remember { mutableIntStateOf(0) } // 0: Photo, 1: Video
-            val selectedCurve = if (selectedLutType == 1) selectedLogProfile.logCurve else TransferCurve.SRGB
-            val selectedColorSpace = if (selectedLutType == 1) selectedLogProfile.colorSpace else ColorSpace.SRGB
-            AlertDialog(
-                onDismissRequest = {
-                    //showImportCategoryDialog = false
-                    //pendingImportUris = emptyList()
+        if (pendingImportUris.isNotEmpty()) {
+            FileLutImportDialog(
+                initialCategory = importInitialCategory,
+                managedCategories = managedCategories,
+                categoryTitles = categoryTitles,
+                reservedCategoryNames = reservedCategoryNames,
+                onDismiss = {
+                    pendingImportUris = emptyList()
+                    pendingZipUris = emptySet()
                 },
-                title = { Text(stringResource(R.string.import_to_category)) },
-                text = {
-                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                        SingleChoiceSegmentedButtonRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                        ) {
-                            SegmentedButton(
-                                selected = selectedLutType == 0,
-                                onClick = { selectedLutType = 0 },
-                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                                colors = SegmentedButtonDefaults.colors(
-                                    activeContainerColor = AccentColor,
-                                    activeContentColor = OnAccentColor,
-                                    inactiveContainerColor = Color.Transparent,
-                                    inactiveContentColor = Color.White.copy(alpha = 0.5f),
-                                    activeBorderColor = AccentColor,
-                                    inactiveBorderColor = Color.White.copy(alpha = 0.2f)
-                                )
-                            ) {
-                                Text(stringResource(R.string.photo_lut), fontSize = 13.sp)
-                            }
-                            SegmentedButton(
-                                selected = selectedLutType == 1,
-                                onClick = { selectedLutType = 1 },
-                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                                colors = SegmentedButtonDefaults.colors(
-                                    activeContainerColor = AccentColor,
-                                    activeContentColor = OnAccentColor,
-                                    inactiveContainerColor = Color.Transparent,
-                                    inactiveContentColor = Color.White.copy(alpha = 0.5f),
-                                    activeBorderColor = AccentColor,
-                                    inactiveBorderColor = Color.White.copy(alpha = 0.2f)
-                                )
-                            ) {
-                                Text(stringResource(R.string.video_lut), fontSize = 13.sp)
-                            }
-                        }
+                onConfirm = { targetCategory, colorSpace, curveToUse ->
+                    val urisToImport = pendingImportUris
+                    val zipUrisToImport = pendingZipUris
+                    pendingImportUris = emptyList()
+                    pendingZipUris = emptySet()
 
-                        if (selectedLutType == 1) {
-                            var expanded by remember { mutableStateOf(false) }
-                            Spacer(modifier = Modifier.height(12.dp))
+                    isImporting = true
+                    importProgress = Pair(0, urisToImport.size)
+                    scope.launch {
+                        var successCount = 0
+                        var failCount = 0
+                        val zipCubeImportManager = ZipCubeImportManager(context.applicationContext)
 
-                            ExposedDropdownMenuBox(
-                                expanded = expanded,
-                                onExpandedChange = { expanded = !expanded },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                OutlinedTextField(
-                                    value = selectedLogProfile.displayName,
-                                    onValueChange = {},
-                                    readOnly = true,
-                                    label = { Text(stringResource(R.string.video_log_format)) },
-                                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                                    colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(
-                                        focusedBorderColor = AccentColor,
-                                        focusedLabelColor = AccentColor,
-                                        unfocusedLabelColor = Color.White.copy(alpha = 0.5f)
-                                    ),
-                                    modifier = Modifier.fillMaxWidth().menuAnchor()
-                                )
-                                ExposedDropdownMenu(
-                                    expanded = expanded,
-                                    onDismissRequest = { expanded = false },
-                                    modifier = Modifier.background(Color(0xFF2C2C2C))
-                                ) {
-                                    VideoLogProfile.entries.filter { it.isEnabled }.forEach { profile ->
-                                        DropdownMenuItem(
-                                            text = { Text(profile.displayName) },
-                                            onClick = {
-                                                selectedLogProfile = profile
-                                                expanded = false
-                                            },
-                                            colors = MenuDefaults.itemColors(
-                                                textColor = if (selectedLogProfile == profile) AccentColor else Color.White
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-                            OutlinedTextField(
-                                value = selectedColorSpace.name,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text(stringResource(R.string.color_space)) },
-                                supportingText = { Text(stringResource(R.string.video_log_color_space_auto)) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
-                        }
-
-                        OutlinedTextField(
-                            value = categoryText,
-                            onValueChange = { categoryText = it },
-                            label = { Text(stringResource(R.string.category)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            trailingIcon = if (categoryText.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { categoryText = "" }) {
-                                        Icon(
-                                            imageVector = Icons.Default.Clear,
-                                            contentDescription = "Clear",
-                                            tint = Color.White.copy(alpha = 0.5f)
-                                        )
-                                    }
-                                }
-                            } else null
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        // 常用分类快速选择
-                        if (commonCategories.isNotEmpty()) {
-                            Text(
-                                text = stringResource(R.string.common_categories),
-                                fontSize = 12.sp,
-                                color = Color.White.copy(alpha = 0.5f),
-                                modifier = Modifier.padding(vertical = 4.dp)
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                commonCategories.forEach { cat ->
-                                    InputChip(
-                                        selected = categoryText == cat,
-                                        onClick = { categoryText = cat },
-                                        label = { Text(cat) }
+                        urisToImport.forEachIndexed { index, uri ->
+                            importProgress = Pair(index + 1, urisToImport.size)
+                            if (uri in zipUrisToImport || isZipImportUri(context, uri)) {
+                                val result = withContext(Dispatchers.IO) {
+                                    zipCubeImportManager.importCubeFilesFromZip(
+                                        uri = uri,
+                                        category = targetCategory,
+                                        colorSpace = colorSpace,
+                                        curve = curveToUse
                                     )
                                 }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            val targetCategory = sanitizeCustomLutCategoryInput(
-                                category = categoryText,
-                                favoriteText = favoriteText,
-                                frequentText = frequentText,
-                                builtInText = builtInText,
-                                uncategorizedText = uncategorizedText
-                            )
-                            val urisToImport = pendingImportUris
-                            val curveToUse = selectedCurve
-                            val colorSpace = selectedColorSpace
-                            val zipUrisToImport = pendingZipUris
-                            showImportCategoryDialog = false
-                            pendingImportUris = emptyList()
-                            pendingZipUris = emptySet()
-
-                            isImporting = true
-                            importProgress = Pair(0, urisToImport.size)
-                            scope.launch {
-                                var successCount = 0
-                                var failCount = 0
-                                val zipCubeImportManager = ZipCubeImportManager(context.applicationContext)
-
-                                urisToImport.forEachIndexed { index, uri ->
-                                    importProgress = Pair(index + 1, urisToImport.size)
-                                    if (uri in zipUrisToImport || isZipImportUri(context, uri)) {
-                                        val result = withContext(Dispatchers.IO) {
-                                            zipCubeImportManager.importCubeFilesFromZip(
-                                                uri = uri,
-                                                category = targetCategory,
-                                                colorSpace = colorSpace,
-                                                curve = curveToUse
-                                            )
-                                        }
-                                        successCount += result.successCount
-                                        failCount += result.failCount
-                                    } else {
-                                        val lutId = withContext(Dispatchers.IO) {
-                                            customImportManager.importLut(
-                                                uri,
-                                                category = targetCategory,
-                                                colorSpace = colorSpace,
-                                                curve = curveToUse
-                                            )
-                                        }
-                                        if (lutId != null) {
-                                            successCount++
-                                            // 若为 .plut v4 文件，提取嵌入的色彩配方并保存
-                                            viewModel.extractAndSaveColorRecipeFromPlut(lutId, uri)
-                                        } else {
-                                            failCount++
-                                        }
-                                    }
+                                successCount += result.successCount
+                                failCount += result.failCount
+                            } else {
+                                val lutId = withContext(Dispatchers.IO) {
+                                    customImportManager.importLut(
+                                        uri,
+                                        category = targetCategory,
+                                        colorSpace = colorSpace,
+                                        curve = curveToUse
+                                    )
                                 }
-
-                                viewModel.refreshCustomContent()
-                                isImporting = false
-                                importProgress = null
-
-                                importResult = when {
-                                    failCount == 0 && successCount == 1 -> null
-                                    failCount == 0 -> context.getString(R.string.import_success, successCount)
-                                    successCount == 0 -> context.getString(R.string.import_failed, failCount)
-                                    else -> context.getString(
-                                        R.string.import_success,
-                                        successCount
-                                    ) + ", " + context.getString(R.string.import_failed, failCount)
+                                if (lutId != null) {
+                                    successCount++
+                                    // 若为 .plut v4 文件，提取嵌入的色彩配方并保存
+                                    viewModel.extractAndSaveColorRecipeFromPlut(lutId, uri)
+                                } else {
+                                    failCount++
                                 }
                             }
                         }
-                    ) {
-                        Text(stringResource(R.string.confirm))
+
+                        viewModel.refreshCustomContent()
+                        isImporting = false
+                        importProgress = null
+
+                        importResult = when {
+                            failCount == 0 && successCount == 1 -> null
+                            failCount == 0 -> context.getString(R.string.import_success, successCount)
+                            successCount == 0 -> context.getString(R.string.import_failed, failCount)
+                            else -> context.getString(
+                                R.string.import_success,
+                                successCount
+                            ) + ", " + context.getString(R.string.import_failed, failCount)
+                        }
                     }
                 },
-                dismissButton = {
-                    TextButton(onClick = {
-                        showImportCategoryDialog = false
-                        pendingImportUris = emptyList()
-                        pendingZipUris = emptySet()
-                    }) {
-                        Text(stringResource(R.string.cancel))
-                    }
-                }
             )
         }
 
@@ -1443,9 +1226,10 @@ fun FilterManagementScreen(
             ) {
                 CategoryManagementSheet(
                     categories = managedCategories,
+                    reservedNames = reservedCategoryNames + categoryTitles.values,
                     onSaveOrder = { newOrder ->
                         viewModel.saveCategoryOrder(
-                            sanitizeCategoryOrder(newOrder, builtInText, reservedCategoryNames)
+                            sanitizeCategoryOrder(newOrder, reservedCategoryNames)
                         )
                     },
                     onRenameCategory = { oldName, newName, updatedOrder ->
@@ -1463,7 +1247,6 @@ fun FilterManagementScreen(
                                 // 在排序中更新
                                 val newOrder = sanitizeCategoryOrder(
                                     updatedOrder,
-                                    builtInText,
                                     reservedCategoryNames
                                 )
                                 viewModel.saveCategoryOrder(newOrder).join()
@@ -1487,12 +1270,11 @@ fun FilterManagementScreen(
                                 // 从排序中移除
                                 val newOrder = sanitizeCategoryOrder(
                                     updatedOrder,
-                                    builtInText,
                                     reservedCategoryNames
                                 )
                                 viewModel.saveCategoryOrder(newOrder).join()
                             }
-                            if (selectedCategory == target) selectedCategory = builtInText
+                            if (selectedCategory == target) selectedCategory = null
                             viewModel.refreshCustomContent()
                         }
                     }
@@ -1509,21 +1291,16 @@ fun FilterManagementScreen(
 @Composable
 private fun CategoryManagementSheet(
     categories: List<String>,
+    reservedNames: Set<String>,
     onSaveOrder: (List<String>) -> Unit,
     onRenameCategory: (String, String, List<String>) -> Unit,
     onDeleteCategory: (String, List<String>) -> Unit
 ) {
-    val builtInText = stringResource(R.string.built_in)
-    val uncategorizedText = stringResource(R.string.uncategorized)
-    val favoriteText = stringResource(R.string.favorite)
-    val frequentText = stringResource(R.string.frequent_filters)
-    val fixedNames = remember(builtInText, uncategorizedText, favoriteText, frequentText) {
-        setOf(builtInText, uncategorizedText, favoriteText, frequentText)
-    }
+    val unavailableNames = reservedNames + builtInLutCategories
 
-    var localCategories by remember(categories, fixedNames) {
+    var localCategories by remember(categories) {
         mutableStateOf(categories.map { name ->
-            CategoryManagementItem(name = name, isFixed = name in fixedNames)
+            CategoryManagementItem(name = name, isFixed = name in builtInLutCategories)
         })
     }
     val lazyListState = rememberLazyListState()
@@ -1609,7 +1386,7 @@ private fun CategoryManagementSheet(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = category.name,
+                            text = lutCategoryTitle(category.name),
                             color = Color.White,
                             modifier = Modifier.weight(1f),
                             fontSize = 16.sp
@@ -1642,7 +1419,7 @@ private fun CategoryManagementSheet(
         // 新建分类对话框
         if (showAddDialog) {
             val trimmedName = newCategoryName.trim()
-            val nameUnavailable = trimmedName in fixedNames || localCategories.any { it.name == trimmedName }
+            val nameUnavailable = trimmedName in unavailableNames || localCategories.any { it.name == trimmedName }
             AlertDialog(
                 onDismissRequest = { showAddDialog = false },
                 title = { Text(stringResource(R.string.new_category)) },
@@ -1666,7 +1443,7 @@ private fun CategoryManagementSheet(
                             val trimmedName = newCategoryName.trim()
                             if (
                                 trimmedName.isNotBlank() &&
-                                trimmedName !in fixedNames &&
+                                trimmedName !in unavailableNames &&
                                 localCategories.none { it.name == trimmedName }
                             ) {
                                 localCategories += CategoryManagementItem(
@@ -1692,7 +1469,7 @@ private fun CategoryManagementSheet(
         // 重命名分类对话框
         if (showRenameDialog && renamingCategory != null) {
             val trimmedName = renameCategoryText.trim()
-            val nameUnavailable = trimmedName in fixedNames ||
+            val nameUnavailable = trimmedName in unavailableNames ||
                 localCategories.any { it.name == trimmedName && it.name != renamingCategory }
             AlertDialog(
                 onDismissRequest = { showRenameDialog = false },
@@ -1719,7 +1496,7 @@ private fun CategoryManagementSheet(
                             if (
                                 newName.isNotEmpty() &&
                                 newName != oldName &&
-                                newName !in fixedNames &&
+                                newName !in unavailableNames &&
                                 localCategories.none { it.name == newName }
                             ) {
                                 localCategories = localCategories.map {
@@ -1789,7 +1566,6 @@ private fun FilterManagementItem(
     onExport: (() -> Unit)? = null,
     onEditCategory: (() -> Unit)? = null,
     onToggleFavorite: (() -> Unit)? = null,
-    showCategory: Boolean = false,
     dragModifier: Modifier? = null,
     modifier: Modifier = Modifier
 ) {
@@ -1883,20 +1659,6 @@ private fun FilterManagementItem(
                     )
                 }
 
-                // 分类标签
-                if (showCategory) {
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = lutInfo.category,
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 10.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color.White.copy(alpha = 0.15f))
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
-                }
-
                 if (lutInfo.isFavorite) {
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(
@@ -1949,15 +1711,16 @@ private fun FilterManagementItem(
                     onDismissRequest = { showMenu = false },
                     modifier = Modifier.background(Color(0xFF2C313F))
                 ) {
-                    // 分类修改 (所有滤镜可用)
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.category), color = Color.White) },
-                        leadingIcon = { Icon(AppIcons.Label, null, tint = Color.White.copy(alpha = 0.7f)) },
-                        onClick = {
-                            showMenu = false
-                            onEditCategory?.invoke()
-                        }
-                    )
+                    if (onEditCategory != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.category), color = Color.White) },
+                            leadingIcon = { Icon(AppIcons.Label, null, tint = Color.White.copy(alpha = 0.7f)) },
+                            onClick = {
+                                showMenu = false
+                                onEditCategory()
+                            }
+                        )
+                    }
 
                     if (onToggleFavorite != null) {
                         DropdownMenuItem(

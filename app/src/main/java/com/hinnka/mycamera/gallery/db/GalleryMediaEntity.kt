@@ -38,6 +38,7 @@ data class GalleryMediaEntity(
     val tonemapMode: String?,
     @Embedded(prefix = "recipe_")
     val colorRecipeParams: ColorRecipeParams?,
+    val photoColorRecipeEdits: String?,
     val baselineTarget: String?,
     val baselineLutId: String?,
     @Embedded(prefix = "baseline_recipe_")
@@ -129,6 +130,7 @@ data class GalleryMediaEntity(
     val exportedUris: String?,
     val computationalAperture: Float?,
     val computationalBokehStyle: String,
+    val computationalDepthModel: String?,
     val focusPointX: Float?,
     val focusPointY: Float?,
     val postCropLeft: Int?,
@@ -166,8 +168,10 @@ data class GalleryMediaEntity(
     val spectralFilmEnabled: Boolean,
     val spectralFilmStock: String?,
     val spectralFilmPrint: String?,
-    val spectralFilmCDensityGain: Float,
-    val spectralFilmMDensityGain: Float,
-    val spectralFilmYDensityGain: Float,
+    // Retained for compatibility with the existing Gallery Room schema.
+    val spectralFilmCDensityGain: Float = 1f,
+    val spectralFilmMDensityGain: Float = 1f,
+    val spectralFilmYDensityGain: Float = 1f,
+    val spectralFilmParameters: String?,
     val fotufilmDocument: String?
 )

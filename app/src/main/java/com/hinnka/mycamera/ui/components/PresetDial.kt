@@ -2,6 +2,8 @@ package com.hinnka.mycamera.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -33,34 +35,28 @@ fun PresetsPanel(
     onManagePresets: () -> Unit,
     modifier: Modifier = Modifier,
     expanded: Boolean = false,
-    compact: Boolean = false,
     thumbnail: Bitmap? = null,
-    thumbnailInput: PresetThumbnailInput? = null
+    thumbnailInput: PresetThumbnailInput? = null,
+    onEditPreset: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val source = remember(thumbnailInput, thumbnail) { thumbnailInput ?: thumbnail?.let(::PresetThumbnailInput) }
     val renderer = remember(context) { PresetThumbnailRenderer(context.applicationContext) }
+    val select: (CameraPreset) -> Unit = { preset ->
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        onPresetSelected(preset)
+    }
     LookOptionList(
         options = allPresets,
         key = { it.id },
         selectedIndex = allPresets.indexOfFirst { it.id == activePresetId },
         expanded = expanded,
-        compact = compact,
         itemFooterHeight = lookThumbnailFooterHeight(),
         modifier = modifier
     ) { preset ->
         val selected = activePresetId == preset.id
-        val name = when (preset.id) {
-            "builtin_default" -> stringResource(R.string.default_text)
-            "builtin_hasselblad_natural" -> stringResource(R.string.preset_builtin_hasselblad_natural)
-            "builtin_portrait" -> stringResource(R.string.preset_builtin_portrait)
-            "builtin_classic_film" -> stringResource(R.string.preset_builtin_classic_film)
-            "builtin_monochrome" -> stringResource(R.string.preset_builtin_monochrome)
-            "builtin_cinematic" -> stringResource(R.string.preset_builtin_cinematic)
-            "builtin_leica_m9_moment" -> stringResource(R.string.preset_builtin_leica_m9_moment)
-            else -> preset.name
-        }
+        val name = presetDisplayName(preset)
         val request = remember(source, preset) {
             source?.let { snapshot ->
                 val transformation = object : Transformation {
@@ -83,10 +79,9 @@ fun PresetsPanel(
         LookThumbnailItem(
             name = if (selected && activePresetModified) "$name*" else name,
             selected = selected,
-            onClick = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onPresetSelected(preset)
-            },
+            onClick = { select(preset) },
+            onEditClick = onEditPreset?.let { edit -> { edit(preset.id) } },
+            editIcon = Icons.Default.Edit,
             onLongClick = {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onManagePresets()
@@ -109,5 +104,19 @@ fun PresetsPanel(
 private fun PresetThumbnailPlaceholder() {
     Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
         Icon(AppIcons.Image, null, tint = Color.White.copy(alpha = 0.3f), modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+internal fun presetDisplayName(preset: CameraPreset): String {
+    return when (preset.id) {
+        "builtin_default" -> stringResource(R.string.default_text)
+        "builtin_hasselblad_natural" -> stringResource(R.string.preset_builtin_hasselblad_natural)
+        "builtin_portrait" -> stringResource(R.string.preset_builtin_portrait)
+        "builtin_classic_film" -> stringResource(R.string.preset_builtin_classic_film)
+        "builtin_monochrome" -> stringResource(R.string.preset_builtin_monochrome)
+        "builtin_cinematic" -> stringResource(R.string.preset_builtin_cinematic)
+        "builtin_leica_m9_moment" -> stringResource(R.string.preset_builtin_leica_m9_moment)
+        else -> preset.name
     }
 }

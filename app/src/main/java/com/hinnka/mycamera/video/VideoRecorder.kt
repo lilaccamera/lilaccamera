@@ -4,6 +4,7 @@ import com.hinnka.mycamera.lut.SharedEisRgbFrameChannel
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.HardwareBuffer
 import android.media.AudioFormat
@@ -43,6 +44,12 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
+
+internal data class VideoFrameSnapshot(
+    val bitmap: Bitmap,
+    val orientationDegrees: Int,
+    val isMirrored: Boolean,
+)
 
 class VideoRecorder(
     private val context: Context,
@@ -169,6 +176,7 @@ class VideoRecorder(
     private var lastMuxedAudioPresentationTimeUs = Long.MIN_VALUE
     private var pendingRealtimeFrameCount = 0
     private val pendingYuvFrames = ArrayDeque<StabilizationImageReader.AcquiredImage>()
+    private var pendingSnapshot: ((VideoFrameSnapshot) -> Unit)? = null
     private var renderLoopRunning = false
     private var statsWindowStartMs: Long = 0L
     private var statsIncomingFrames: Int = 0
@@ -220,6 +228,7 @@ class VideoRecorder(
         recordingTreeUri: String? = null,
         /** Frames arrive through [submitExternalFrame] (Sony's video route) instead of the camera surface. */
         externalFrameInput: Boolean = false,
+        isFrameOpticallyInverted: (Long) -> Boolean = { false },
         onError: ((String) -> Unit)? = null,
         onFinished: ((Uri?) -> Unit)? = null
     ): Boolean {
@@ -264,7 +273,7 @@ class VideoRecorder(
         try {
             prepareVideoEncoder()
             runBlocking(renderDispatcher) {
-                initializeRealtimeRenderer()
+                initializeRealtimeRenderer(isFrameOpticallyInverted)
             }
             createMuxer()
             audioEnabled = initAudioEncoder(startLoop = false)
@@ -349,6 +358,7 @@ class VideoRecorder(
             activePauseStartTimeUs = nowUs
         }
         isPaused = true
+        synchronized(realtimeFrameLock) { pendingSnapshot = null }
         renderer?.pauseStabilization()
         PLog.d(TAG, "Video recording paused")
     }
@@ -393,7 +403,7 @@ class VideoRecorder(
                 if (videoRenderer == null || !isRecording || isPaused) return@launch
                 val renderStartMs = SystemClock.elapsedRealtime()
                 val presentationTimeNs = videoRenderer.renderExternalFrame(
-                    buffer, timestampNs, ::mapCameraTimestampToBoottimeNs,
+                    buffer, timestampNs, ::mapCameraTimestampToBoottimeNs, snapshotCallback(),
                 ) ?: return@launch
                 establishTimelineOrigin(presentationTimeNs / 1_000L)
                 val renderCostMs = (SystemClock.elapsedRealtime() - renderStartMs).coerceAtLeast(0L)
@@ -411,12 +421,41 @@ class VideoRecorder(
             }
         }
     }
+    internal fun requestFrameSnapshot(onCaptured: (VideoFrameSnapshot) -> Unit): Boolean =
+        synchronized(realtimeFrameLock) {
+            if (!isRecording || isPaused || stopRequested || pendingSnapshot != null) {
+                return@synchronized false
+            }
+            pendingSnapshot = onCaptured
+            true
+        }
+
+    /** The renderer's callback for a pending [requestFrameSnapshot], or null when none is pending. */
+    private fun snapshotCallback(): ((Bitmap?) -> Unit)? {
+        val request = synchronized(realtimeFrameLock) { pendingSnapshot } ?: return null
+        return { bitmap ->
+            synchronized(realtimeFrameLock) {
+                if (pendingSnapshot === request) {
+                    pendingSnapshot = null
+                }
+            }
+            if (bitmap != null) {
+                request(
+                    VideoFrameSnapshot(
+                        bitmap,
+                        requestedOrientationHintDegrees,
+                        requestedFlipEncodedFrame,
+                    )
+                )
+            }
+        }
+    }
 
     fun setPreferredAudioInputId(audioInputId: String) {
         preferredAudioInputId = audioInputId.ifBlank { VIDEO_AUDIO_INPUT_AUTO }
     }
 
-    private fun initializeRealtimeRenderer() {
+    private fun initializeRealtimeRenderer(isFrameOpticallyInverted: (Long) -> Boolean) {
         val encoderSurface = inputSurface ?: throw IllegalStateException("Video encoder input surface is not prepared")
         val encoderColorConfig = preparedEncoderColorConfig ?: VideoEncoderColorConfig.sdrDisplay()
         val realtimeRenderer = RealtimeVideoRenderer(
@@ -438,6 +477,7 @@ class VideoRecorder(
             enhancedStabilizationStrength = requestedEnhancedStabilizationStrength,
             enhancedStabilizationLookahead = requestedEnhancedStabilizationLookahead,
             externalFrames = requestedExternalFrameInput,
+            isFrameOpticallyInverted = isFrameOpticallyInverted,
         )
         renderer = realtimeRenderer
         realtimeRenderer.initialize(
@@ -971,10 +1011,12 @@ class VideoRecorder(
                     continue
                 }
                 val renderStartMs = SystemClock.elapsedRealtime()
+                val snapshotCallback = snapshotCallback()
                 val presentationTimeNs = yuvFrame.use { frame ->
                     videoRenderer.renderLatestFrame(
                         mapPresentationTimeNs = ::mapCameraTimestampToBoottimeNs,
                         yuvImage = frame?.image,
+                        onSnapshot = snapshotCallback,
                     )
                 } ?: continue
                 establishTimelineOrigin(presentationTimeNs / 1_000L)
@@ -1503,6 +1545,7 @@ class VideoRecorder(
             pendingYuvFrames.forEach { it.close() }
             pendingYuvFrames.clear()
             pendingRealtimeFrameCount = 0
+            pendingSnapshot = null
             renderLoopRunning = false
         }
     }

@@ -154,10 +154,6 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
             row(g, s, R.string.settings_raw_min_shutter_speed)
         }
         R.string.settings_professional_group_image_quality.let { s ->
-            row(g, s, R.string.settings_raw_color_calibration_mode, listOf(
-                R.string.settings_raw_color_calibration_mode_auto, R.string.settings_raw_color_calibration_mode_dng_default,
-                R.string.settings_raw_color_calibration_mode_built_in,
-            ))
             row(g, s, R.string.settings_raw_digital_zoom_resampling)
             row(g, s, R.string.settings_raw_output_upscale_mode,
                 listOf(R.string.settings_raw_output_upscale_mode_lanczos, R.string.settings_raw_output_upscale_mode_raisr))

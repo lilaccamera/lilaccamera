@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.processor
 
 import android.graphics.Rect
+import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.utils.PLog
 
 /**
@@ -19,6 +20,7 @@ internal class GlesMgcRawSabreProcessor(
     private val whiteLevel: Int,
     private val whiteBalanceGains: FloatArray,
     private val noiseProfileSelection: RawNoiseProfileSelection,
+    private val imagingTuning: PhotonImagingProfile,
     private val lensShading: FloatArray?,
     private val lensShadingWidth: Int,
     private val lensShadingHeight: Int,
@@ -28,8 +30,8 @@ internal class GlesMgcRawSabreProcessor(
 ) {
     fun processFrames(frames: List<RawStackFrame>): RawStackResult? {
         if (frames.isEmpty()) return null
-        if (cfaPattern !in 0..3) {
-            PLog.e(TAG, "MGC Sabre supports only the four 2x2 Bayer layouts; cfa=$cfaPattern")
+        if (cfaPattern !in 0..3 && !RawMetadata.isQuadBayer(cfaPattern)) {
+            PLog.e(TAG, "MGC Sabre received an unsupported Bayer layout; cfa=$cfaPattern")
             frames.forEach { it.image.close() }
             return null
         }
@@ -65,6 +67,7 @@ internal class GlesMgcRawSabreProcessor(
             whiteLevel = whiteLevel,
             whiteBalanceGains = whiteBalanceGains,
             noiseProfileSelection = noiseProfileSelection,
+            imagingTuning = imagingTuning,
             lensShading = lensShading,
             lensShadingWidth = lensShadingWidth,
             lensShadingHeight = lensShadingHeight,

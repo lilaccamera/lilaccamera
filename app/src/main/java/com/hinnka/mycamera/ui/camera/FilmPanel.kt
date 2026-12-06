@@ -56,7 +56,7 @@ import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.RecipeParam
 import com.hinnka.mycamera.ui.components.LookStrip
 import com.hinnka.mycamera.ui.icons.AppIcons
-import com.hinnka.mycamera.ui.settings.presetDisplayName
+import com.hinnka.mycamera.ui.components.presetDisplayName
 import com.hinnka.mycamera.video.VideoLogLutMode
 import kotlin.math.roundToInt
 
