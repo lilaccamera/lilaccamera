@@ -1,5 +1,9 @@
 package com.hinnka.mycamera.camera
 
+import com.hinnka.mycamera.BuildConfig
+import com.hinnka.mycamera.video.VideoInputMode
+import com.hinnka.mycamera.video.VideoPipelineSettings
+import com.hinnka.mycamera.lut.SharedEisRgbFrameChannel
 import android.annotation.SuppressLint
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -28,7 +32,6 @@ import android.util.Size
 import android.view.Surface
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
-import com.hinnka.mycamera.BuildConfig
 import com.hinnka.mycamera.raw.ColorSpace as RawColorSpace
 import com.hinnka.mycamera.raw.DngSdkColorSpec
 import com.hinnka.mycamera.raw.RawEnginePreviewSource
@@ -370,12 +373,19 @@ class Camera2Controller(private val context: Context) {
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var previewSessionGeneration: Long = 0L
+    // Camera-thread state: only this configured input and its request epoch may feed EIS.
+    private var activeStabilizationInput: StabilizationImageReader? = null
+    private var stabilizationInputFirstTimestampNs: Long = 0L
     private val previewUpdateScheduled = AtomicBoolean(false)
     private var pendingVendorSessionParameterRestart = false
     private var oppoSuperStabilizationEnabled = false
 
     private var previewSurface: Surface? = null
     private var previewSurfaceTexture: SurfaceTexture? = null
+    /** Shared photo/video YUV input; [previewSurface] is this reader's surface. */
+    private var previewYuvReader: StabilizationImageReader? = null
+    private var videoPreviewSurfaceSize: Size? = null
+    val previewYuvChannel = PreviewYuvFrameChannel()
     // Camera opened before the preview surface existed: its generation, the settings it was
     // configured with, and the preview buffer size the surface must get when it attaches.
     private var surfacelessOpenGeneration = -1L
@@ -384,7 +394,6 @@ class Camera2Controller(private val context: Context) {
     private var deferredPreview: DeferredPreview? = null
     private var deferredPreviewUnsupported = false
     private var imageReader: ImageReader? = null
-    private var stabilizationImageReader: StabilizationImageReader? = null
     // lilac raw19 shim: serves full-res RAW only when the same request also targets a full-size JPEG; the JPEG is discarded
     private var rawCompanionJpegReader: ImageReader? = null
     // lilac front camera, low-light YUV stills: the same slot holds a small discarded JPEG (see frontStillJpegReader)
@@ -467,6 +476,8 @@ class Camera2Controller(private val context: Context) {
     private var availableCaptureRequestKeyNames: Set<String>? = null
     private var availableAeModes: IntArray = intArrayOf()
     private var availableAwbModes: IntArray = intArrayOf()
+    private val videoTimingDiagnosticsEnabled = BuildConfig.DEBUG &&
+        com.hinnka.mycamera.utils.SystemPropertiesUtil.get("debug.photon.video.timing") == "true"
     private var videoCaptureStatsWindowStartMs: Long = 0L
     private var videoCaptureStatsFrames: Int = 0
     private var videoCaptureStatsFirstTimestampNs: Long = 0L
@@ -499,7 +510,8 @@ class Camera2Controller(private val context: Context) {
     // Live Photo 录制器
     val livePhotoRecorder = LivePhotoRecorder(context)
     val realtimeStabilizationCoordinator = RealtimeStabilizationCoordinator(context)
-    val videoRecorder = VideoRecorder(context, realtimeStabilizationCoordinator)
+    val sharedEisRgbFrames = SharedEisRgbFrameChannel()
+    val videoRecorder = VideoRecorder(context, realtimeStabilizationCoordinator, sharedEisRgbFrames)
     var onEnhancedStabilizationUnavailable: ((EnhancedStabilizationFallback) -> Unit)? = null
     var onVideoSaved: ((Uri?) -> Unit)? = null
     /** The recording was saved and stopped because the phone got too hot; the reading that reached its limit, if any. */
@@ -652,28 +664,43 @@ class Camera2Controller(private val context: Context) {
     private var enginePreviewCharacteristics: CameraCharacteristics? = null
     private var enginePreviewCalibration: RawCameraCalibration? = null
     private var enginePreviewCalibrationMode: RawColorCalibrationMode? = null
+    private var latestEnginePreviewResult: TotalCaptureResult? = null
 
     fun setEnginePreviewMetadataEnabled(enabled: Boolean) {
         enginePreviewEnabled = enabled
         if (!enabled) _enginePreviewSource.value = null
     }
 
+    /** Snapshot metadata on its owning camera thread, without changing live-preview subscriptions. */
+    fun captureEnginePreviewSource(onCaptured: (RawEnginePreviewSource?) -> Unit) {
+        val handler = cameraHandler
+        if (handler == null || !handler.post {
+            val source = try {
+                latestEnginePreviewResult?.let(::resolveEnginePreviewSource)
+            } catch (error: Exception) {
+                PLog.e(TAG, "Cannot snapshot preset preview source", error)
+                null
+            }
+            onCaptured(source)
+        }) onCaptured(null)
+    }
+
     private fun updateEnginePreviewSource(result: TotalCaptureResult) {
+        latestEnginePreviewResult = result
         if (!enginePreviewEnabled) return
+        val source = resolveEnginePreviewSource(result)
+        if (enginePreviewEnabled) _enginePreviewSource.value = source
+    }
+
+    private fun resolveEnginePreviewSource(result: TotalCaptureResult): RawEnginePreviewSource? {
         val physicalId = activeOutputPhysicalCameraId
             ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
         val cameraId = physicalId ?: getActiveOpenCameraId()
         val frame = physicalId?.let { result.physicalCameraResults[it] } ?: result
-        val characteristics = getCameraCharacteristicsOrNull(cameraId, "Engine preview") ?: run {
-            _enginePreviewSource.value = null
-            return
-        }
+        val characteristics = getCameraCharacteristicsOrNull(cameraId, "Engine preview") ?: return null
         val gains = frame.get(CaptureResult.COLOR_CORRECTION_GAINS)
             ?: result.get(CaptureResult.COLOR_CORRECTION_GAINS)
-        if (gains == null) {
-            _enginePreviewSource.value = null
-            return
-        }
+        if (gains == null) return null
         val calibrationMode = RawColorCalibrationPolicy.mode
         if (enginePreviewCharacteristics !== characteristics || enginePreviewCalibrationMode != calibrationMode) {
             enginePreviewCalibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics).toRawCalibration()
@@ -696,7 +723,7 @@ class Camera2Controller(private val context: Context) {
                 List(9) { index -> matrix.getElement(index % 3, index / 3).toFloat() }
             },
         )
-        if (enginePreviewEnabled) _enginePreviewSource.value = source
+        return source
     }
 
     // 场景变化检测：用于替代固定延迟恢复连续对焦
@@ -1946,11 +1973,7 @@ class Camera2Controller(private val context: Context) {
                 }
             }
 
-            realtimeStabilizationCoordinator.submitCaptureResult(
-                result = result,
-                request = request,
-                outputPhysicalCameraId = activeOutputPhysicalCameraId,
-            )
+            submitCurrentStabilizationResult(session, request, result)
 
             lastCaptureResult = result
             logVideoCaptureStats(result)
@@ -2128,7 +2151,8 @@ class Camera2Controller(private val context: Context) {
     private var lastAfState: Int? = null
 
     private fun logVideoCaptureStats(result: TotalCaptureResult) {
-        if (!_state.value.videoRecordingState.isRecording) return
+        if (_state.value.captureMode != CaptureMode.VIDEO) return
+        if (!_state.value.videoRecordingState.isRecording && !videoTimingDiagnosticsEnabled) return
 
         val sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
         val nowMs = SystemClock.elapsedRealtime()
@@ -2251,19 +2275,10 @@ class Camera2Controller(private val context: Context) {
         val previewTarget = checkNotNull(previewSurface) {
             "Preview surface unavailable for photo preparation"
         }
-        val stabilizationTarget = if (shouldUseAlgorithmicStabilization()) {
-            checkNotNull(stabilizationImageReader) {
-                "Stabilization reader unavailable for photo preparation"
-            }.surface
-        } else {
-            null
-        }
         return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            // Preserve the configured preview outputs, including the EIS YUV reader. Both
-            // repeating and trigger requests must keep feeding it through previewCallback
-            // so each stabilization image has matching CaptureResult metadata.
+            // The photo viewfinder is also the EIS input. Keep feeding it through
+            // previewCallback so trigger frames retain matching CaptureResult metadata.
             addTarget(previewTarget)
-            stabilizationTarget?.let(::addTarget)
         }
     }
 
@@ -2905,6 +2920,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun clearCameraCapabilityCache() {
+        latestEnginePreviewResult = null
         _enginePreviewSource.value = null
         enginePreviewCharacteristics = null
         enginePreviewCalibration = null
@@ -3002,18 +3018,64 @@ class Camera2Controller(private val context: Context) {
             imageReader = null
             safeCloseImageReader(rawCompanionJpegReader)
             rawCompanionJpegReader = null
-            closeStabilizationImageReader()
         }
     }
 
     private fun safeReleasePreviewSurface(reason: String) {
         val surface = previewSurface
+        val yuvReader = previewYuvReader
+        videoPreviewSurfaceSize = null
         previewSurface = null
         previewSurfaceTexture = null
+        previewYuvReader = null
         try {
-            surface?.release()
+            // The reader owns its surface and outlives frames still leased to the renderer.
+            if (yuvReader != null) retirePreviewYuvReader(yuvReader) else surface?.release()
         } catch (e: Exception) {
             PLog.w(TAG, "Ignoring error while releasing preview surface ($reason): ${e.message}")
+        }
+    }
+
+    private fun retirePreviewYuvReader(reader: StabilizationImageReader) {
+        reader.close()
+        previewYuvChannel.discardFrom(reader)
+        realtimeStabilizationCoordinator.discardStabilizationImages(reader)
+    }
+
+    private fun createPreviewYuvReader(size: Size): StabilizationImageReader {
+        val handler = checkNotNull(cameraHandler) { "Camera thread is not running" }
+        previewYuvReader?.let(::retirePreviewYuvReader)
+        return StabilizationImageReader(
+            width = size.width,
+            height = size.height,
+            maxImages = RealtimeStabilizationCoordinator.STABILIZATION_IMAGE_READER_MAX_IMAGES,
+        ).also { reader ->
+            reader.setOnImageAvailableListener(handler) { source ->
+                val stabilize = shouldUseAlgorithmicStabilization()
+                val recordYuv = _state.value.captureMode == CaptureMode.VIDEO && videoRecorder.acceptsYuvFrames
+                val fifo = stabilize || recordYuv
+                while (true) {
+                    val image = try {
+                        // EIS and recording require FIFO; preview alone only needs the latest.
+                        if (fifo) source.acquireNextImage() else source.acquireLatestImage()
+                    } catch (error: IllegalStateException) {
+                        PLog.w(TAG, "Cannot acquire shared preview YUV image: ${error.message}")
+                        null
+                    } ?: break
+                    if (stabilize) {
+                        submitCurrentStabilizationImage(image)
+                    } else {
+                        // Retain before publishing: preview may immediately consume and close its lease.
+                        if (recordYuv) videoRecorder.submitYuvFrame(image.retain())
+                        previewYuvChannel.publish(image)
+                        if (!fifo) break
+                    }
+                }
+            }
+            previewYuvReader = reader
+            stabilizationInputStatsFirstTimestampNs = 0L
+            stabilizationInputStatsFrames = 0
+            PLog.i(TAG, "Shared preview/recording YUV input configured: ${size.width}x${size.height}")
         }
     }
 
@@ -3194,11 +3256,9 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun refreshVideoCapabilities(characteristics: CameraCharacteristics? = null): Size {
+        val openGeneration = cameraOpenGeneration
         val openCameraId = getCurrentOpenCameraId()
-        if (openCameraId.isEmpty()) {
-            return _state.value.currentPreviewSize
-        }
-
+        if (openCameraId.isEmpty()) return _state.value.currentPreviewSize
         val resolvedCharacteristics = characteristics
             ?: getCameraCharacteristicsOrNull(openCameraId, "video capabilities")
         if (resolvedCharacteristics == null) {
@@ -3206,62 +3266,30 @@ class Camera2Controller(private val context: Context) {
             return _state.value.currentPreviewSize
         }
 
+        // Capability resolution may overlap a camera-thread pipeline change. All decisions
+        // must refer to this request, never to a newer stabilization mode in _state.
         val requestedConfig = _state.value.videoConfig
         val sonyVideoModesHere =
             if (DeviceQuirks.isLilac && !isCurrentCameraFrontFacing() && !_state.value.slowMotion.enabled) sonyVideoModes
             else emptyList()
+        val cameraSupported = realtimeStabilizationCoordinator.isCameraSupported(resolvedCharacteristics)
+        val runtimeUnavailable = isEnhancedStabilizationUnavailableForCurrentCamera()
         val snapshot = VideoCapabilitiesResolver.resolve(
             characteristics = resolvedCharacteristics,
             requestedConfig = requestedConfig,
-            algorithmicStabilizationSupported =
-                realtimeStabilizationCoordinator.isCameraSupported(resolvedCharacteristics) &&
-                    !isEnhancedStabilizationUnavailableForCurrentCamera(),
+            algorithmicStabilizationSupported = cameraSupported && !runtimeUnavailable,
             sonyVideoModes = sonyVideoModesHere,
         )
-        if (snapshot.config.logProfile != requestedConfig.logProfile) {
-            PLog.w(
-                TAG,
-                "Video Log capability resolved: camera=$openCameraId, " +
-                    "requested=${requestedConfig.logProfile.name}, resolved=${snapshot.config.logProfile.name}, " +
-                    "available=${snapshot.capabilities.availableLogProfiles.map { it.name }}, " +
-                    "lifecycle=$cameraDeviceLifecycle"
-            )
-        }
-
-        if (_state.value.videoConfig.stabilizationMode == VideoStabilizationMode.ENHANCED) {
-            val enhancedInput = snapshot.capabilities
-                .enhancedStabilizationInputSizesByResolution[snapshot.config.resolution]
-            if (snapshot.config.stabilizationMode == VideoStabilizationMode.ENHANCED) {
-                PLog.i(
-                    TAG,
-                    "EIS+ capability accepted: resolution=${snapshot.config.resolution.displayName}, " +
-                        "fps=${snapshot.config.fps.fps}, yuvInput=$enhancedInput"
-                )
-            } else {
-                PLog.e(
-                    TAG,
-                    "EIS+ capability rejected: resolution=${snapshot.config.resolution.displayName}, " +
-                        "fps=${snapshot.config.fps.fps}, yuvInput=$enhancedInput, " +
-                        "reason=missing YUV output for the selected resolution"
-                )
-            }
-        }
-
         // With Sony's stabilisers on offer the resolver already picked the fallback; the note line says which.
         val enhancedFallbackMode = if (
             sonyVideoModesHere.isEmpty() &&
-            _state.value.videoConfig.stabilizationMode == VideoStabilizationMode.ENHANCED &&
+            requestedConfig.stabilizationMode == VideoStabilizationMode.ENHANCED &&
             snapshot.config.stabilizationMode != VideoStabilizationMode.ENHANCED
         ) {
-            resolvePreviousVideoStabilizationMode(
-                snapshot.capabilities.availableStabilizationModes
-            )
-        } else {
-            null
-        }
-        val resolvedConfig = enhancedFallbackMode?.let { fallbackMode ->
-            snapshot.config.copy(stabilizationMode = fallbackMode)
-        } ?: snapshot.config
+            resolvePreviousVideoStabilizationMode(snapshot.capabilities.availableStabilizationModes)
+        } else null
+        val resolvedConfig = enhancedFallbackMode?.let { snapshot.config.copy(stabilizationMode = it) }
+            ?: snapshot.config
         val stabiliseNotice = if (
             sonyVideoModesHere.isNotEmpty() && resolvedConfig.stabilizationMode != requestedConfig.stabilizationMode
         ) {
@@ -3272,21 +3300,56 @@ class Camera2Controller(private val context: Context) {
         } else {
             null
         }
-        _state.update { s -> s.copy(
-            videoConfig = resolvedConfig,
-            videoCapabilities = snapshot.capabilities,
-            stabiliseNotice = stabiliseNotice ?: s.stabiliseNotice,
-            currentPreviewSize = if (_state.value.captureMode == CaptureMode.VIDEO) {
-                snapshot.previewSize
-            } else {
-                _state.value.currentPreviewSize
+
+        // Commit only while the input configuration and camera still match. An old OFF/OES
+        // calculation must not overwrite a newer EIS+/YUV selection or publish a fallback.
+        while (true) {
+            val current = _state.value
+            if (current.videoConfig != requestedConfig || cameraOpenGeneration != openGeneration ||
+                getCurrentOpenCameraId() != openCameraId ||
+                isEnhancedStabilizationUnavailableForCurrentCamera() != runtimeUnavailable
+            ) {
+                PLog.d(TAG, "Discarding stale video capabilities: requested=${requestedConfig.stabilizationMode}/" +
+                    "${requestedConfig.effectiveInputMode}, current=${current.videoConfig.stabilizationMode}/" +
+                    "${current.videoConfig.effectiveInputMode}")
+                return current.currentPreviewSize
             }
-        ) }
+            val updated = current.copy(
+                videoConfig = resolvedConfig,
+                videoCapabilities = snapshot.capabilities,
+                stabiliseNotice = stabiliseNotice ?: current.stabiliseNotice,
+                currentPreviewSize = if (current.captureMode == CaptureMode.VIDEO) snapshot.previewSize
+                    else current.currentPreviewSize,
+            )
+            if (_state.compareAndSet(current, updated)) break
+        }
+        if (snapshot.config.logProfile != requestedConfig.logProfile) {
+            PLog.w(TAG, "Video Log capability resolved: camera=$openCameraId, " +
+                "requested=${requestedConfig.logProfile.name}, resolved=${snapshot.config.logProfile.name}, " +
+                "available=${snapshot.capabilities.availableLogProfiles.map { it.name }}, " +
+                "lifecycle=$cameraDeviceLifecycle")
+        }
+        if (requestedConfig.stabilizationMode == VideoStabilizationMode.ENHANCED) {
+            val enhancedInput = snapshot.capabilities.enhancedStabilizationInputSizesByResolution[
+                snapshot.config.resolution
+            ]
+            if (resolvedConfig.stabilizationMode == VideoStabilizationMode.ENHANCED) {
+                PLog.i(TAG, "EIS+ capability accepted: resolution=${resolvedConfig.resolution.displayName}, " +
+                    "fps=${resolvedConfig.fps.fps}, yuvInput=$enhancedInput")
+            } else {
+                val reason = when {
+                    runtimeUnavailable -> "previous runtime stabilization failure for this camera"
+                    !cameraSupported -> "camera calibration, timestamp source or gyroscope unsupported"
+                    enhancedInput == null -> "missing YUV output for the selected resolution"
+                    else -> "requested stabilization mode unavailable"
+                }
+                PLog.e(TAG, "EIS+ capability rejected: resolution=${resolvedConfig.resolution.displayName}, " +
+                    "fps=${resolvedConfig.fps.fps}, yuvInput=$enhancedInput, reason=$reason")
+            }
+        }
         if (enhancedFallbackMode != null) {
             previousVideoStabilizationMode = enhancedFallbackMode
-            notifyEnhancedStabilizationUnavailable(
-                EnhancedStabilizationFallback.Video(enhancedFallbackMode)
-            )
+            notifyEnhancedStabilizationUnavailable(EnhancedStabilizationFallback.Video(enhancedFallbackMode))
         }
         return snapshot.previewSize
     }
@@ -3389,7 +3452,8 @@ class Camera2Controller(private val context: Context) {
     private fun attachPreviewSurface(surfaceTexture: SurfaceTexture) {
         surfaceTexture.setDefaultBufferSize(previewBufferSize.width, previewBufferSize.height)
         previewSurfaceTexture = surfaceTexture
-        previewSurface = Surface(surfaceTexture)
+        // A YUV preview reader (preview stabilization) already is the camera's preview output.
+        if (previewYuvReader == null) previewSurface = Surface(surfaceTexture)
         PLog.d(TAG, "Preview surface attached to the open camera: deferredSession=${deferredPreview != null}")
         // Still opening: onOpened creates the session with this surface.
         if (cameraDevice == null) return
@@ -3710,9 +3774,16 @@ class Camera2Controller(private val context: Context) {
                 return
             }
 
-            // 配置 SurfaceTexture
+            // 拍照模式的预览 Surface 是 YUV ImageReader，在下面确定最终预览尺寸后创建
             previewSurfaceTexture = surfaceTexture
-            previewSurface = surfaceTexture?.let(::Surface)
+            previewSurface = if (
+                captureMode == CaptureMode.VIDEO && _state.value.videoConfig.effectiveInputMode == VideoInputMode.YUV
+            ) {
+                createPreviewYuvReader(previewSize).surface
+            } else {
+                surfaceTexture?.let(::Surface)
+            }
+            if (captureMode == CaptureMode.VIDEO) videoPreviewSurfaceSize = previewSize
 
             if (captureMode == CaptureMode.PHOTO) {
                 val aspectRatio = state.value.aspectRatio
@@ -3758,6 +3829,12 @@ class Camera2Controller(private val context: Context) {
                 previewSize = CameraUtils.getFixedPreviewSize(outputCharacteristicsForStreams, aspectRatio)
                 surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
                 previewBufferSize = previewSize
+                if (shouldUseAlgorithmicStabilization()) {
+                    // Preview stabilization reads the frames as YUV; otherwise the viewfinder keeps the camera
+                    // texture, which allows the deferred preview and needs no conversion pass.
+                    previewSurface?.release()
+                    previewSurface = createPreviewYuvReader(previewSize).surface
+                }
                 val highResolutionProfile = "$outputCameraIdForStreams:$captureFormat"
                 val maxCaptureMegapixels = if (
                     outputCharacteristicsForStreams.get(CameraCharacteristics.LENS_FACING) ==
@@ -4123,6 +4200,27 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    /** Recreate the consumer when its format or size changes, including EIS+ transitions. */
+    private fun configureVideoPreviewSurface() {
+        if (_state.value.captureMode != CaptureMode.VIDEO) return
+        val texture = previewSurfaceTexture ?: return
+        val size = _state.value.currentPreviewSize
+        val usesYuv = _state.value.videoConfig.effectiveInputMode == VideoInputMode.YUV
+        if (previewSurface != null && (previewYuvReader != null) == usesYuv &&
+            videoPreviewSurfaceSize == size
+        ) return
+        val oldSession = captureSession
+        invalidateCaptureSession(oldSession, "video input changed")
+        safeCloseCaptureSession(oldSession, "video input changed")
+        clearStabilizationInput()
+        safeReleasePreviewSurface("video input changed")
+        previewSurfaceTexture = texture
+        texture.setDefaultBufferSize(size.width, size.height)
+        previewSurface = if (usesYuv) createPreviewYuvReader(size).surface else Surface(texture)
+        videoPreviewSurfaceSize = size
+        PLog.i(TAG, "Video preview input configured: ${_state.value.videoConfig.effectiveInputMode}, size=$size")
+    }
+
     private fun createPreviewSession(
         forceWithoutVendorSessionParameters: Boolean = false,
         openGeneration: Long = cameraOpenGeneration
@@ -4137,6 +4235,12 @@ class Camera2Controller(private val context: Context) {
             return
         }
         val device = cameraDevice ?: return
+        try {
+            configureVideoPreviewSurface()
+        } catch (error: Exception) {
+            handlePreviewSessionFailure("configure video input", openGeneration, error)
+            return
+        }
         val surface = previewSurface
         val captureMode = _state.value.captureMode
         // Camera opened before the GL preview existed: configure the photo session now with a
@@ -4160,16 +4264,16 @@ class Camera2Controller(private val context: Context) {
             return
         }
         val reader = imageReader
-        val stabilizationReader = ensureStabilizationImageReader()
-        val useEnhancedStabilization = shouldUseVideoEnhancedStabilization()
-        val videoSurface = if (
-            captureMode == CaptureMode.VIDEO &&
-            _state.value.videoRecordingState.shouldAttachCameraInput() &&
-            !useEnhancedStabilization
-        ) {
-            videoRecorder.cameraInputSurface
+        val stabilizationInput = if (shouldUseAlgorithmicStabilization()) {
+            previewYuvReader
         } else {
             null
+        }
+        val useEnhancedStabilization = shouldUseVideoEnhancedStabilization()
+        // Keep the recorder surface configured while paused; only repeating targets change.
+        val videoSurface = videoRecorder.cameraInputSurface.takeIf {
+            captureMode == CaptureMode.VIDEO && _state.value.videoRecordingState.isRecording &&
+                _state.value.videoConfig.effectiveInputMode == VideoInputMode.OES
         }
         val sessionGeneration = ++previewSessionGeneration
         pendingVendorSessionParameterRestart = false
@@ -4184,7 +4288,7 @@ class Camera2Controller(private val context: Context) {
         PLog.i(
             TAG,
             "Creating repeating request: " +
-                "template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
+                "outputs=${if (captureMode == CaptureMode.VIDEO && videoSurface == null) 1 else 2}, input=${if (previewYuvReader != null) "YUV_420_888" else "OES"}, template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
                 "captureMode=$captureMode, enhancedStabilization=$useEnhancedStabilization"
         )
         var vendorSessionParametersApplied = false
@@ -4193,8 +4297,8 @@ class Camera2Controller(private val context: Context) {
         val buildPreviewRequest = { target: Surface ->
             device.createCaptureRequest(templateType).apply {
                 addTarget(target)
-                stabilizationReader?.surface?.let(::addTarget)
-                videoSurface?.let(::addTarget)
+                videoSurface?.takeIf { _state.value.videoRecordingState.shouldAttachCameraInput() }
+                    ?.let(::addTarget)
                 if (zslRing != null) applyZslStream(this, true)
 
                 // 应用所有相机参数（曝光、白平衡、闪光灯、变焦）
@@ -4204,9 +4308,16 @@ class Camera2Controller(private val context: Context) {
 
         try {
             previewRequestBuilder = surface?.let(buildPreviewRequest)
+            PLog.i(
+                TAG,
+                "Preview stabilization request: generation=$sessionGeneration, mode=$captureMode, " +
+                    "algorithmic=${stabilizationInput != null}, " +
+                    "videoRequested=${previewRequestBuilder?.get(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE)}, " +
+                    "opticalRequested=${previewRequestBuilder?.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)}, " +
+                    "advertisedOpticalModes=${availableOpticalStabilizationModes.contentToString()}"
+            )
 
             val surfaces = mutableListOf(surface)
-            stabilizationReader?.surface?.let(surfaces::add)
             videoSurface?.let(surfaces::add)
             if (captureMode == CaptureMode.PHOTO) {
                 val captureReader = reader ?: return
@@ -4218,19 +4329,14 @@ class Camera2Controller(private val context: Context) {
                 PLog.i(
                     TAG,
                     "Creating video session: operatingMode=0x${sessionOperatingMode.toString(16)}, " +
-                        "oppoSuperStabilization=$oppoSuperStabilizationEnabled, " +
+                        "oppoSuperStabilization=${isOppoSuperStabilizationActive()}, " +
                         "lensFacing=${if (isCurrentCameraFrontFacing()) "front" else "rear"}"
                 )
                 val sessionConfig = SessionConfiguration(
                     sessionOperatingMode,
                     buildList {
                         add(createOutputConfiguration(surface))
-                        stabilizationReader?.surface?.let { eisSurface ->
-                            add(createOutputConfiguration(eisSurface))
-                        }
-                        videoSurface?.let { encoderSurface ->
-                            add(createOutputConfiguration(encoderSurface))
-                        }
+                        videoSurface?.let { add(createOutputConfiguration(it)) }
                     },
                     Executor { handler.post(it) },
                     object : CameraCaptureSession.StateCallback() {
@@ -4244,8 +4350,7 @@ class Camera2Controller(private val context: Context) {
                                 safeCloseCaptureSession(session, "stale video preview session")
                                 return
                             }
-                            closeUnusedStabilizationImageReader(stabilizationReader)
-                            onSessionConfigured(session, openGeneration, sessionGeneration)
+                            onSessionConfigured(session, openGeneration, sessionGeneration, stabilizationInput)
                         }
 
                         override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -4291,9 +4396,6 @@ class Camera2Controller(private val context: Context) {
             val previewOutput = createOutputConfiguration(surface)
             val outputConfigs = buildList {
                 add(previewOutput)
-                stabilizationReader?.surface?.let { eisSurface ->
-                    add(createOutputConfiguration(eisSurface))
-                }
                 reader?.surface?.let { captureSurface ->
                     add(createOutputConfiguration(captureSurface))
                 }
@@ -4314,7 +4416,6 @@ class Camera2Controller(private val context: Context) {
                             safeCloseCaptureSession(session, "stale preview session")
                             return
                         }
-                        closeUnusedStabilizationImageReader(stabilizationReader)
                         if (deferPreview) {
                             val pending = deferredPreview
                             if (pending == null) {
@@ -4326,7 +4427,7 @@ class Camera2Controller(private val context: Context) {
                             finalizeDeferredPreview()
                             return
                         }
-                        onSessionConfigured(session, openGeneration, sessionGeneration)
+                        onSessionConfigured(session, openGeneration, sessionGeneration, stabilizationInput)
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -4425,45 +4526,63 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun ensureStabilizationImageReader(): StabilizationImageReader? {
-        val handler = cameraHandler ?: return null
-        val state = _state.value
-        if (!shouldUseAlgorithmicStabilization()) return null
-        val size = when (state.captureMode) {
-            CaptureMode.PHOTO -> state.currentPreviewSize
-            CaptureMode.VIDEO -> state.videoCapabilities
-                .enhancedStabilizationInputSizesByResolution[state.videoConfig.resolution]
-                ?: return null
+    private fun submitCurrentStabilizationResult(
+        session: CameraCaptureSession,
+        request: CaptureRequest,
+        result: TotalCaptureResult,
+    ) {
+        // Old sessions can finish requests after their replacement's onConfigured callback.
+        // Check the configured input as well as mutable UI state: selecting EIS can precede
+        // camera-thread reconfiguration, while the current session still runs OIS requests.
+        if (session !== captureSession || activeStabilizationInput == null ||
+            !shouldUseAlgorithmicStabilization()
+        ) {
+            return
         }
-        if (size.width <= 0 || size.height <= 0) return null
-        stabilizationImageReader?.let { existing ->
-            if (existing.width == size.width && existing.height == size.height) {
-                return existing
-            }
-            closeStabilizationImageReader()
+        val physicalCameraId = activeOutputPhysicalCameraId
+            ?: result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val timestampNs = physicalCameraId?.let { result.physicalCameraResults[it] }
+            ?.get(CaptureResult.SENSOR_TIMESTAMP)
+            ?: result.get(CaptureResult.SENSOR_TIMESTAMP)
+            ?: return
+        if (timestampNs <= 0L) return
+        if (stabilizationInputFirstTimestampNs == 0L) {
+            stabilizationInputFirstTimestampNs = timestampNs
+            PLog.i(
+                TAG,
+                "EIS+ current request confirmed: generation=$previewSessionGeneration, " +
+                    "firstTimestamp=$timestampNs, frame=${result.frameNumber}, " +
+                    "videoRequested=${request.get(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE)}, " +
+                    "opticalRequested=${request.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE)}",
+            )
         }
-        return StabilizationImageReader(
-            size.width,
-            size.height,
-            RealtimeStabilizationCoordinator.STABILIZATION_IMAGE_READER_MAX_IMAGES,
-        ).also { reader ->
-            reader.setOnImageAvailableListener(handler) { source ->
-                while (true) {
-                    val image = try {
-                        source.acquireNextImage()
-                    } catch (error: IllegalStateException) {
-                        PLog.e(TAG, "Cannot acquire MGC YUV image", error)
-                        null
-                    } ?: break
-                    logStabilizationInputStats(image)
-                    realtimeStabilizationCoordinator.submitStabilizationImage(image)
-                }
-            }
-            stabilizationImageReader = reader
-            stabilizationInputStatsFirstTimestampNs = 0L
-            stabilizationInputStatsFrames = 0
-            PLog.i(TAG, "MGC YUV input configured: ${size.width}x${size.height}")
+        if (timestampNs < stabilizationInputFirstTimestampNs) return
+        realtimeStabilizationCoordinator.submitCaptureResult(
+            result = result,
+            request = request,
+            outputPhysicalCameraId = activeOutputPhysicalCameraId,
+            captureRequestGeneration = previewSessionGeneration,
+        )
+    }
+
+    private fun submitCurrentStabilizationImage(image: StabilizationImageReader.AcquiredImage) {
+        val firstTimestampNs = stabilizationInputFirstTimestampNs
+        if (!shouldUseAlgorithmicStabilization() || image.owner !== activeStabilizationInput ||
+            firstTimestampNs == 0L || image.timestampNs < firstTimestampNs
+        ) {
+            // The photo reader is shared across sessions and can still contain old OIS frames.
+            image.close()
+            return
         }
+        logStabilizationInputStats(image)
+        realtimeStabilizationCoordinator.submitStabilizationImage(image)
+    }
+
+    private fun clearStabilizationInput() {
+        val input = activeStabilizationInput
+        activeStabilizationInput = null
+        stabilizationInputFirstTimestampNs = 0L
+        input?.let(realtimeStabilizationCoordinator::discardStabilizationImages)
     }
 
     private fun logStabilizationInputStats(image: StabilizationImageReader.AcquiredImage) {
@@ -4596,20 +4715,6 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun closeUnusedStabilizationImageReader(activeReader: StabilizationImageReader?) {
-        if (activeReader != null) return
-        closeStabilizationImageReader()
-    }
-
-    private fun closeStabilizationImageReader() {
-        val reader = stabilizationImageReader ?: return
-        stabilizationImageReader = null
-        // Stop acquisition first, then release queued frames. Renderer leases retain both
-        // their source image and its reader until the upload/sampling has finished.
-        reader.close()
-        realtimeStabilizationCoordinator.discardStabilizationImages(reader)
-    }
-
     private fun retryPreviewSessionWithoutVendorSessionParameters(
         reason: String,
         openGeneration: Long
@@ -4708,7 +4813,9 @@ class Camera2Controller(private val context: Context) {
             null
         }
 
-        val shouldApplyStandardSessionParameters =
+        val shouldApplyQualitySessionParameters =
+            sessionKeys?.contains(CaptureRequest.NOISE_REDUCTION_MODE) == true
+        val shouldApplyStandardSessionParameters = shouldApplyQualitySessionParameters ||
             sessionKeys?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE) == true ||
                 sessionKeys?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE) == true
         val vendorSessionValues = if (includeVendorSessionParameters) {
@@ -4735,6 +4842,9 @@ class Camera2Controller(private val context: Context) {
             if (shouldApplyStandardSessionParameters) {
                 applyStabilizationSettings(builder, state)
             }
+            if (shouldApplyQualitySessionParameters && state.captureMode == CaptureMode.VIDEO) {
+                applyEdgeSettings(builder, state)
+            }
             if (vendorSessionValues.isNotEmpty()) {
                 applyVendorCaptureSettings(
                     builder = builder,
@@ -4749,6 +4859,9 @@ class Camera2Controller(private val context: Context) {
                 keys = customVendorSessionKeys,
                 target = "session"
             )
+            if (shouldApplyQualitySessionParameters) {
+                applyNoiseReductionSettings(builder, state, isCapture = false)
+            }
             sessionConfig.setSessionParameters(builder.build())
             PLog.d(
                 TAG,
@@ -4902,8 +5015,9 @@ class Camera2Controller(private val context: Context) {
 
     private fun onSessionConfigured(
         session: CameraCaptureSession,
-        openGeneration: Long = cameraOpenGeneration,
-        sessionGeneration: Long = previewSessionGeneration
+        openGeneration: Long,
+        sessionGeneration: Long,
+        stabilizationInput: StabilizationImageReader? = null,
     ) {
         if (openGeneration != cameraOpenGeneration || sessionGeneration != previewSessionGeneration) {
             PLog.w(TAG, "Ignoring stale configured session")
@@ -4911,6 +5025,8 @@ class Camera2Controller(private val context: Context) {
             return
         }
         captureSession = session
+        activeStabilizationInput = stabilizationInput
+        stabilizationInputFirstTimestampNs = 0L
         syncZslStream("session configured")
         _state.update { it.copy(previewFirstFrameTimestampNs = null) }
 
@@ -4928,8 +5044,7 @@ class Camera2Controller(private val context: Context) {
                 scheduleEnhancedStabilizationInputWatchdog(sessionGeneration)
             }
             if (_state.value.captureMode == CaptureMode.VIDEO &&
-                _state.value.videoRecordingState.shouldAttachCameraInput() &&
-                videoRecorder.cameraInputSurface != null
+                _state.value.videoRecordingState.shouldAttachCameraInput()
             ) {
                 if (videoRecorder.onCameraInputStarted()) {
                     startVideoRecordingTicker()
@@ -5099,7 +5214,10 @@ class Camera2Controller(private val context: Context) {
 
         if (!isRawCapture) {
             // 6. 图像质量设置（锐化、降噪）
-            applyImageQualitySettings(builder, currentState)
+            applyEdgeSettings(builder, currentState)
+            if (isCapture) {
+                applyNoiseReductionSettings(builder, currentState, isCapture = true)
+            }
 
         }
 
@@ -5129,6 +5247,10 @@ class Camera2Controller(private val context: Context) {
         }
         applyVendorCaptureSettings(builder, isCapture)
         applyCustomVendorCaptureRequestKeys(builder, isCapture)
+        if (!isCapture) {
+            // Preview NR is a pipeline constraint, including custom request keys and RAW preview.
+            applyNoiseReductionSettings(builder, currentState, isCapture = false)
+        }
         if (isCapture) {
             PLog.i(
                 TAG,
@@ -5743,10 +5865,10 @@ class Camera2Controller(private val context: Context) {
         val characteristics = getActiveOpenCameraCharacteristics() ?: return
         val availableRanges =
             characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return
-        
+
         // 寻找完全匹配的固定帧率区间，例如 [60, 60]
         val exactRange = availableRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
-        
+
         val resolvedRange = if (exactRange != null) {
             exactRange
         } else {
@@ -6158,34 +6280,39 @@ class Camera2Controller(private val context: Context) {
         isCapture: Boolean = false,
     ) {
         try {
+            val enhancedSelected = when (state.captureMode) {
+                CaptureMode.VIDEO -> state.videoConfig.stabilizationMode == VideoStabilizationMode.ENHANCED
+                CaptureMode.PHOTO -> state.photoPreviewStabilizationEnabled && !isCapture
+            }
+            if (enhancedSelected) {
+                // Some HALs advertise only OIS OFF while their preview template defaults to ON.
+                // Both photo and video EIS+ must explicitly disable HAL stabilization, based on
+                // request-key support rather than whether OIS ON is advertised.
+                if (isCaptureRequestKeyAvailable(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE.name)) {
+                    builder.set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                    )
+                }
+                if (isCaptureRequestKeyAvailable(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE.name)) {
+                    builder.set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                    )
+                }
+                applyOisDataMode(builder, realtimeStabilizationCoordinator.shouldRequestOisSamples)
+                return
+            }
             if (state.captureMode == CaptureMode.VIDEO) {
                 val mode = state.videoConfig.stabilizationMode
-                val enhancedSelected = mode == VideoStabilizationMode.ENHANCED
-                val requestedVideoMode = if (enhancedSelected) {
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF.takeIf {
-                        availableVideoStabilizationModes.contains(it)
-                    }
-                } else {
-                    resolveVideoStabilizationRequestMode(mode)
-                }
+                val requestedVideoMode = resolveVideoStabilizationRequestMode(mode)
                 requestedVideoMode?.let { videoStabilizationMode ->
                     builder.set(
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                         videoStabilizationMode
                     )
                 }
-                if (enhancedSelected && isCaptureRequestKeyAvailable(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE.name
-                    )
-                ) {
-                    // Never enable OIS proactively for EIS+. Some HALs default TEMPLATE_PREVIEW
-                    // to OIS ON or ignore OFF; the coordinator fuses telemetry only for that
-                    // forced-ON case and disables EIS+ if no correction stream is available.
-                    builder.set(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
-                    )
-                } else if (availableOpticalStabilizationModes.contains(
+                if (availableOpticalStabilizationModes.contains(
                         CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                     )
                 ) {
@@ -6198,37 +6325,17 @@ class Camera2Controller(private val context: Context) {
                         }
                     )
                 }
-                applyOisDataMode(
-                    builder,
-                    enhancedSelected &&
-                        realtimeStabilizationCoordinator.shouldRequestOisSamples,
-                )
+                applyOisDataMode(builder, false)
                 return
             }
 
-            val enhancedPhotoPreview = state.photoPreviewStabilizationEnabled && !isCapture
-            // 部分 HAL 的预览模板默认开启厂商 EIS，EIS+ 预览需与视频分支一致显式关闭。
-            if (enhancedPhotoPreview &&
-                availableVideoStabilizationModes.contains(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
-            ) {
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
-            }
             if (availableOpticalStabilizationModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
                 builder.set(
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    if (enhancedPhotoPreview) {
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                    } else {
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    }
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                 )
             }
-            applyOisDataMode(builder, enhancedPhotoPreview)
+            applyOisDataMode(builder, false)
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to apply stabilization settings", e)
         }
@@ -6282,18 +6389,17 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * 应用图像质量设置（锐化、降噪）
+     * 应用锐化设置。
      *
      * 照片与视频使用各自的参数，视频预览和录制保持一致。
      *
      * @param builder 需要配置的 Builder
      * @param currentState 当前拍摄模式及多帧配置
      */
-    private fun applyImageQualitySettings(builder: CaptureRequest.Builder, currentState: CameraState) {
+    private fun applyEdgeSettings(builder: CaptureRequest.Builder, currentState: CameraState) {
         try {
             val isVideo = currentState.captureMode == CaptureMode.VIDEO
             val selectedEdgeLevel = if (isVideo) videoEdgeLevel else edgeLevel
-            val selectedNrLevel = if (isVideo) videoNrLevel else nrLevel
             val isBurst = !isVideo && currentState.requiresMultiFrameCaptureSequence
             val effectiveEdgeLevel = if (isBurst && selectedEdgeLevel == 2) 1 else selectedEdgeLevel
             val edgeMode = when (effectiveEdgeLevel) {
@@ -6313,12 +6419,30 @@ class Camera2Controller(private val context: Context) {
             } else if (availableEdgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
                 builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
             }
-            val effectiveNrLevel = if (
-                isBurst && selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY
-            ) {
-                NoiseReductionLevel.FAST
-            } else {
-                selectedNrLevel
+        } catch (e: Exception) {
+            PLog.e(TAG, "Failed to apply edge settings", e)
+        }
+    }
+
+    /**
+     * 预览（含视频录制的重复请求）将高质量降噪限制为快速；实际拍照保留拍摄降噪策略。
+     * OFF、MINIMAL 和 ZERO_SHUTTER_LAG 保留各自语义，不能按枚举数值比较质量等级。
+     */
+    private fun applyNoiseReductionSettings(
+        builder: CaptureRequest.Builder,
+        currentState: CameraState,
+        isCapture: Boolean
+    ) {
+        try {
+            val isVideo = currentState.captureMode == CaptureMode.VIDEO
+            val selectedNrLevel = if (isVideo) {
+                currentState.videoConfig.effectiveInputMode.resolveNoiseReduction(videoNrLevel)
+            } else nrLevel
+            val isBurst = !isVideo && currentState.requiresMultiFrameCaptureSequence
+            val effectiveNrLevel = when {
+                !isCapture && selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY -> NoiseReductionLevel.FAST
+                isBurst && selectedNrLevel == NoiseReductionLevel.HIGH_QUALITY -> NoiseReductionLevel.FAST
+                else -> selectedNrLevel
             }
             val noiseReductionMode = when (effectiveNrLevel) {
                 NoiseReductionLevel.OFF -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
@@ -6343,9 +6467,11 @@ class Camera2Controller(private val context: Context) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, noiseReductionMode)
             } else if (availableNoiseReductionModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            } else if (!isCapture || (isVideo && currentState.videoConfig.effectiveInputMode == VideoInputMode.YUV)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
             }
         } catch (e: Exception) {
-            PLog.e(TAG, "Failed to apply image quality settings", e)
+            PLog.e(TAG, "Failed to apply noise reduction settings", e)
         }
     }
 
@@ -6454,28 +6580,6 @@ class Camera2Controller(private val context: Context) {
         val normalizedLevel = NoiseReductionLevel.normalize(level)
         nrLevel = normalizedLevel
         _state.update { s -> s.copy(nrLevel = normalizedLevel) }
-    }
-
-    fun setVideoImageQualitySettings(nrLevel: Int, edgeLevel: Int) {
-        val handler = cameraHandler
-        if (handler != null && Looper.myLooper() != handler.looper) {
-            handler.post { setVideoImageQualitySettings(nrLevel, edgeLevel) }
-            return
-        }
-
-        val normalizedNrLevel = NoiseReductionLevel.normalize(nrLevel)
-        if (videoNrLevel == normalizedNrLevel && videoEdgeLevel == edgeLevel) return
-        videoNrLevel = normalizedNrLevel
-        videoEdgeLevel = edgeLevel
-        PLog.d(TAG, "Video image quality settings: nr=$videoNrLevel, edge=$videoEdgeLevel")
-
-        val currentState = _state.value
-        if (currentState.captureMode == CaptureMode.VIDEO) {
-            previewRequestBuilder?.let { builder ->
-                applyImageQualitySettings(builder, currentState)
-                updatePreview()
-            }
-        }
     }
 
     fun setVendorCaptureSettingsByLens(settingsByLens: VendorCaptureSettingsByLens) {
@@ -7127,13 +7231,13 @@ class Camera2Controller(private val context: Context) {
                 highlightPointSmoothedX.toDouble() - lastSentHighlightPointX,
                 highlightPointSmoothedY.toDouble() - lastSentHighlightPointY
             )
-            
+
             // 只有位移超过 8% (0.08) 或者这是初始化后的第一帧，才更新测光区域并触发预览
             // 这样可以避免微小的坐标抖动导致 AE 系统频繁重算测光
             if (dist > 0.08 || lastSentHighlightPointX < 0) {
                 lastSentHighlightPointX = highlightPointSmoothedX
                 lastSentHighlightPointY = highlightPointSmoothedY
-                
+
                 applyMeteringRegions()
                 updatePreview()
             }
@@ -9104,19 +9208,14 @@ class Camera2Controller(private val context: Context) {
         _state.update { current ->
             current.copy(
                 captureMode = mode,
-                videoConfig = if (mode == CaptureMode.VIDEO) {
-                    current.videoConfig
-                } else {
-                    current.videoConfig.copy(logProfile = VideoLogProfile.OFF)
-                },
+                videoConfig = if (mode == CaptureMode.VIDEO) current.videoConfig
+                    else current.videoConfig.copy(logProfile = VideoLogProfile.OFF),
                 countdownValue = 0,
-                isCapturingLivePhoto = false
-            ).let { state ->
+                isCapturingLivePhoto = false,
+            ).let { next ->
                 if (mode == CaptureMode.VIDEO) {
-                    state.copy(shutterSpeed = coerceManualShutterSpeed(state, state.shutterSpeed))
-                } else {
-                    state
-                }
+                    next.copy(shutterSpeed = coerceManualShutterSpeed(next, next.shutterSpeed))
+                } else next
             }
         }
         if (mode == CaptureMode.VIDEO) {
@@ -9145,11 +9244,7 @@ class Camera2Controller(private val context: Context) {
 
     fun setVideoResolution(resolution: VideoResolutionPreset) {
         val currentConfig = _state.value.videoConfig
-        _state.update { s -> s.copy(
-            videoConfig = currentConfig.copy(
-                resolution = resolution,
-            )
-        ) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(resolution = resolution)) }
         refreshVideoCapabilities()
         // a rate this size does not have (120 at 1080p, say) fell back: say so
         if (_state.value.videoConfig.fps != currentConfig.fps) {
@@ -9158,12 +9253,7 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setVideoFps(fps: VideoFpsPreset) {
-        val currentConfig = _state.value.videoConfig
-        _state.update { s -> s.copy(
-            videoConfig = currentConfig.copy(
-                fps = fps,
-            )
-        ) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(fps = fps)) }
         refreshVideoCapabilities()
         previewRequestBuilder?.apply {
             applyBaseCameraSettings(this, isCapture = false)
@@ -9186,15 +9276,13 @@ class Camera2Controller(private val context: Context) {
                 resolutionBeforeOpenGate ?: currentConfig.resolution
             else -> currentConfig.resolution
         }
-        _state.update { s -> s.copy(
-            videoConfig = currentConfig.copy(aspectRatio = aspectRatio, resolution = resolution)
-        ) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(aspectRatio = aspectRatio, resolution = resolution)) }
         refreshVideoCapabilities()
     }
 
     fun setVideoLogLutMode(mode: VideoLogLutMode) {
         if (_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isProcessing) return
-        _state.update { s -> s.copy(videoConfig = _state.value.videoConfig.copy(logLutMode = mode)) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(logLutMode = mode)) }
     }
 
     fun setVideoLogProfile(logProfile: VideoLogProfile) {
@@ -9204,7 +9292,7 @@ class Camera2Controller(private val context: Context) {
         } else {
             VideoLogProfile.OFF
         }
-        _state.update { s -> s.copy(videoConfig = _state.value.videoConfig.copy(logProfile = resolvedProfile)) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(logProfile = resolvedProfile)) }
         refreshVideoCapabilities()
         val appliedProfile = _state.value.videoConfig.logProfile
         if (previousProfile != appliedProfile || logProfile != appliedProfile) {
@@ -9221,108 +9309,104 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    fun setVideoStabilizationMode(mode: VideoStabilizationMode) {
-        val previousConfig = _state.value.videoConfig
-        if (mode == VideoStabilizationMode.ENHANCED &&
-            isEnhancedStabilizationUnavailableForCurrentCamera()
-        ) {
-            PLog.w(
-                TAG,
-                "Ignoring EIS+ selection because it was already verified unavailable for " +
-                    currentStabilizationCameraId()
-            )
+    fun setVideoPipelineSettings(settings: VideoPipelineSettings) {
+        val handler = cameraHandler
+        if (handler != null && Looper.myLooper() != handler.looper) {
+            handler.post { setVideoPipelineSettings(settings) }
             return
         }
-        when {
-            mode == VideoStabilizationMode.ENHANCED &&
-                previousConfig.stabilizationMode != VideoStabilizationMode.ENHANCED -> {
-                previousVideoStabilizationMode = previousConfig.stabilizationMode
-            }
-
-            mode != VideoStabilizationMode.ENHANCED -> {
-                previousVideoStabilizationMode = mode
-            }
-        }
-        _state.update { s -> s.copy(
-            videoConfig = previousConfig.copy(
-                stabilizationMode = mode,
-            )
-        ) }
-        refreshVideoCapabilities()
-        val resolvedConfig = _state.value.videoConfig
-        if (
-            mode == VideoStabilizationMode.ENHANCED &&
-            resolvedConfig.stabilizationMode != VideoStabilizationMode.ENHANCED
-        ) {
-            PLog.e(
-                TAG,
-                "EIS+ rejected for ${resolvedConfig.resolution.displayName}@" +
-                    "${resolvedConfig.fps.fps}: camera does not expose a matching YUV input"
-            )
-        }
-        val outputGeometryChanged = previousConfig.resolution != resolvedConfig.resolution ||
-            previousConfig.fps != resolvedConfig.fps
-        // Sony's mode changes only with the camera closed: the caller reopens it.
-        if (sonyRouteChanges(previousConfig, resolvedConfig)) return
-        if (_state.value.captureMode == CaptureMode.VIDEO &&
-            !_state.value.videoRecordingState.isRecording &&
-            previousConfig.stabilizationMode != resolvedConfig.stabilizationMode &&
-            !outputGeometryChanged
-        ) {
-            createPreviewSession()
-            return
-        }
-        previewRequestBuilder?.apply {
-            applyBaseCameraSettings(this, isCapture = false)
-            updatePreview()
-        }
+        applyVideoPipelineSettings(settings)
     }
 
-    fun setOppoSuperStabilizationEnabled(enabled: Boolean) {
-        val resolvedEnabled = enabled && DeviceUtil.isOppo
-        if (oppoSuperStabilizationEnabled == resolvedEnabled) return
-        oppoSuperStabilizationEnabled = resolvedEnabled
-        PLog.i(TAG, "OPPO super stabilization enabled=$resolvedEnabled")
-        if (_state.value.captureMode == CaptureMode.VIDEO &&
-            !_state.value.videoRecordingState.isRecording &&
-            cameraDevice != null && previewSurface != null
-        ) {
-            createPreviewSession(openGeneration = cameraOpenGeneration)
+    /**
+     * Applies a stabilization mode at once, so the caller can read the resolved configuration and reopen the
+     * camera when Sony's route or the output size changed. The saved settings arrive later and change nothing.
+     */
+    fun setVideoStabilizationMode(mode: VideoStabilizationMode) = applyVideoPipelineSettings(
+        VideoPipelineSettings(
+            _state.value.videoConfig.inputMode, mode, videoNrLevel, videoEdgeLevel, oppoSuperStabilizationEnabled,
+        )
+    )
+
+    private fun applyVideoPipelineSettings(settings: VideoPipelineSettings) {
+        val state = _state.value
+        if (state.videoRecordingState.isRecording || state.videoRecordingState.isProcessing) return
+        val previousConfig = state.videoConfig
+        val mode = if (settings.stabilizationMode == VideoStabilizationMode.ENHANCED &&
+            isEnhancedStabilizationUnavailableForCurrentCamera()
+        ) previousConfig.stabilizationMode else settings.stabilizationMode
+        val nextConfig = previousConfig.copy(inputMode = settings.inputMode, stabilizationMode = mode)
+        val qualityChanged = videoNrLevel != settings.noiseReduction || videoEdgeLevel != settings.edge
+        val vendorChanged = oppoSuperStabilizationEnabled != (settings.oppoSuperStabilization && DeviceUtil.isOppo)
+        if (mode != settings.stabilizationMode) {
+            notifyEnhancedStabilizationUnavailable(EnhancedStabilizationFallback.Video(mode))
+        }
+        if (nextConfig == previousConfig && !qualityChanged && !vendorChanged) return
+        if (mode == VideoStabilizationMode.ENHANCED && previousConfig.stabilizationMode != mode) {
+            previousVideoStabilizationMode = previousConfig.stabilizationMode
+        } else if (mode != VideoStabilizationMode.ENHANCED) {
+            previousVideoStabilizationMode = mode
+        }
+        videoNrLevel = NoiseReductionLevel.normalize(settings.noiseReduction)
+        videoEdgeLevel = settings.edge
+        oppoSuperStabilizationEnabled = settings.oppoSuperStabilization && DeviceUtil.isOppo
+        _state.update {
+            it.copy(videoConfig = it.videoConfig.copy(inputMode = settings.inputMode, stabilizationMode = mode))
+        }
+        refreshVideoCapabilities()
+        val resolvedConfig = _state.value.videoConfig
+        PLog.i(TAG, "Video pipeline: selected=${settings.inputMode}, input=${resolvedConfig.effectiveInputMode}, " +
+            "stabilization=${resolvedConfig.stabilizationMode}, nr=${resolvedConfig.effectiveInputMode.resolveNoiseReduction(videoNrLevel)}, " +
+            "oppoSuperStabilization=${isOppoSuperStabilizationActive()}")
+        if (state.captureMode != CaptureMode.VIDEO) return
+        // Sony's mode changes only with the camera closed: the caller reopens it.
+        if (sonyRouteChanges(previousConfig, resolvedConfig)) return
+        val outputGeometryChanged = previousConfig.resolution != resolvedConfig.resolution ||
+            previousConfig.fps != resolvedConfig.fps
+        val sessionChanged = previousConfig.effectiveInputMode != resolvedConfig.effectiveInputMode ||
+            previousConfig.stabilizationMode != resolvedConfig.stabilizationMode || vendorChanged
+        if (sessionChanged && !outputGeometryChanged && cameraDevice != null && previewSurface != null) {
+            createPreviewSession()
+        } else {
+            previewRequestBuilder?.let {
+                applyBaseCameraSettings(it, isCapture = false)
+                updatePreview()
+            }
         }
     }
 
     fun setVideoBitrate(bitrate: VideoBitratePreset) {
-        _state.update { s -> s.copy(videoConfig = _state.value.videoConfig.copy(bitrate = bitrate)) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(bitrate = bitrate)) }
         refreshVideoCapabilities()
     }
 
     fun setVideoCodec(codec: com.hinnka.mycamera.video.VideoCodec) {
-        _state.update { s -> s.copy(videoConfig = _state.value.videoConfig.copy(codec = codec)) }
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(codec = codec)) }
         refreshVideoCapabilities()
     }
 
     fun setVideoAudioInputId(audioInputId: String) {
         val normalizedAudioInputId = audioInputId.ifBlank { VIDEO_AUDIO_INPUT_AUTO }
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(audioInputId = normalizedAudioInputId)
-        ) }
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(audioInputId = normalizedAudioInputId))
+        }
         videoRecorder.setPreferredAudioInputId(normalizedAudioInputId)
     }
 
     fun setVideoEnhancedStabilizationStrength(strength: Float) {
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(
                 enhancedStabilizationStrength = normalizeStabilizationStrength(strength)
-            )
-        ) }
+            ))
+        }
     }
 
     fun setVideoEnhancedStabilizationLookahead(lookahead: Int) {
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(
                 enhancedStabilizationLookahead = normalizeStabilizationLookahead(lookahead)
-            )
-        ) }
+            ))
+        }
     }
 
     fun setExternalLensStabilizationConfig(config: ExternalLensStabilizationConfig) {
@@ -9418,20 +9502,20 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setVideoRecordingPath(recordingPath: VideoRecordingPath, recordingTreeUri: String? = null) {
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(
                 recordingPath = recordingPath,
                 recordingTreeUri = recordingTreeUri?.takeIf { it.isNotBlank() }
-            )
-        ) }
+            ))
+        }
     }
 
     fun setVideoTorchEnabled(enabled: Boolean) {
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(
-                torchEnabled = enabled && _state.value.videoCapabilities.supportsTorch
-            )
-        ) }
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(
+                torchEnabled = enabled && current.videoCapabilities.supportsTorch
+            ))
+        }
         previewRequestBuilder?.apply {
             applyBaseCameraSettings(this, isCapture = false)
             updatePreview()
@@ -9440,16 +9524,16 @@ class Camera2Controller(private val context: Context) {
 
     fun setVideoLensLockEnabled(enabled: Boolean) {
         if (_state.value.videoConfig.lensLockEnabled == enabled) return
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(lensLockEnabled = enabled)
-        ) }
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(lensLockEnabled = enabled))
+        }
     }
 
     fun setVideoWhiteBalanceLockEnabled(enabled: Boolean) {
         if (_state.value.videoConfig.whiteBalanceLockEnabled == enabled) return
-        _state.update { s -> s.copy(
-            videoConfig = _state.value.videoConfig.copy(whiteBalanceLockEnabled = enabled)
-        ) }
+        _state.update { current ->
+            current.copy(videoConfig = current.videoConfig.copy(whiteBalanceLockEnabled = enabled))
+        }
         previewRequestBuilder?.apply {
             applyWhiteBalanceSettings(this, _state.value, isCapture = false)
             updatePreview()
@@ -9521,6 +9605,9 @@ class Camera2Controller(private val context: Context) {
                 _state.value.videoConfig.resolution
             ]
         } ?: _state.value.currentPreviewSize
+        if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.YUV) {
+            check(cameraInputSize == _state.value.currentPreviewSize) { "Recording must use the configured shared YUV input" }
+        }
         val outputSize = _state.value.videoConfig.resolveOutputSize(
             _state.value.videoCapabilities.openGatePortraitAspectRatio,
             cameraInputSize
@@ -9566,6 +9653,7 @@ class Camera2Controller(private val context: Context) {
                 ?: cachedSensorOrientation,
             orientationHintDegrees = resolveDedicatedVideoOrientationHintDegrees(orientationOffsetDegrees),
             flipEncodedFrame = shouldFlipEncodedFrame,
+            inputMode = _state.value.videoConfig.effectiveInputMode,
             enhancedStabilization = useEnhancedStabilization,
             enhancedStabilizationStrength =
                 _state.value.videoConfig.enhancedStabilizationStrength,
@@ -9609,7 +9697,6 @@ class Camera2Controller(private val context: Context) {
     }
 
     // ==================== 960 fps slow motion (lilac, through the Sony bridge companion app) ====================
-
     private var slowMotion: SlowMotionRecorder? = null
     private var slowMotionSpec: SlowMotionSpec? = null
     private var slowMotionReader: ImageReader? = null
@@ -10131,9 +10218,12 @@ class Camera2Controller(private val context: Context) {
         context.registerReceiver(receiver, android.content.IntentFilter("io.github.lilaccamera.SLOWMO"), Context.RECEIVER_EXPORTED)
         slowMotionDebugReceiver = receiver
     }
+    private fun isOppoSuperStabilizationActive(): Boolean =
+        oppoSuperStabilizationEnabled && DeviceUtil.isOppo &&
+            _state.value.videoConfig.effectiveInputMode.allowsOppoSuperStabilization()
 
     private fun resolveVideoSessionOperatingMode(): Int {
-        if (!oppoSuperStabilizationEnabled || !DeviceUtil.isOppo) {
+        if (!isOppoSuperStabilizationActive()) {
             return SessionConfiguration.SESSION_REGULAR
         }
         return if (isCurrentCameraFrontFacing()) {
@@ -10195,10 +10285,10 @@ class Camera2Controller(private val context: Context) {
 
     fun pauseVideoRecording() {
         if (!_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isPaused) return
+        if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES && !sonyRecording &&
+            !updateOesVideoRepeatingTarget(false)
+        ) return
         videoRecorder.pauseRecording()
-        if (videoRecorder.usesDedicatedCameraInput && !sonyRecording) {
-            updateDedicatedVideoRepeatingTarget(includeVideoSurface = false)
-        }
         videoRecordingPauseStartElapsedMs = SystemClock.elapsedRealtime()
         _state.update { s -> s.copy(
             videoRecordingState = _state.value.videoRecordingState.copy(isPaused = true)
@@ -10207,12 +10297,9 @@ class Camera2Controller(private val context: Context) {
 
     fun resumeVideoRecording() {
         if (!_state.value.videoRecordingState.isRecording || !_state.value.videoRecordingState.isPaused) return
-        if (videoRecorder.usesDedicatedCameraInput && !sonyRecording &&
-            !updateDedicatedVideoRepeatingTarget(includeVideoSurface = true)
-        ) {
-            PLog.e(TAG, "Cannot resume dedicated video input because the recording surface is unavailable")
-            return
-        }
+        if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES && !sonyRecording &&
+            !updateOesVideoRepeatingTarget(true)
+        ) return
         videoRecorder.resumeRecording()
         videoRecordingPausedMs += SystemClock.elapsedRealtime() - videoRecordingPauseStartElapsedMs
         _state.update { s -> s.copy(
@@ -10238,16 +10325,15 @@ class Camera2Controller(private val context: Context) {
             videoRecordingState = _state.value.videoRecordingState.copy(
                 isRecording = false,
                 isPaused = false,
-                isProcessing = videoRecorder.usesDedicatedCameraInput
+                isProcessing = videoRecorder.isRecording()
             )
         ) }
-        if (videoRecorder.usesDedicatedCameraInput && !_state.value.videoRecordingState.isPaused) {
-            updateDedicatedVideoRepeatingTarget(includeVideoSurface = false)
-        } else {
-            previewRequestBuilder?.apply {
-                applyWhiteBalanceSettings(this, _state.value, isCapture = false)
-                updatePreview()
-            }
+        previewRequestBuilder?.apply {
+            applyWhiteBalanceSettings(this, _state.value, isCapture = false)
+            updatePreview()
+        }
+        if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES) {
+            updateOesVideoRepeatingTarget(false)
         }
         videoRecorder.stopRecording()
         if (pendingVendorSessionParameterRestart && cameraDevice != null && previewSurface != null) {
@@ -10256,46 +10342,23 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun updateDedicatedVideoRepeatingTarget(includeVideoSurface: Boolean): Boolean {
+    private fun updateOesVideoRepeatingTarget(includeVideoSurface: Boolean): Boolean {
         val device = cameraDevice ?: return false
         val session = captureSession ?: return false
         val previewTarget = previewSurface ?: return false
-        val encoderTarget = videoRecorder.cameraInputSurface
-        if (includeVideoSurface && encoderTarget == null) return false
-
+        val videoTarget = videoRecorder.cameraInputSurface
+        if (includeVideoSurface && videoTarget == null) return false
         return try {
-            val useEnhancedStabilization = shouldUseVideoEnhancedStabilization()
-            val templateType = if (useEnhancedStabilization) {
-                CameraDevice.TEMPLATE_PREVIEW
-            } else {
-                CameraDevice.TEMPLATE_RECORD
-            }
-            PLog.i(
-                TAG,
-                "Updating dedicated video repeating request: " +
-                    "template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
-                    "enhancedStabilization=$useEnhancedStabilization, " +
-                    "includeVideoSurface=$includeVideoSurface"
-            )
-            val builder = device.createCaptureRequest(templateType).apply {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(previewTarget)
-                stabilizationImageReader?.surface
-                    ?.takeIf { useEnhancedStabilization }
-                    ?.let(::addTarget)
-                encoderTarget
-                    ?.takeIf { includeVideoSurface && !useEnhancedStabilization }
-                    ?.let(::addTarget)
+                if (includeVideoSurface) videoTarget?.let(::addTarget)
                 applyBaseCameraSettings(this, isCapture = false)
             }
-            previewRequestBuilder = builder
             session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+            previewRequestBuilder = builder
             true
-        } catch (e: Exception) {
-            PLog.e(
-                TAG,
-                "Failed to ${if (includeVideoSurface) "attach" else "detach"} dedicated video target",
-                e
-            )
+        } catch (error: Exception) {
+            PLog.e(TAG, "Failed to update OES recording target", error)
             false
         }
     }
@@ -11904,6 +11967,7 @@ class Camera2Controller(private val context: Context) {
         // A delayed close callback from the old session must not clear its replacement.
         if (session == null || captureSession !== session) return
         onPreviewStreamActive?.invoke(false)
+        clearStabilizationInput()
         captureSession = null
         _enginePreviewSource.value = null
         previewRequestBuilder = null

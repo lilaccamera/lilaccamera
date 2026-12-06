@@ -59,6 +59,8 @@ import com.hinnka.mycamera.video.VideoLogProfile
 import com.hinnka.mycamera.video.VideoRecordingPath
 import com.hinnka.mycamera.video.VideoResolutionPreset
 import com.hinnka.mycamera.video.VideoStabilizationMode
+import com.hinnka.mycamera.video.VideoInputMode
+import com.hinnka.mycamera.video.VideoPipelineSettings
 import kotlin.properties.ReadOnlyProperty
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
@@ -207,8 +209,6 @@ class UserPreferences internal constructor(
     var ultraHdrGainMapEnabled by bool("auto_enable_hdr_for_hdr_capture", false)
     var phantomMode by bool("phantom_mode", false)
     var widgetTheme by enum("widget_theme", WidgetTheme.FOLLOW_SYSTEM)
-    var openAIBaseUrl by nullableString("openai_base_url")
-    var openAIModel by nullableString("openai_model")
     var referencePhotoUrl by nullableString("reference_photo_url")
     var rawSpectralFilmStock by nullableString("raw_spectral_film_stock")
     var rawSpectralFilmPrint by nullableString("raw_spectral_film_print")
@@ -256,7 +256,6 @@ class UserPreferences internal constructor(
     var phantomPipPreview by bool("phantom_pip_preview", false)
     var mirrorFrontCamera by bool("mirror_front_camera", true)
     var saveLocation by bool("save_location", false)
-    var useBuiltInAiService by bool("use_built_in_ai_service", false)
     var phantomSaveAsNew by bool("phantom_save_as_new", false)
     // Off in this fork: the creator's AI mode sends photos to upstream's server by default.
     var showLutCreator by bool("show_lut_creator", false)
@@ -283,6 +282,7 @@ class UserPreferences internal constructor(
     var viewerShootingInfo by bool("viewer_shooting_info", false)
     // Frame step and Save frame pills on a paused video; off keeps the picture clear.
     var viewerFrameTools by bool("viewer_frame_tools", false)
+    var showAestheticScores by bool("show_aesthetic_scores", false)
     var enableLogicalMultiCameraDiscovery by bool("enable_logical_multi_camera_discovery", false)  // 是否自动探测逻辑多摄物理镜头绑定
 
     // ---------------------------------------------------------------------------------------
@@ -422,6 +422,12 @@ class UserPreferences internal constructor(
     var cameraOrientationOffsets: Map<String, Int> by stored({ p ->
         parseCameraOrientationOffsets(p[K.CAMERA_ORIENTATION_OFFSETS])
     }) { p, v -> p[K.CAMERA_ORIENTATION_OFFSETS] = serializeCameraOrientationOffsets(v.filterValues { it != 0 }) }
+    /** 常用滤镜的拍照次数；使用独立 key，旧的预览选用次数不参与统计。
+     * null 表示尚未从收藏或内置滤镜初始化。 */
+    var frequentLutUsage: Map<String, Long>? by json(
+        "frequent_lut_capture_usage", ::parseFrequentLutUsage, ::serializeFrequentLutUsage
+    )
+
     /** 滤镜排序（ID 列表）。 */
     var filterOrder: List<String> by stored({ p -> p[K.FILTER_ORDER]?.split(",")?.filter { it.isNotEmpty() } ?: emptyList() }) { p, v ->
         p[K.FILTER_ORDER] = v.joinToString(",")
@@ -463,6 +469,9 @@ class UserPreferences internal constructor(
         val requested = if (hasCurrentMaxPreferences) p[K.USE_RAW_MAX] ?: false else storedUseRaw && legacyMultiFrameEnabled
         requested || storedUseRaw
     }) { p, v -> p[K.USE_RAW_MAX] = v }
+    /** 实际是否走 YUV 多帧：JPGmax 已启用，且不是 RAW、多重曝光。 */
+    val effectiveUseJpgMax: Boolean
+        get() = useJpgMax && !useRaw && !useMultipleExposure
     /** 使用 RAW 格式拍摄。读取结果综合 [useRawMax]/[useJpgMax]；写入只记录 RAW 开关本身。 */
     var useRaw: Boolean
         get() = when {
@@ -612,6 +621,18 @@ class UserPreferences internal constructor(
         p[K.VIDEO_STABILIZATION_MODE] = v.name
         p.remove(K.VIDEO_ENHANCED_STABILIZATION_ENABLED)
     }
+    var videoInputMode by enum("video_input_mode", VideoInputMode.OES)
+    val effectiveVideoInputMode: VideoInputMode
+        get() = videoInputMode.withStabilization(videoStabilizationMode)
+    val effectiveVideoNrLevel: Int
+        get() = effectiveVideoInputMode.resolveNoiseReduction(videoNrLevel)
+    val effectiveOppoSuperStabilizationEnabled: Boolean
+        get() = effectiveVideoInputMode.allowsOppoSuperStabilization() && oppoSuperStabilizationEnabled
+    val videoPipelineSettings: VideoPipelineSettings
+        get() = VideoPipelineSettings(
+            videoInputMode, videoStabilizationMode, videoNrLevel, videoEdgeLevel,
+            oppoSuperStabilizationEnabled,
+        )
     var videoEnhancedStabilizationStrength: Float by stored({ p ->
         normalizeStabilizationStrength(p[K.VIDEO_ENHANCED_STABILIZATION_STRENGTH] ?: DEFAULT_VIDEO_STABILIZATION_STRENGTH)
     }) { p, v -> p[K.VIDEO_ENHANCED_STABILIZATION_STRENGTH] = normalizeStabilizationStrength(v) }
@@ -647,14 +668,6 @@ class UserPreferences internal constructor(
         p[K.PHANTOM_PIP_CROP_TOP] = v.top
         p[K.PHANTOM_PIP_CROP_RIGHT] = v.right
         p[K.PHANTOM_PIP_CROP_BOTTOM] = v.bottom
-    }
-    /** 加密存储；写入空白值删除。 */
-    var openAIApiKey: String? by stored({ p ->
-        p[ENCRYPTED_OPEN_AI_API_KEY_PREFERENCE]?.let { encrypted ->
-            runCatching { openAiApiKeyCipher.decrypt(encrypted) }.getOrNull()
-        }
-    }) { p, v ->
-        p.put(ENCRYPTED_OPEN_AI_API_KEY_PREFERENCE, v?.takeIf { it.isNotBlank() }?.let(openAiApiKeyCipher::encrypt))
     }
     /** 自定义焦段/倍率，正数为 35mm 等效焦段，负数为精确倍率。 */
     var customFocalLengths: List<Float> by stored({ p ->
@@ -755,8 +768,6 @@ class UserPreferences internal constructor(
         }
     }
 }
-
-internal val openAiApiKeyCipher = OpenAiApiKeyCipher()
 
 // ------------------------------------------------------------------------------------------------
 // 字段委托

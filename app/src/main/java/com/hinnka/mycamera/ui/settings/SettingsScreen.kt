@@ -157,9 +157,9 @@ import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.gallery.PhotoSavePath
 import com.hinnka.mycamera.gallery.HeicExportEncoder
 import com.hinnka.mycamera.gallery.Jpeg444ExportEncoder
-import com.hinnka.mycamera.lut.creator.OpenAIApiClient
 import com.hinnka.mycamera.ml.DepthModelDownloadState
 import com.hinnka.mycamera.ml.DepthModelManager
+import com.hinnka.mycamera.ml.HfModelSource
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
@@ -235,7 +235,6 @@ internal enum class SettingsPage {
     PROFESSIONAL_MODE,
     INTERFACE,
     CONTENT_MANAGEMENT,
-    AI_SERVICE,
     SYSTEM_CONTROL,
     DATA_MAINTENANCE,
     HELP_ABOUT
@@ -256,7 +255,7 @@ internal enum class SettingsGroup(
     LENS(R.string.settings_tab_lens, R.string.settings_section_focus_lens, Color(0xFFB442FF), listOf(SettingsPage.FOCUS_LENS)),
     SETUP(R.string.settings_tab_setup, R.string.settings_tab_setup, Color(0xFFB28E02), listOf(
         SettingsPage.INTERFACE, SettingsPage.SYSTEM_CONTROL, SettingsPage.CONTENT_MANAGEMENT,
-        SettingsPage.AI_SERVICE, SettingsPage.DATA_MAINTENANCE, SettingsPage.HELP_ABOUT,
+        SettingsPage.DATA_MAINTENANCE, SettingsPage.HELP_ABOUT,
     ));
 
     val icon: ImageVector
@@ -529,11 +528,6 @@ fun SettingsScreen(
     val videoLutId by preferenceValue { it.videoLutId }
     var videoLensLockEnabled by rememberPreference(UserPreferences::videoLensLockEnabled)
     var videoWhiteBalanceLockEnabled by rememberPreference(UserPreferences::videoWhiteBalanceLockEnabled)
-    val openAIApiKey by preferenceValue { it.openAIApiKey }
-    val openAIUrl by preferenceValue { it.openAIBaseUrl }
-    val openAIModel by preferenceValue { it.openAIModel }
-    val availableOpenAIModels by viewModel.availableOpenAIModels.collectAsState()
-    val isFetchingAIModels by viewModel.isFetchingAIModels.collectAsState()
     var phantomSaveAsNew by rememberPreference(UserPreferences::phantomSaveAsNew)
     var showLutCreator by rememberPreference(UserPreferences::showLutCreator)
     val phantomFrameId by preferenceValue { it.phantomFrameId }
@@ -716,11 +710,6 @@ fun SettingsScreen(
     val isDepthModelInstalled = DepthModelManager.isInstalled(context)
     var showDepthModelDownloadDialog by remember { mutableStateOf(false) }
     var pendingDefaultVirtualAperture by remember { mutableStateOf<Float?>(null) }
-    val depthModelImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { DepthModelManager.importModel(context, it) }
-    }
 
     LaunchedEffect(depthModelState, pendingDefaultVirtualAperture) {
         val pendingAperture = pendingDefaultVirtualAperture
@@ -931,8 +920,6 @@ fun SettingsScreen(
 
     // 日志查看器弹窗状态
     var showLogViewerDialog by remember { mutableStateOf(false) }
-    var showCustomAIModelDialog by remember { mutableStateOf(false) }
-    var customAIModelValue by remember { mutableStateOf("") }
     var showGhostPermissionDialog by remember { mutableStateOf(false) }
     var isGhostPermissionFlowActive by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
@@ -1016,10 +1003,12 @@ fun SettingsScreen(
     }
 
     if (showDepthModelDownloadDialog) {
+        var depthModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
         DepthModelDownloadDialog(
             state = depthModelState,
-            onDownload = { DepthModelManager.download(context) },
-            onImport = { depthModelImportLauncher.launch(arrayOf("*/*")) },
+            source = depthModelSource,
+            onSourceChange = { depthModelSource = it },
+            onDownload = { DepthModelManager.download(context, depthModelSource) },
             onDismiss = {
                 showDepthModelDownloadDialog = false
                 pendingDefaultVirtualAperture = null
@@ -2647,59 +2636,14 @@ fun SettingsScreen(
                             description = stringResource(R.string.settings_preset_management_description),
                             onClick = onPresetManagementClick
                         )
-                    }
-                }
 
-                SettingsPage.AI_SERVICE -> {
-                    // AI 服务设置
-                    SettingsSection(
-                        title = stringResource(R.string.ai_service)
-                    ) {
+                        SettingsRowDivider()
+
                         SwitchSettingItem(
                             title = stringResource(R.string.settings_show_lut_creator),
                             description = stringResource(R.string.settings_show_lut_creator_description),
                             checked = showLutCreator,
                             onCheckedChange = { showLutCreator = it }
-                        )
-
-                        SettingsRowDivider()
-
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_openai_api_key),
-                            description = stringResource(R.string.settings_openai_api_key_desc),
-                            value = openAIApiKey ?: "",
-                            onValueChange = { preferencesRepository.updateAsync { this.openAIApiKey = it } },
-                            isSecret = true,
-                        )
-
-                        SettingsRowDivider()
-
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_openai_base_url),
-                            description = stringResource(R.string.settings_openai_base_url_desc),
-                            value = openAIUrl ?: OpenAIApiClient.DEFAULT_API_URL,
-                            onValueChange = { preferencesRepository.updateAsync { this.openAIBaseUrl = it } }
-                        )
-
-                        SettingsRowDivider()
-
-                        val customModelLabel = stringResource(R.string.settings_ai_model_custom)
-                        DropdownSettingItem(
-                            title = stringResource(R.string.settings_ai_model),
-                            description = stringResource(R.string.settings_ai_model_desc),
-                            value = openAIModel ?: OpenAIApiClient.DEFAULT_MODEL,
-                            options = availableOpenAIModels + customModelLabel,
-                            isLoading = isFetchingAIModels,
-                            enabled = !openAIApiKey.isNullOrBlank(),
-                            onExpanded = { viewModel.fetchAvailableAIModels() },
-                            onOptionSelected = {
-                                if (it == customModelLabel) {
-                                    customAIModelValue = openAIModel ?: ""
-                                    showCustomAIModelDialog = true
-                                } else {
-                                    preferencesRepository.updateAsync { this.openAIModel = it }
-                                }
-                            }
                         )
                     }
                 }
@@ -2972,51 +2916,6 @@ fun SettingsScreen(
         )
     }
 
-    if (showCustomAIModelDialog) {
-        AlertDialog(
-            onDismissRequest = { showCustomAIModelDialog = false },
-            title = { Text(text = stringResource(R.string.settings_ai_model_custom_dialog_title)) },
-            text = {
-                Column {
-                    Text(
-                        text = stringResource(R.string.settings_ai_model_custom_dialog_desc),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.7f)
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    androidx.compose.material3.OutlinedTextField(
-                        value = customAIModelValue,
-                        onValueChange = { customAIModelValue = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = AccentColor,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
-                        )
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (customAIModelValue.isNotBlank()) {
-                            preferencesRepository.updateAsync { this.openAIModel = customAIModelValue.trim() }
-                        }
-                        showCustomAIModelDialog = false
-                    }
-                ) {
-                    Text(stringResource(R.string.confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCustomAIModelDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            }
-        )
-    }
 
     if (showAddIszLensDialog) {
         AddIszLensDialog(

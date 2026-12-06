@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.ui.camera
 
+import com.hinnka.mycamera.lut.SharedEisRgbFrameChannel
+import com.hinnka.mycamera.camera.PreviewYuvFrameChannel
 import android.graphics.SurfaceTexture
 import android.util.Size
 import androidx.compose.foundation.background
@@ -95,6 +97,8 @@ fun CameraPreviewGL(
     isAutoFocus: Boolean = true,
     focusPeakingEnabled: Boolean = true,
     stabilizationCoordinator: RealtimeStabilizationCoordinator? = null,
+    previewYuvChannel: PreviewYuvFrameChannel? = null,
+    sharedEisRgbFrames: SharedEisRgbFrameChannel? = null,
     stabilizationInputSize: Size = previewSize,
     photoPreviewStabilizationEnabled: Boolean = false,
     videoPreviewStabilizationEnabled: Boolean = false,
@@ -284,6 +288,8 @@ fun CameraPreviewGL(
                             stabilizationInputSize.height,
                         )
                         glSurfaceView.setStabilizationCoordinator(stabilizationCoordinator)
+                        glSurfaceView.setPreviewYuvChannel(previewYuvChannel)
+                        glSurfaceView.setSharedEisRgbFrames(sharedEisRgbFrames)
                         val previewStabilizationUseCase = when {
                             captureMode == CaptureMode.VIDEO &&
                                 videoPreviewStabilizationEnabled -> StabilizationUseCase.VIDEO
@@ -361,7 +367,9 @@ fun CameraPreviewGL(
                             )
                         })
                         glSurfaceView.setMeteringMode(meteringMode)
-                        glSurfaceView.setLivePhotoRecorder(livePhotoRecorder)
+                        glSurfaceView.setLivePhotoRecorder(
+                            livePhotoRecorder.takeIf { captureMode == CaptureMode.PHOTO }
+                        )
                         glSurfaceView.setVideoLogProfile(videoLogProfile)
                         glSurfaceView.setAutoFocus(isAutoFocus)
                         glSurfaceView.setFocusPeakingEnabled(focusPeakingEnabled)

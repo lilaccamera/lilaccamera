@@ -248,12 +248,7 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
             row(g, s, R.string.settings_filter_management)
             row(g, s, R.string.settings_frame_management)
             row(g, s, R.string.settings_preset_management)
-        }
-        R.string.ai_service.let { s ->
             row(g, s, R.string.settings_show_lut_creator)
-            row(g, s, R.string.settings_openai_api_key)
-            row(g, s, R.string.settings_openai_base_url)
-            row(g, s, R.string.settings_ai_model)
         }
         R.string.settings_group_backup.let { s ->
             row(g, s, R.string.settings_backup_settings)

@@ -27,3 +27,5 @@ __pycache__
 /scripts/nafnet_denoise_tflite/out
 /scripts/scunet_denoise_tflite/out
 /site
+/scripts/colorfm_tflite/out
+/scripts/ffdnet_denoise_tflite/out

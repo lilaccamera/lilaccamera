@@ -173,6 +173,9 @@ object GalleryManager {
         ExifInterface.TAG_GPS_PROCESSING_METHOD,
     )
     private const val BOKEH_FILE = "bokeh.jpg"
+    private const val DEPTH_CACHE_FILE = "depthmap.phdp"
+    /** 8-bit depth PNG of versions before the float cache; never read any more. */
+    private const val LEGACY_DEPTH_CACHE_FILE = "depthmap.png"
     private const val DETAIL_HDR_FILE = "detail_hdr.jpg"
     private const val MULTIPLE_EXPOSURE_DIR = "multiple_exposure_sessions"
     private const val MULTIPLE_EXPOSURE_PREVIEW_FILE = "preview.jpg"
@@ -572,6 +575,31 @@ object GalleryManager {
     /** The files in an app photo's folder (empty for a system photo), for the info panel. */
     fun savedPhotoFiles(context: Context, photoId: String): List<File> =
         getPhotoDir(context, photoId, false).listFiles()?.filter { it.isFile }.orEmpty()
+    /** A photo's AI color match LUT (.plut), see [com.hinnka.mycamera.lut.PhotoColorMatch]. */
+    fun getAiColorMatchFile(context: Context, photoId: String, version: Long): File =
+        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.plut")
+
+    /**
+     * Id of the [com.hinnka.mycamera.lut.ColorMatchReferenceStore] record a photo's AI color match
+     * was made from, stored next to its LUT.
+     */
+    fun getAiColorMatchReferenceFile(context: Context, photoId: String, version: Long): File =
+        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.ref")
+
+    /** Deletes the photo's AI color match LUTs (and their reference records) except [keepVersions]. */
+    fun deleteAiColorMatchFiles(context: Context, photoId: String, keepVersions: Set<Long>) {
+        getPhotoDir(context, photoId).listFiles()?.forEach { file ->
+            if (!file.name.startsWith(AI_COLOR_MATCH_FILE_PREFIX)) return@forEach
+            val version = file.name.removePrefix(AI_COLOR_MATCH_FILE_PREFIX)
+                .substringBeforeLast('.')
+                .toLongOrNull()
+            if (version != null && version !in keepVersions) {
+                if (!file.delete()) PLog.w(TAG, "Cannot delete AI color match file: ${file.absolutePath}")
+            }
+        }
+    }
+
+    private const val AI_COLOR_MATCH_FILE_PREFIX = "ai_color_match_"
 
     private fun getPhotoDir(context: Context, photoId: String, create: Boolean = false): File {
         val dir = File(getPhotosBaseDir(context), photoId)
@@ -701,12 +729,24 @@ object GalleryManager {
         return File(getPhotoDir(context, photoId), AI_DENOISE_FILE)
     }
 
-    fun getDepthFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), "depthmap.png")
+    fun getFloatDepthFile(context: Context, photoId: String): File {
+        return File(getPhotoDir(context, photoId), DEPTH_CACHE_FILE)
     }
 
-    fun getFloatDepthFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), "depthmap.phdp")
+    /**
+     * Removes every photo's former 8-bit depth cache and each float depth cache for which
+     * [isStale] holds. Returns the number of removed files.
+     */
+    fun removeDepthCaches(context: Context, isStale: (File) -> Boolean): Int {
+        var removed = 0
+        getPhotosBaseDir(context).listFiles()?.forEach { photoDir ->
+            if (!photoDir.isDirectory) return@forEach
+            val legacy = File(photoDir, LEGACY_DEPTH_CACHE_FILE)
+            if (legacy.exists() && legacy.delete()) removed++
+            val cache = File(photoDir, DEPTH_CACHE_FILE)
+            if (cache.exists() && isStale(cache) && cache.delete()) removed++
+        }
+        return removed
     }
 
     fun getThumbnailFile(context: Context, photoId: String): File {

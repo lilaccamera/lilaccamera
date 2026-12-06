@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.viewmodel
 
+import com.hinnka.mycamera.lut.ColorMatchReferenceStore
+import com.hinnka.mycamera.lut.PhotoColorMatch
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -22,6 +24,7 @@ import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.gallery.ProcessingPhoto
 import com.hinnka.mycamera.gallery.MediaData
+import com.hinnka.mycamera.gallery.AestheticScoreRepository
 import com.hinnka.mycamera.gallery.MediaMetadata
 import com.hinnka.mycamera.gallery.PhotoStacks
 import com.hinnka.mycamera.R
@@ -32,6 +35,7 @@ import com.hinnka.mycamera.hdr.HdrGainmapStrength
 import com.hinnka.mycamera.hdr.UnifiedGainmapProducer
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.lut.LutConfig
+import com.hinnka.mycamera.lut.sortLutsByUserOrder
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.PhotoTransformation
 import com.hinnka.mycamera.lut.VideoExportOption
@@ -52,6 +56,7 @@ import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.processor.PortraitBlurMetadata
 import android.os.SystemClock
 import com.hinnka.mycamera.ml.RelativeDepthMap
+import com.hinnka.mycamera.ml.DepthModelManager
 import com.hinnka.mycamera.ml.RelativeDepthMapFile
 import com.hinnka.mycamera.ml.SubjectMask
 import com.hinnka.mycamera.processor.BokehStage
@@ -127,6 +132,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         const val EDIT_CHAIN_EDGE = 2048
         /** How long the editor waits after the last touch before starting heavy work (a blur, a develop). */
         const val EDITOR_IDLE_MS = 1000L
+        /** Long edge the content and reference are decoded at before the 256 x 256 resize. */
+        private const val AI_COLOR_MATCH_MAX_EDGE = 2048
+
         private const val TAG = "GalleryViewModel"
         private const val FULL_QUALITY_PREVIEW_MAX_EDGE = 4096
         private const val HDR_DETAIL_MAX_BITMAP_BYTES = 80L * 1024L * 1024L
@@ -516,6 +524,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _editAiDenoiseEnabled = MutableStateFlow(false)
     val editAiDenoiseEnabled = _editAiDenoiseEnabled.asStateFlow()
 
+    /** Whether the photo being edited has a saved AI denoised base. */
+    private var aiDenoiseApplied = false
+
     private val _isAiDenoising = MutableStateFlow(false)
     val isAiDenoising = _isAiDenoising.asStateFlow()
 
@@ -527,13 +538,20 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _isBokehProcessing = MutableStateFlow(false)
     val isBokehProcessing = _isBokehProcessing.asStateFlow()
 
+    fun requireEditPurchase(): Boolean {
+        if (isPurchased.value) return true
+        showPaymentDialog = true
+        return false
+    }
+
     fun setComputationalAperture(value: Float?) {
+        if (value != null && value > 0f && !requireEditPurchase()) return
         editComputationalAperture.value = value
         updateBokehPhoto()
     }
 
     fun setBokehStyle(value: BokehStyle) {
-        if (editBokehStyle.value == value) return
+        if (editBokehStyle.value == value || !requireEditPurchase()) return
         editBokehStyle.value = value
         updateBokehPhoto()
     }
@@ -635,7 +653,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         blurMapsJob = viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val depth = GalleryManager.getFloatDepthFile(context, photo.id).takeIf { it.exists() }?.let { file ->
-                runCatching { RelativeDepthMapFile.read(file) }.getOrNull()
+                runCatching { RelativeDepthMapFile.read(file, DepthModelManager.OFFICIAL_MODEL_ID) }.getOrNull()
             }
             val bitmap = GalleryManager.loadOriginalBitmap(context, photo.id, 1600) ?: return@launch
             val mask = try {
@@ -1121,15 +1139,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** Puts the switch back to whether a denoised base is saved (after a cancel or failure). */
+    fun revertAiDenoiseEnabled() {
+        _editAiDenoiseEnabled.value = aiDenoiseApplied
+    }
+
     fun applyAiDenoise(photo: MediaData, onComplete: (Boolean) -> Unit) {
         if (_isAiDenoising.value) return
+        if (!requireEditPurchase()) {
+            revertAiDenoiseEnabled()
+            return
+        }
         _isAiDenoising.value = true
         _aiDenoiseProgress.value = 0f
 
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             try {
-                val bitmap = GalleryManager.loadOriginalBitmap(context, photo.id) ?: GalleryManager.loadBitmap(context, photo.uri)
+                // Color noise is reduced before AI denoise (FFDNet keeps large color blotches);
+                // luma noise reduction, if any, runs on the AI output (see buildPhotonDenoiseBase).
+                val inputMetadata = GalleryManager.loadMetadata(context, photo.id)
+                    ?: currentMediaMetadata ?: photo.metadata ?: MediaMetadata()
+                val bitmap = contentRepository.photoProcessor.renderAiDenoiseInput(
+                    context, photo.id, inputMetadata, editChromaNoiseReduction.value
+                ) { GalleryManager.loadBitmap(context, photo.uri) }
                 if (bitmap == null) {
                     _isAiDenoising.value = false
                     withContext(Dispatchers.Main) { onComplete(false) }
@@ -1175,6 +1208,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     _latestPhoto.value = _latestPhoto.value?.copy(metadata = updatedMetadata)
                 }
                 
+                buildPhotonDenoiseBase(context, photo.id, updatedMetadata)
                 photoRefreshKeys[photo.id] = System.currentTimeMillis()
                 invalidatePreviewCache(photo.id)
                 
@@ -1196,6 +1230,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 )
 
                 _isAiDenoising.value = false
+                aiDenoiseApplied = true
                 withContext(Dispatchers.Main) {
                     // The blur now starts from the denoised photo, with the settings being edited.
                     updateBokehPhoto()
@@ -1228,6 +1263,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 // The blur starts again from the original photo, with the settings being edited.
                 withContext(Dispatchers.Main) { updateBokehPhoto() }
 
+                if (!isRawInGallery(photo.id)) buildPhotonDenoiseBase(context, photo.id, updatedMetadata)
                 GalleryManager.deleteDetailHdrFile(context, photo.id)
                 if (updatedMetadata.manualHdrEffectEnabled) {
                     GalleryManager.queueDetailHdrCacheBuild(
@@ -1248,6 +1284,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 invalidatePreviewCache(photo.id)
                 photoRefreshKeys[photo.id] = System.currentTimeMillis()
                 _isAiDenoising.value = false
+                aiDenoiseApplied = false
                 withContext(Dispatchers.Main) { onComplete(true) }
             } catch (e: Exception) {
                 PLog.e(TAG, "Failed to reset AI denoise", e)
@@ -1255,14 +1292,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main) { onComplete(false) }
             }
         }
-    }
-
-    fun hasDepthInfo(photo: MediaData?): Boolean {
-        if (photo == null) return false
-        if (selectedTab == GalleryTab.SYSTEM) return false
-        val context = getApplication<Application>()
-        return GalleryManager.getFloatDepthFile(context, photo.id).exists() ||
-            GalleryManager.getDepthFile(context, photo.id).exists()
     }
 
     // 最新照片（用于相机界面显示入口）
@@ -1356,12 +1385,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             contentRepository.availableLuts.combine(
                 userPreferencesRepository.userPreferences.map { it.filterOrder }
             ) { luts, order ->
-                if (order.isEmpty()) {
-                    luts
-                } else {
-                    val orderMap = order.withIndex().associate { it.value to it.index }
-                    luts.sortedBy { orderMap[it.id] ?: Int.MAX_VALUE }
-                }
+                sortLutsByUserOrder(luts, order)
             }.collect { sortedLuts ->
                 availableLuts = sortedLuts
             }
@@ -1573,6 +1597,22 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun getPreparedPhotoThumbnailRefreshKey(photoId: String): Long {
         return preparedPhotoThumbnailRefreshKeys[photoId] ?: 0L
     }
+
+    /** On-device aesthetic scores by [aestheticScoreKey], computed from the grid thumbnails. */
+    val aestheticScores: StateFlow<Map<String, Float>> = AestheticScoreRepository.observe(application)
+
+    fun aestheticScoreKey(photo: MediaData): String = AestheticScoreRepository.keyOf(photo)
+
+    /** Queues [photo] for background scoring; already-current scores are not recomputed. */
+    fun requestAestheticScore(photo: MediaData) {
+        AestheticScoreRepository.request(getApplication(), photo) { getGridThumbnailBitmap(photo) }
+    }
+
+    fun cancelAestheticScore(photo: MediaData) = AestheticScoreRepository.cancel(photo)
+
+    /** The current score of [photo], computed ahead of queued photos when needed; null on failure. */
+    suspend fun scoreAesthetic(photo: MediaData): Float? =
+        AestheticScoreRepository.score(getApplication(), photo) { getGridThumbnailBitmap(photo) }
 
     suspend fun getGridThumbnailBitmap(photo: MediaData): Bitmap? {
         val refreshKey = photoRefreshKeys[photo.id] ?: 0L
@@ -1971,7 +2011,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             editStraightenDegrees.value =
                 PostEditGeometry.normalizeStraightenDegrees(m.postStraightenDegrees)
             editMirrorHorizontal.value = m.postMirrorHorizontal
-            _editAiDenoiseEnabled.value = m.hasAiDenoisedBase
+            aiDenoiseApplied = m.hasAiDenoisedBase
+            _editAiDenoiseEnabled.value = aiDenoiseApplied
             restoreCropEditState(photo, m)
 
             // 加载 LUT 配置
@@ -1986,6 +2027,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             editRotationDegrees.value = 0
             editStraightenDegrees.value = 0f
             editMirrorHorizontal.value = false
+            aiDenoiseApplied = false
             _editAiDenoiseEnabled.value = false
             restoreCropEditState(photo, null)
         }
@@ -3274,6 +3316,78 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     /**
      * 设置 LUT
      */
+    private val _isAiColorMatching = MutableStateFlow(false)
+    val isAiColorMatching = _isAiColorMatching.asStateFlow()
+
+    /**
+     * Matches the photo's colors to the reference of [source] with
+     * [com.hinnka.mycamera.ml.AiColorMatcher] and selects the result as this photo's filter. A newly
+     * picked image is first saved as a [ColorMatchReferenceStore] record so it can be reused. The
+     * LUT belongs to the photo only ([PhotoColorMatch]); it is stored in the photo's directory,
+     * with the id of the reference record it was made from, not in the filter library.
+     */
+    fun applyAiColorMatch(photo: MediaData, source: ColorMatchReferenceStore.Source, onComplete: (Boolean) -> Unit) {
+        if (_isAiColorMatching.value || !requireEditPurchase()) return
+        _isAiColorMatching.value = true
+        viewModelScope.launch {
+            val lutId = withContext(Dispatchers.IO) {
+                val context = getApplication<Application>()
+                var content: Bitmap? = null
+                var reference: Bitmap? = null
+                try {
+                    content = GalleryManager.loadOriginalBitmap(context, photo.id, AI_COLOR_MATCH_MAX_EDGE)
+                        ?: GalleryManager.loadBitmap(context, photo.uri, AI_COLOR_MATCH_MAX_EDGE)
+                        ?: error("Failed to load photo ${photo.id}")
+                    val record = when (source) {
+                        is ColorMatchReferenceStore.Source.NewImage ->
+                            ColorMatchReferenceStore.add(context, source.uri)
+                                ?: error("Failed to save reference image")
+                        is ColorMatchReferenceStore.Source.Saved -> source.reference
+                    }
+                    reference = GalleryManager.loadBitmap(context, Uri.fromFile(record.file), AI_COLOR_MATCH_MAX_EDGE)
+                        ?: error("Failed to load reference image ${record.id}")
+                    val cube = com.hinnka.mycamera.ml.AiColorMatcher.createCube(context, content, reference, "AI color match")
+                    val version = System.currentTimeMillis()
+                    val file = GalleryManager.getAiColorMatchFile(context, photo.id, version)
+                    val converted = FileOutputStream(file).use { output ->
+                        com.hinnka.mycamera.lut.LutConverter.convertCubeToplut(cube.byteInputStream(), output)
+                    }
+                    check(converted) { "Failed to convert AI color match LUT" }
+                    GalleryManager.getAiColorMatchReferenceFile(context, photo.id, version).writeText(record.id)
+                    // Keep the match the saved metadata still refers to until the edit is saved.
+                    val savedVersion = PhotoColorMatch.parse(GalleryManager.loadMetadata(context, photo.id)?.lutId)
+                        ?.takeIf { it.photoId == photo.id }?.version
+                    GalleryManager.deleteAiColorMatchFiles(context, photo.id, setOfNotNull(version, savedVersion))
+                    PhotoColorMatch.lutId(photo.id, version)
+                } catch (e: Exception) {
+                    PLog.e(TAG, "AI color match failed", e)
+                    null
+                } finally {
+                    content?.recycle()
+                    reference?.recycle()
+                }
+            }
+            _isAiColorMatching.value = false
+            if (lutId != null) setEditLut(lutId)
+            onComplete(lutId != null)
+        }
+    }
+
+    /** Id of the reference record the AI color match [lutId] was made from, if known. */
+    suspend fun aiColorMatchReferenceId(lutId: String?): String? {
+        val ref = PhotoColorMatch.parse(lutId) ?: return null
+        return withContext(Dispatchers.IO) {
+            val file = GalleryManager.getAiColorMatchReferenceFile(getApplication(), ref.photoId, ref.version)
+            file.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    fun deleteColorMatchReference(id: String) {
+        viewModelScope.launch {
+            ColorMatchReferenceStore.delete(getApplication(), id)
+        }
+    }
+
     fun setEditLut(id: String?) {
         // The built-in "none" look is stored as no look.
         val lutId = CameraPreset.normalizeLutId(id)
@@ -3393,7 +3507,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val sourceIsRaw = getCurrentPhoto()?.let(::isRawMedia) == true
         copiedEditSettings = CopiedEditSettings(
             metadata = MediaMetadata(
-                lutId = editLutId.value,
+                lutId = PhotoColorMatch.transferable(editLutId.value),
                 colorRecipeParams = (editPhotoRecipeParams.value ?: editLutRecipeParams.value)
                     .deepCopy(),
                 sharpening = editSharpening.value.takeUnless { sourceIsRaw },
@@ -3428,7 +3542,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val sourceIsRaw = sourcePhoto?.let(::isRawMedia) == true
         val effectiveRecipe = editPhotoRecipeParams.value ?: editLutRecipeParams.value
         val lookPreset = base.copy(
-            lutId = CameraPreset.normalizeLutId(editLutId.value),
+            lutId = CameraPreset.normalizeLutId(PhotoColorMatch.transferable(editLutId.value)),
             colorRecipe = effectiveRecipe.withoutIndependentEffects(),
             effects = effectiveRecipe.toEffectParams(),
             frameId = editFrameId.value,
@@ -3568,7 +3682,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
                 copiedEditSettings = CopiedEditSettings(
                     metadata = MediaMetadata(
-                        lutId = metadata.lutId,
+                        lutId = PhotoColorMatch.transferable(metadata.lutId),
                         colorRecipeParams = effectiveRecipe?.deepCopy(),
                         sharpening = metadata.sharpening.takeUnless { sourceIsRaw },
                         noiseReduction = metadata.noiseReduction.takeUnless { sourceIsRaw },
@@ -3604,6 +3718,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun pasteCopiedEditSettingsToCurrentEdit(): Map<String, String>? {
         val copied = copiedEditSettings ?: return null
         val settings = copied.metadata
+        val canPasteBokeh = isPurchased.value
 
         editLutId.value = settings.lutId
         val recipe = snapshotEditRecipe(settings.colorRecipeParams, settings.lutId)
@@ -3620,12 +3735,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 editChromaNoiseReduction.value = DenoiseStrength.clamp(it)
             }
         }
-        editComputationalAperture.value = settings.computationalAperture
-        editBokehStyle.value = BokehStyle.fromPersistedName(
-            settings.computationalBokehStyle
-        )
-        editFocusPointX.value = settings.focusPointX
-        editFocusPointY.value = settings.focusPointY
+        if (canPasteBokeh) {
+            editComputationalAperture.value = settings.computationalAperture
+            editBokehStyle.value = BokehStyle.fromPersistedName(settings.computationalBokehStyle)
+            editFocusPointX.value = settings.focusPointX
+            editFocusPointY.value = settings.focusPointY
+        }
         editRotationDegrees.value =
             PostEditGeometry.normalizeRotation(settings.postRotationDegrees)
         editStraightenDegrees.value =
@@ -3653,7 +3768,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         } ?: run {
             editLutConfig = null
         }
-        updateBokehPhoto()
+        if (canPasteBokeh) updateBokehPhoto()
         return settings.customProperties.toMap()
     }
 
@@ -3684,6 +3799,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 设置减少杂色强度
      */
     fun setChromaNoiseReduction(value: Float) {
+        if (hasAppliedAiDenoise() && !requireEditPurchase()) return
         editChromaNoiseReduction.value = DenoiseStrength.clamp(value)
     }
 
@@ -4347,25 +4463,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 入口：只在编辑页降噪滑块松手时调用。RAW 照片的降噪在 RAW 开发中烘焙，不走这里。
      */
     fun refreshPhotonDenoiseBase(photo: MediaData) {
-        if (photo.isVideo || isRawInGallery(photo.id)) return
-        val noiseReduction = editNoiseReduction.value
-        val chromaNoiseReduction = editChromaNoiseReduction.value
+        if (photo.isVideo) return
+        val metadataNow = currentMediaMetadata ?: photo.metadata ?: MediaMetadata()
+        // RAW denoise is baked in RAW development, except on an AI denoised base (a bitmap).
+        if (isRawInGallery(photo.id) && !metadataNow.hasAiDenoisedBase) return
         photonDenoiseBaseJob?.cancel()
         // LAZY 启动保证 photonDenoiseBaseJob 已赋值，被新任务取消的旧任务不会清掉新任务的处理中状态
         val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val context = getApplication<Application>()
             try {
                 val metadata = currentMediaMetadata ?: photo.metadata ?: MediaMetadata()
-                val source = photonDenoiseSource(context, photo.id, metadata) ?: return@launch
-                val built = editorGpu.heavy {
-                    contentRepository.photoProcessor.updatePhotonDenoiseBase(
-                        context, photo.id, source, noiseReduction, chromaNoiseReduction,
-                        sensorIso = metadata.iso,
-                        onBuild = { _isPhotonDenoising.value = true },
-                    )
-                }
-                val strengths = noiseReduction to chromaNoiseReduction
-                val strengthsChanged = photonDenoiseEditStrengths.put(photo.id, strengths) != strengths
+                val (built, strengthsChanged) = buildPhotonDenoiseBase(
+                    context, photo.id, metadata, onBuild = { _isPhotonDenoising.value = true }
+                ) ?: return@launch
                 if (built || strengthsChanged) {
                     invalidatePreviewCache(photo.id)
                     photoRefreshKeys[photo.id] = System.currentTimeMillis()
@@ -4381,6 +4491,36 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         photonDenoiseBaseJob = job
         job.start()
     }
+
+    /**
+     * Builds the Photon denoise base of [photoId]'s current base image at the edit strengths and
+     * records those strengths for the edit preview. With an AI denoised base only luma noise
+     * reduction runs here: color noise was reduced before AI denoise. Returns (built, strengths
+     * changed), or null when there is no source.
+     */
+    private suspend fun buildPhotonDenoiseBase(
+        context: Context,
+        photoId: String,
+        metadata: MediaMetadata,
+        onBuild: () -> Unit = {},
+    ): Pair<Boolean, Boolean>? {
+        val noiseReduction = editNoiseReduction.value
+        val chromaNoiseReduction = editChromaNoiseReduction.value
+        val source = photonDenoiseSource(context, photoId, metadata) ?: return null
+        val built = editorGpu.heavy {
+            contentRepository.photoProcessor.updatePhotonDenoiseBase(
+                context, photoId, source, noiseReduction,
+                if (metadata.hasAiDenoisedBase) 0f else chromaNoiseReduction,
+                sensorIso = metadata.iso,
+                onBuild = onBuild,
+            )
+        }
+        val strengths = noiseReduction to chromaNoiseReduction
+        return built to (photonDenoiseEditStrengths.put(photoId, strengths) != strengths)
+    }
+
+    /** True when the photo being edited has an AI denoised base. */
+    fun hasAppliedAiDenoise(): Boolean = aiDenoiseApplied
 
     fun invalidatePreviewCache(photoId: String) {
         val snapshot = previewBitmapCache.snapshot()
@@ -4579,13 +4719,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
                 // 非 RAW 照片的降噪只来自降噪基底（编辑页滑块松手时生成，同 RAW 烘焙的降噪），预览只读取、
                 // 从不跑降噪；没有匹配的基底就不降噪。
-                val photonDenoiseBase = if (bitmap == null && !showOrigin && !isRawPhoto) {
+                val photonDenoiseBase = if (
+                    bitmap == null && !showOrigin && (!isRawPhoto || finalMetadata.hasAiDenoisedBase)
+                ) {
                     // 编辑中按最后一次松手（或进入编辑）时确认的强度读取，拖动中的滑块值不参与。
                     val strengths = if (useGlobalEdit) photonDenoiseEditStrengths[photo.id] else finalNR to finalCNR
                     val source = photonDenoiseSource(context, photo.id, finalMetadata)
                     if (strengths != null && source != null) {
+                        // AI 降噪底图的色噪已在 AI 之前处理，这里只做亮度降噪。
                         contentRepository.photoProcessor.loadPhotonDenoiseBase(
-                            context, photo.id, source, strengths.first, strengths.second,
+                            context, photo.id, source, strengths.first,
+                            if (finalMetadata.hasAiDenoisedBase) 0f else strengths.second,
                             sensorIso = finalMetadata.iso,
                             maxEdge = maxEdge,
                         )
@@ -5166,6 +5310,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         copyDetailProcessing: Boolean
     ): MediaMetadata {
         val settings = copied.metadata
+        val canPasteBokeh = isPurchased.value
         val (cropWidth, cropHeight) = PostEditGeometry.editedDimensions(
             current.width,
             current.height,
@@ -5209,10 +5354,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     current.chromaNoiseReduction
                 },
-            computationalAperture = settings.computationalAperture,
-            computationalBokehStyle = settings.computationalBokehStyle,
-            focusPointX = settings.focusPointX,
-            focusPointY = settings.focusPointY,
+            computationalAperture = if (canPasteBokeh) settings.computationalAperture else current.computationalAperture,
+            computationalBokehStyle = if (canPasteBokeh) settings.computationalBokehStyle else current.computationalBokehStyle,
+            focusPointX = if (canPasteBokeh) settings.focusPointX else current.focusPointX,
+            focusPointY = if (canPasteBokeh) settings.focusPointY else current.focusPointY,
             postCropRegion = cropRegion,
             postRotationDegrees =
                 PostEditGeometry.normalizeRotation(settings.postRotationDegrees),
@@ -5689,6 +5834,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        AestheticScoreRepository.cancelAll()
         contentRepository.lutManager.clearCache()
     }
 

@@ -86,7 +86,8 @@ import com.hinnka.mycamera.model.toEffectParams
 import com.hinnka.mycamera.ml.DepthModelDownloadState
 import com.hinnka.mycamera.ml.DepthModelManager
 import com.hinnka.mycamera.ml.AiDenoiseModelManager
-import com.hinnka.mycamera.ml.AiDenoiseModelState
+import com.hinnka.mycamera.ml.HfModelSource
+import com.hinnka.mycamera.ml.HfModelState
 import com.hinnka.mycamera.raw.SpectralFilmSelection
 import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.DngEmbeddedProfile
@@ -239,11 +240,6 @@ fun GalleryEditScreen(
     var showDepthModelDownloadDialog by remember { mutableStateOf(false) }
     // Depth was chosen while its model is missing: applied once the model is installed.
     var pendingDepth by remember { mutableStateOf(false) }
-    val depthModelImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { DepthModelManager.importModel(context, it) }
-    }
 
     LaunchedEffect(depthModelState, pendingDepth) {
         if (depthModelState is DepthModelDownloadState.Ready && pendingDepth) {
@@ -625,7 +621,7 @@ fun GalleryEditScreen(
     // While editing, AI denoise runs on the small copy (the edit chain); Save runs it on the whole photo.
     val startAiDenoise = { viewModel.setAiDenoiseEnabled(true) }
     LaunchedEffect(aiDenoiseModelState, pendingAiDenoise) {
-        if (aiDenoiseModelState is AiDenoiseModelState.Ready && pendingAiDenoise) {
+        if (aiDenoiseModelState is HfModelState.Ready && pendingAiDenoise) {
             pendingAiDenoise = false
             startAiDenoise()
         }
@@ -2142,7 +2138,6 @@ fun GalleryEditScreen(
         payment = showPaymentDialog,
         aiDenoiseModel = aiDenoiseModelState.takeIf { pendingAiDenoise },
         depthModel = depthModelState.takeIf { showDepthModelDownloadDialog },
-        onImportDepthModel = { depthModelImportLauncher.launch(arrayOf("*/*")) },
         onDismissAiDenoise = { pendingAiDenoise = false },
         onDismissDepth = {
             showDepthModelDownloadDialog = false
@@ -3308,9 +3303,8 @@ private fun embeddedDngProfiles(photo: MediaData?, isRaw: Boolean, refreshKey: L
 private fun EditorModelDialogs(
     viewModel: GalleryViewModel,
     payment: Boolean,
-    aiDenoiseModel: AiDenoiseModelState?,
+    aiDenoiseModel: HfModelState?,
     depthModel: DepthModelDownloadState?,
-    onImportDepthModel: () -> Unit,
     onDismissAiDenoise: () -> Unit,
     onDismissDepth: () -> Unit,
 ) {
@@ -3329,9 +3323,14 @@ private fun EditorModelDialogs(
     }
 
     if (aiDenoiseModel != null) {
-        AiDenoiseModelDownloadDialog(
+        var aiDenoiseModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        HfModelDownloadDialog(
+            title = stringResource(R.string.ai_denoise_model_title),
+            description = stringResource(R.string.ai_denoise_model_description),
             state = aiDenoiseModel,
-            onDownload = { AiDenoiseModelManager.download(context) },
+            source = aiDenoiseModelSource,
+            onSourceChange = { aiDenoiseModelSource = it },
+            onDownload = { AiDenoiseModelManager.download(context, aiDenoiseModelSource) },
             onDismiss = {
                 onDismissAiDenoise()
                 viewModel.setAiDenoiseEnabled(false)
@@ -3340,10 +3339,12 @@ private fun EditorModelDialogs(
     }
 
     if (depthModel != null) {
+        var depthModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
         DepthModelDownloadDialog(
             state = depthModel,
-            onDownload = { DepthModelManager.download(context) },
-            onImport = onImportDepthModel,
+            source = depthModelSource,
+            onSourceChange = { depthModelSource = it },
+            onDownload = { DepthModelManager.download(context, depthModelSource) },
             onDismiss = onDismissDepth
         )
     }

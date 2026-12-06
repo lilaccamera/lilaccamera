@@ -29,7 +29,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
     produceMigrations = { context ->
         // Migrations write the file; :render and :queue only read what the main process migrated.
         if (!RenderProcess.isMain) emptyList() else listOf(
-            OpenAiApiKeyEncryptionMigration(),
+            RemovedAiServicePreferencesMigration(),
             BuiltInDeviceConfigurationMigration.create(context),
         )
     },

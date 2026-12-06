@@ -16,7 +16,6 @@ internal data class PreviewColorShaderVariant(
     val includeLchMixer: Boolean,
     val includePreLogFilmGrain: Boolean,
     val includeLutMask: Boolean = false,
-    val includeJpegInputToneCurve: Boolean = false,
     val includeSpatialRecipeEffects: Boolean = false,
     val includeVideoLog: Boolean = false,
     val includeSharpening: Boolean = false,
