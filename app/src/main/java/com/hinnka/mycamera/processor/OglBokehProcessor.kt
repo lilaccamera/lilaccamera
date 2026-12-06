@@ -49,6 +49,14 @@ class OglBokehProcessor {
         private const val STRIP_ROWS = 256
         /** Rows per full-resolution readback submission. */
         private const val OUTPUT_BAND_ROWS = 512
+
+        // XZ1 Compact: GPU work per submission, sized to stay near 10 ms; see finishAndYieldToUi.
+        private const val LILAC_COMPOSITE_BAND_ROWS = 128
+        private const val LILAC_MEDIAN_SLIDING_GROUPS_X = 32
+        private const val LILAC_MEDIAN_TILES_PER_DISPATCH = 128
+        /** Source pixels times PSF rows per scatter dispatch. */
+        private const val LILAC_SCATTER_SAMPLES_PER_DISPATCH = 300_000L
+        private const val LILAC_MAX_UI_YIELD_MS = 20L
         private const val SPREAD_CAP_PIXELS = 10f
         private const val BOOST_RADIUS_FRACTION = 0.005f
         private const val NEAR_PASS = true
@@ -129,6 +137,8 @@ class OglBokehProcessor {
         val rowHigh: Int,
         val sourceLow: Int,
         val sourceGroups: Int,
+        /** Rows a source pixel's PSF reaches above and below it. */
+        val reach: Int,
     ) {
         fun hasBand(rows: IntArray, bit: Int): Boolean {
             val tileSize = GlesComputeWorkGroup.IMAGE_TILE_SIZE
@@ -412,9 +422,10 @@ class OglBokehProcessor {
             uniform1f(program, "uMaxRadius", maxRadius)
             // Row bands, paced one at a time, keep the UI renderer's GPU slots open.
             GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+            val bandRows = if (DeviceQuirks.isLilac) LILAC_COMPOSITE_BAND_ROWS else OUTPUT_BAND_ROWS
             var bandRow = 0
             while (bandRow < height) {
-                val rows = min(OUTPUT_BAND_ROWS, height - bandRow)
+                val rows = min(bandRows, height - bandRow)
                 paced("lens blur composite") {
                     GLES30.glScissor(0, bandRow, width, rows)
                     drawQuad(program)
@@ -654,13 +665,29 @@ class OglBokehProcessor {
                 uniform1f(slidingProgram, "uRangeSigmaBins", DEPTH_MEDIAN_SIGMA_BINS)
                 uniform1f(slidingProgram, "uEdgeWeight", DEPTH_MEDIAN_EDGE_WEIGHT)
                 uniform1i(slidingProgram, "uGroupRowOffset", band)
-                profileDispatch("depth.medianSliding", groupsX, slidingGroupsPerBand)
-                memoryBarrier(GLES31.GL_COMMAND_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+                val slidingGroupsX = if (DeviceQuirks.isLilac) LILAC_MEDIAN_SLIDING_GROUPS_X else groupsX
+                for (firstGroup in 0 until groupsX step slidingGroupsX) {
+                    uniform1i(slidingProgram, "uGroupColumnOffset", firstGroup)
+                    profileDispatch("depth.medianSliding", min(slidingGroupsX, groupsX - firstGroup), slidingGroupsPerBand)
+                    memoryBarrier(GLES31.GL_COMMAND_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+                }
 
                 useProgram(tileProgram)
                 uniform1f(tileProgram, "uRangeSigmaBins", DEPTH_MEDIAN_SIGMA_BINS)
                 uniform1f(tileProgram, "uEdgeWeight", DEPTH_MEDIAN_EDGE_WEIGHT)
-                profilePass("depth.medianRadix") { GLES31.glDispatchComputeIndirect(0) }
+                if (DeviceQuirks.isLilac) {
+                    // The tile count is read back so the tiles can go in several short dispatches.
+                    memoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
+                    val tiles = readIntBuffer(tileList, TILE_LIST_HEADER_WORDS)[0]
+                    for (firstTile in 0 until tiles step LILAC_MEDIAN_TILES_PER_DISPATCH) {
+                        uniform1i(tileProgram, "uTileOffset", firstTile)
+                        profileDispatch("depth.medianRadix", min(LILAC_MEDIAN_TILES_PER_DISPATCH, tiles - firstTile), 1)
+                        memoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+                    }
+                } else {
+                    uniform1i(tileProgram, "uTileOffset", 0)
+                    profilePass("depth.medianRadix") { GLES31.glDispatchComputeIndirect(0) }
+                }
                 passTiming?.let { timing ->
                     memoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
                     val radixTiles = readIntBuffer(tileList, TILE_LIST_HEADER_WORDS)[0]
@@ -997,7 +1024,7 @@ class OglBokehProcessor {
         val sourceLow = max(0, rowLow - reach)
         val sourceHigh = min(target.height, rowHigh + reach)
         val sourceGroups = GlesComputeWorkGroup.imageGroupCount(sourceHigh - sourceLow)
-        return DomainStrip(index, rowLow, rowHigh, sourceLow, sourceGroups)
+        return DomainStrip(index, rowLow, rowHigh, sourceLow, sourceGroups, reach)
     }
 
     private fun scatter(
@@ -1029,7 +1056,6 @@ class OglBokehProcessor {
         bindSampler(program, "uFullCocTexture", 3, fullCocTex)
         uniform1i(program, "uHasPortrait", if (hasPortrait) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uDomainSize"), target.width, target.height)
-        uniform1i(program, "uSourceRow", strip.sourceLow)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uStripRows"), strip.rowLow, strip.rowHigh)
         uniform1i(program, "uNearField", if (nearField) 1 else 0)
         uniform4f(program, "uBandTent", band)
@@ -1043,12 +1069,22 @@ class OglBokehProcessor {
         uniform1i(program, "uTangentialSwirl", if (tangentialSwirl) 1 else 0)
         uniform1f(program, "uColorFixedScale", colorFixedScale)
         uniform1i(program, "uLinearInput", if (linearInput) 1 else 0)
-        profileDispatch(
-            "strips.scatter",
-            GlesComputeWorkGroup.imageGroupCount(target.width),
-            strip.sourceGroups,
-        )
-        memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+        val groupsX = GlesComputeWorkGroup.imageGroupCount(target.width)
+        val tile = GlesComputeWorkGroup.IMAGE_TILE_SIZE
+        val groupRowsPerDispatch = if (DeviceQuirks.isLilac) {
+            (LILAC_SCATTER_SAMPLES_PER_DISPATCH / (groupsX.toLong() * tile * tile * (2 * strip.reach + 1)))
+                .toInt().coerceIn(1, strip.sourceGroups)
+        } else {
+            strip.sourceGroups
+        }
+        var firstGroup = 0
+        while (firstGroup < strip.sourceGroups) {
+            val groups = min(groupRowsPerDispatch, strip.sourceGroups - firstGroup)
+            uniform1i(program, "uSourceRow", strip.sourceLow + firstGroup * tile)
+            profileDispatch("strips.scatter", groupsX, groups)
+            memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+            firstGroup += groups
+        }
     }
 
     /** Delta / integrated rows of one strip in a 2^-level domain, including the upsample's apron. */
@@ -1293,7 +1329,26 @@ class OglBokehProcessor {
      */
     private fun memoryBarrier(bits: Int) {
         GLES31.glMemoryBarrier(bits)
-        if (DeviceQuirks.isLilac) GLES30.glFinish()
+        if (DeviceQuirks.isLilac) finishAndYieldToUi()
+    }
+
+    private var gpuSliceStartNs = 0L
+
+    /**
+     * The XZ1 Compact's GPU does not interrupt a running pass for the UI's frame. A UI frame stuck
+     * behind a long pass is taken for a GPU hang: the kernel skips it, the screen shows garbage and
+     * HWUI eventually aborts. The blur's passes there are cut to about 10 ms each, and after each
+     * one the GPU stays free for about as long as the pass took, so UI frames run in between.
+     */
+    private fun finishAndYieldToUi() {
+        GLES30.glFinish()
+        val busyMs = (System.nanoTime() - gpuSliceStartNs) / 1_000_000L
+        try {
+            Thread.sleep(busyMs.coerceIn(1L, LILAC_MAX_UI_YIELD_MS))
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        gpuSliceStartNs = System.nanoTime()
     }
 
     private fun ceilDiv(value: Int, divisor: Int): Int = (value + divisor - 1) / divisor
@@ -1667,7 +1722,7 @@ class OglBokehProcessor {
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, indexBufferId)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, 6, GLES30.GL_UNSIGNED_SHORT, 0)
         // Draw passes feed compute passes too; see memoryBarrier.
-        if (DeviceQuirks.isLilac) GLES30.glFinish()
+        if (DeviceQuirks.isLilac) finishAndYieldToUi()
 
         if (posLoc >= 0) GLES30.glDisableVertexAttribArray(posLoc)
         if (texLoc >= 0) GLES30.glDisableVertexAttribArray(texLoc)

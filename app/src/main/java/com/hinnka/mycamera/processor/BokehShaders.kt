@@ -466,6 +466,7 @@ internal object BokehShaders {
         uniform float uRangeSigmaBins;
         uniform float uEdgeWeight;
         uniform int uGroupRowOffset;
+        uniform int uGroupColumnOffset;
 
         shared int histCount[HISTOGRAM_SLOTS];
         shared int histFlatDepth[HISTOGRAM_SLOTS];
@@ -538,7 +539,7 @@ internal object BokehShaders {
             if (gl_LocalInvocationID.x == 0u) segmentFailed[segment] = 0u;
             barrier();
 
-            int column = int(gl_GlobalInvocationID.x);
+            int column = int(gl_GlobalInvocationID.x) + uGroupColumnOffset * 8;
             int firstRow = (uGroupRowOffset * SEGMENTS_PER_BAND
                 + int(gl_WorkGroupID.y) * SEGMENTS_PER_GROUP + segment) * SEGMENT;
             bool inBounds = column < size.x && firstRow < size.y;
@@ -568,7 +569,7 @@ internal object BokehShaders {
 
             if (segmentFailed[segment] != 0u) {
                 if (gl_LocalInvocationID.x == 0u) {
-                    uint tileX = gl_WorkGroupID.x;
+                    uint tileX = gl_WorkGroupID.x + uint(uGroupColumnOffset);
                     for (int tileY = firstRow / 8; tileY * 8 < endRow; tileY++) {
                         uint index = atomicAdd(groupCountX, 1u);
                         tiles[index] = tileX | (uint(tileY) << 16);
@@ -638,6 +639,7 @@ internal object BokehShaders {
         };
         uniform float uRangeSigmaBins;
         uniform float uEdgeWeight;
+        uniform int uTileOffset;
 
         float sampleWeight(uint meta, int bin, int centerBin) {
             float vote = (meta & 256u) != 0u ? 1.0 : uEdgeWeight;
@@ -701,7 +703,7 @@ internal object BokehShaders {
 
         void main() {
             ivec2 size = imageSize(uMetaImage);
-            uint tile = tiles[gl_WorkGroupID.x];
+            uint tile = tiles[gl_WorkGroupID.x + uint(uTileOffset)];
             ivec2 tileOrigin = ivec2(int(tile & 65535u), int(tile >> 16)) * 8;
             ivec2 origin = tileOrigin - RADIUS;
             int lane = int(gl_LocalInvocationIndex);
