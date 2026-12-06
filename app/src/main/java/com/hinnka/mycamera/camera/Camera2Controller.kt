@@ -7414,6 +7414,7 @@ class Camera2Controller(private val context: Context) {
 
         try {
             applyFrozenCaptureFocus(builder)
+            applyLaserKey(builder)
             session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
         } catch (e: CameraAccessException) {
             PLog.e(TAG, "Failed to update preview", e)
@@ -7871,6 +7872,9 @@ class Camera2Controller(private val context: Context) {
         } else {
             halfPressCheck?.let { cameraHandler?.removeCallbacks(it) }
             halfPressCheck = null
+            // A search cancelled by the release has no outcome to wait for, so the laser stops reporting.
+            halfPressOutcomePending = false
+            afTriggerAwaited = false
             unparkLens()
             if (subjectAfLocked) {
                 subjectAfLocked = false
@@ -7910,6 +7914,8 @@ class Camera2Controller(private val context: Context) {
         subjectAfRegion = region
         subjectAfSentMs = SystemClock.elapsedRealtime()
         afKickPending = false
+        halfPressOutcomePending = true
+        afTriggerAwaited = true
         applySonySubjectKeys(builder)
         subjectAfLocked = submitOneShot(
             "half-press: $kind, AF start on $region",
@@ -8406,6 +8412,26 @@ class Camera2Controller(private val context: Context) {
         Log.i(SonySubjectKeys.LOG_TAG, "lens unparked")
     }
 
+    /**
+     * Laser reporting makes the driver's continuous focus hunt in some scenes, so the laser reports only while focus is
+     * not continuous (a tap search, a parked lens) or a search the app started still waits for its result.
+     */
+    private fun applyLaserKey(builder: CaptureRequest.Builder) {
+        if (!sonyFeatures.laser) return
+        val afMode = builder.get(CaptureRequest.CONTROL_AF_MODE)
+        val continuous = afMode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
+            afMode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        val wanted = !continuous || afTriggerAwaited || afKickPending || halfPressOutcomePending
+        try {
+            // A reading from before the laser was switched off must not decide this search's far park.
+            if (wanted && builder.get(SonySubjectKeys.TOF_MEASURE_MODE) != 1.toByte()) laserStrength = -1
+            // An explicit 0: the driver keeps the last value when the key is left out.
+            builder.set(SonySubjectKeys.TOF_MEASURE_MODE, if (wanted) 1.toByte() else 0.toByte())
+        } catch (e: Exception) {
+            Log.w(SonySubjectKeys.LOG_TAG, "laser key rejected", e)
+        }
+    }
+
     private fun applySonySubjectKeys(builder: CaptureRequest.Builder) {
         try {
             if (sonyFeatures.objectTracking) {
@@ -8417,7 +8443,7 @@ class Camera2Controller(private val context: Context) {
                     if (faceAeActive) SonySubjectKeys.AE_REGION_MODE_FACE else aeRegionModeBaseline,
                 )
             }
-            if (sonyFeatures.laser) builder.set(SonySubjectKeys.TOF_MEASURE_MODE, 1.toByte())
+            applyLaserKey(builder)
             subjectAfRegion?.let {
                 val region = dimLightAfRegion(it)
                 builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(MeteringRectangle(region.toAndroidRect(), MeteringRectangle.METERING_WEIGHT_MAX)))
@@ -8444,6 +8470,7 @@ class Camera2Controller(private val context: Context) {
         var submitted = false
         try {
             set(builder)
+            applyLaserKey(builder)
             session.capture(builder.build(), previewCallback, cameraHandler)
             submitted = true
             Log.i(SonySubjectKeys.LOG_TAG, "sent $reason")
@@ -9004,7 +9031,8 @@ class Camera2Controller(private val context: Context) {
             halfPressOutcomePending = false
             val focusedLock = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
             Log.i(SonySubjectKeys.LOG_TAG, "half-press lock: ${if (focusedLock) "focused" else "missed"} after ${now - subjectAfSentMs} ms")
-            if (!focusedLock) parkLensIfFar("half-press missed")
+            // A park sends its own request; otherwise resend so the laser stops reporting.
+            if (focusedLock || !parkLensIfFar("half-press missed")) updatePreview()
         }
         _faceCheckReason.value = when {
             halfPressCheck != null -> "half"
@@ -10472,6 +10500,7 @@ class Camera2Controller(private val context: Context) {
         try {
             builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            applyLaserKey(builder)
             pointAfTriggerPending = true
             session.capture(builder.build(), previewCallback, cameraHandler)
             submitted = true
