@@ -424,6 +424,7 @@ internal object GlesYuvSabreShaders {
         uniform int uDirectSource;
         uniform ivec2 uDirectOffset;
         out vec4 oColor;
+        ${GlesYuvSpatialShaders.brightenOutput.prependIndent("        ")}
         void main() {
             ivec2 outputPixel = ivec2(gl_FragCoord.xy);
             ivec2 sourcePixel;
@@ -442,7 +443,8 @@ internal object GlesYuvSabreShaders {
             vec3 rgb = uIsP010 != 0
                 ? vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb)
                 : vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb);
-            oColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+            // A darker low-light burst is lifted here, while the merge is still float (night plan).
+            oColor = vec4(brightenOutput(clamp(rgb, 0.0, 1.0)), 1.0);
         }
     """.trimIndent()
 }
