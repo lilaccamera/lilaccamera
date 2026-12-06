@@ -1231,6 +1231,7 @@
     <string name="portrait_blur">Portrait blur</string>
     <string name="portrait_blur_quick">Quick</string>
     <string name="portrait_blur_depth">Depth</string>
+    <string name="portrait_blur_depth_pro" translatable="false">Depth Pro</string>
     <string name="quick_explain_portrait_blur">Quick: even blur, nothing extra needed. Depth: the blur grows with distance; slower, needs the depth model. Long-press for how Portrait works.</string>
     <string name="quick_explain_portrait_bokeh">Natural: round. Swirl: vintage lens. Bubble: bright rings. Change it later in the editor.</string>
     <string name="portrait_intro_download">Download depth model</string>

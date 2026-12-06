@@ -83,6 +83,7 @@ import com.hinnka.mycamera.gallery.PostEditGeometry
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.RecipeParam
 import com.hinnka.mycamera.model.toEffectParams
+import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.ml.DepthModelDownloadState
 import com.hinnka.mycamera.ml.DepthModelManager
 import com.hinnka.mycamera.ml.AiDenoiseModelManager
@@ -233,20 +234,22 @@ fun GalleryEditScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val depthModelState by remember(context.applicationContext) {
-        DepthModelManager.observe(context)
-    }.collectAsState()
     var showDepthModelDownloadDialog by remember { mutableStateOf(false) }
-    // Depth was chosen while its model is missing: applied once the model is installed.
-    var pendingDepth by remember { mutableStateOf(false) }
+    // A depth model chosen while it is missing: applied once it is installed.
+    var pendingDepth by remember { mutableStateOf<DepthModel?>(null) }
+    val depthModelState by remember(context.applicationContext, pendingDepth) {
+        DepthModelManager.observe(context, pendingDepth ?: DepthModel.DEPTH_ANYTHING_V3)
+    }.collectAsState()
 
     LaunchedEffect(depthModelState, pendingDepth) {
-        if (depthModelState is DepthModelDownloadState.Ready && pendingDepth) {
+        val model = pendingDepth
+        if (depthModelState is DepthModelDownloadState.Ready && model != null) {
+            viewModel.setDepthModel(model)
             viewModel.setPortraitQuick(false)
             if ((viewModel.editComputationalAperture.value ?: 0f) <= 0f) {
                 viewModel.setComputationalAperture((viewModel.editOpenValue("aperture") as? Float)?.takeIf { it > 0f } ?: 2f)
             }
-            pendingDepth = false
+            pendingDepth = null
             showDepthModelDownloadDialog = false
         }
     }
@@ -630,6 +633,7 @@ fun GalleryEditScreen(
     // appears and goes at once rather than with the next unrelated recomposition.
     val applyEffectsToVideo by viewModel.editApplyEffectsToVideo.collectAsState()
     val editPortraitQuick by viewModel.editPortraitQuick.collectAsState()
+    val editDepthModel by viewModel.editDepthModel.collectAsState()
     val editDepthOfField by viewModel.editDepthOfField.collectAsState()
     val editState = remember(
         editLutId, editPhotoRecipeParams, editFrameId, applyEffectsToVideo, editSharpening, editNoiseReduction,
@@ -1399,6 +1403,7 @@ fun GalleryEditScreen(
                 val bubbleText = stringResource(R.string.gallery_bokeh_style_bubble)
                 val quickText = stringResource(R.string.portrait_blur_quick)
                 val depthText = stringResource(R.string.portrait_blur_depth)
+                val depthProText = stringResource(R.string.portrait_blur_depth_pro)
                 val blurOff = (apertureDrag ?: editComputationalAperture ?: 0f) <= 0f
                 val openFocus = viewModel.editOpenValue("focus") as? Pair<*, *>
                 val focusMoved = (editFocusX to editFocusY) != openFocus
@@ -1409,14 +1414,23 @@ fun GalleryEditScreen(
                     viewModel.setComputationalAperture(open?.takeIf { it > 0f } ?: 2f)
                 }
 
-                fun chooseDepth() {
-                    if (DepthModelManager.isInstalled(context)) {
+                fun chooseDepth(model: DepthModel) {
+                    if (DepthModelManager.isInstalled(context, model)) {
+                        viewModel.setDepthModel(model)
                         viewModel.setPortraitQuick(false)
                         if (blurOff) turnBlurOn()
                     } else {
-                        // The depth model is downloaded (or imported) the first time it is chosen.
-                        pendingDepth = true
+                        // Each depth model is downloaded (or imported) the first time it is chosen.
+                        pendingDepth = model
                         showDepthModelDownloadDialog = true
+                    }
+                }
+
+                // Depth and Depth Pro: the same blur, worked out by a different depth model.
+                fun depthChoice(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, model: DepthModel): EditorChoice {
+                    val active = !blurOff && !quick && editDepthModel == model
+                    return EditorChoice(label, icon, active) {
+                        if (active) viewModel.setComputationalAperture(null) else chooseDepth(model)
                     }
                 }
 
@@ -1451,12 +1465,8 @@ fun GalleryEditScreen(
                                 else -> viewModel.setPortraitQuick(true)
                             }
                         },
-                        EditorChoice(depthText, AppIcons.StackLine, !blurOff && !quick) {
-                            when {
-                                !blurOff && !quick -> viewModel.setComputationalAperture(null)
-                                else -> chooseDepth()
-                            }
-                        },
+                        depthChoice(depthText, AppIcons.StackLine, DepthModel.DEPTH_ANYTHING_V3),
+                        depthChoice(depthProText, AppIcons.StackLine, DepthModel.APPLE_DEPTH_PRO_2),
                     )
                     else -> emptyList()
                 }
@@ -1465,7 +1475,10 @@ fun GalleryEditScreen(
                     when (s) {
                         EditorSetting.Focus -> viewModel.restoreFocusPoint(openFocus?.first as? Float, openFocus?.second as? Float)
                         EditorSetting.Bokeh -> (viewModel.editOpenValue("bokeh") as? BokehStyle)?.let(viewModel::setBokehStyle)
-                        EditorSetting.Depth -> viewModel.setPortraitQuick(viewModel.editOpenValue("depth") as? Boolean)
+                        EditorSetting.Depth -> {
+                            viewModel.setPortraitQuick(viewModel.editOpenValue("depth") as? Boolean)
+                            (viewModel.editOpenValue("depthModel") as? DepthModel)?.let { viewModel.setDepthModel(it) }
+                        }
                         else -> Unit
                     }
                 }
@@ -1792,7 +1805,7 @@ fun GalleryEditScreen(
                             choices = choiceOptions(selectedSetting),
                             onAiDenoise = ::setAiDenoise,
                             onTurnBlurOn = ::turnBlurOn,
-                            onChooseDepth = ::chooseDepth,
+                            onChooseDepth = { chooseDepth(editDepthModel) },
                             onChange = { setSetting(selectedSetting, it) },
                             onRelease = { releaseSetting(selectedSetting) },
                             onApertureScroll = { apertureScroll = it },
@@ -2133,10 +2146,11 @@ fun GalleryEditScreen(
         payment = showPaymentDialog,
         aiDenoiseModel = aiDenoiseModelState.takeIf { pendingAiDenoise },
         depthModel = depthModelState.takeIf { showDepthModelDownloadDialog },
+        depthModelChoice = pendingDepth ?: DepthModel.DEPTH_ANYTHING_V3,
         onDismissAiDenoise = { pendingAiDenoise = false },
         onDismissDepth = {
             showDepthModelDownloadDialog = false
-            pendingDepth = false
+            pendingDepth = null
         },
     )
 }
@@ -3300,6 +3314,7 @@ private fun EditorModelDialogs(
     payment: Boolean,
     aiDenoiseModel: HfModelState?,
     depthModel: DepthModelDownloadState?,
+    depthModelChoice: DepthModel,
     onDismissAiDenoise: () -> Unit,
     onDismissDepth: () -> Unit,
 ) {
@@ -3339,8 +3354,9 @@ private fun EditorModelDialogs(
             state = depthModel,
             source = depthModelSource,
             onSourceChange = { depthModelSource = it },
-            onDownload = { DepthModelManager.download(context, depthModelSource) },
-            onDismiss = onDismissDepth
+            onDownload = { DepthModelManager.download(context, depthModelSource, depthModelChoice) },
+            onDismiss = onDismissDepth,
+            model = depthModelChoice,
         )
     }
 }
