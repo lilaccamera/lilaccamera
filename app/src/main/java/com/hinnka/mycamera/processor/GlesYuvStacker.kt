@@ -398,8 +398,9 @@ class GlesYuvStacker(
             return null
         }
 
-        sabreMode = false
-        timing.start("mode=HDR input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
+        // The 0 EV frames merge as a plain Sabre stack; the bright and dark frames only borrow its alignment.
+        sabreMode = true
+        timing.start("mode=HDR-Sabre input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=compute-rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
         var succeeded = false
         val startTime = System.currentTimeMillis()
         val originalThreadPriority = GlesGpuScheduler.lowerCurrentThreadPriority(TAG)
@@ -426,8 +427,9 @@ class GlesYuvStacker(
             val curPyramid = timing.cpu("allocate.currentPyramid") { createPyramid(linearSampling = true) }
             prepareGuideAndPyramid(refY, refCbCr, referenceGuideTexture, refPyramid, 1.0f)
             val referenceAlignmentProducts = buildReferenceAlignmentProducts(refPyramid)
-            clearAccumulator()
-            accumulateFrame(refY, refCbCr, isReference = true, currentToReferenceScale = 1.0f)
+            prepareSabreNoiseAndCovariance(refY, refCbCr, referenceGuideTexture, referenceGuideNoiseTexture)
+            clearSabreAccumulators()
+            accumulateSabreFrame(refY, refCbCr, isReference = true)
             timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
 
             for ((index, frame) in frames.withIndex()) {
@@ -446,19 +448,12 @@ class GlesYuvStacker(
 
                 when (frame.role) {
                     HdrFrameRole.ZERO_EV -> {
-                        prepareSpatialTemporalFrame(
-                            referencePyramid = refPyramid,
-                            currentPyramid = curPyramid,
-                            referenceAlignmentProducts = referenceAlignmentProducts,
-                            currentToReferenceScale = currentToReferenceScale,
-                        )
-                        if (logFrameWeights) logFrameWeight("HDR frame $index")
-                        accumulateFrame(
-                            curY,
-                            curCbCr,
-                            isReference = false,
-                            currentToReferenceScale = currentToReferenceScale,
-                        )
+                        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, curPyramid, 1.0f)
+                        val alignment = alignPyramids(refPyramid, curPyramid, referenceAlignmentProducts)
+                        mergeAlignmentTexture = alignment.texture
+                        prepareSabreNoiseAndCovariance(curY, curCbCr, currentGuideTexture, currentGuideNoiseTexture)
+                        renderSabreRejection(alignment)
+                        accumulateSabreFrame(curY, curCbCr, isReference = false)
                     }
                     HdrFrameRole.HIGH_EV, HdrFrameRole.LOW_EV -> {
                         val high = frame.role == HdrFrameRole.HIGH_EV
@@ -489,6 +484,7 @@ class GlesYuvStacker(
                 return null
             }
             timing.frame("output")
+            if (outputUpscaleEnabled) resolveSabreAccumulator()
             renderAccumulatorToTexture(
                 accumulatorTexture = currentAccumulatorTexture,
                 targetTexture = hdrZeroTexture,
@@ -496,8 +492,9 @@ class GlesYuvStacker(
                 label = "renderHdrZeroTexture",
             )
             // The stack is now in hdrZeroTexture; free its full-size inputs before the fusion pyramid.
-            freeTexturesEarly(accumulatorTexture, refY, refCbCr, curY, curCbCr)
+            freeTexturesEarly(accumulatorTexture, lumaAccumulatorTexture, chromaAccumulatorTexture, refY, refCbCr, curY, curCbCr)
             accumulatorTexture = 0; currentAccumulatorTexture = 0
+            lumaAccumulatorTexture = 0; chromaAccumulatorTexture = 0
             refY = 0; refCbCr = 0; curY = 0; curCbCr = 0
             renderMertensFusionToOutput(
                 inputTextures = intArrayOf(hdrZeroTexture, hdrHighTexture, hdrLowTexture),

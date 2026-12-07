@@ -40,6 +40,8 @@ internal object GlesYuvSabreShaders {
         precision highp sampler2D;
         uniform sampler2D uBlocks;
         uniform ivec2 uGuideSize;
+        uniform highp sampler2D uGrayLut;
+        uniform int uUseGrayLut;
         layout(location = 0) out vec4 oGuide;
         layout(location = 1) out highp int oGray;
         layout(location = 2) out vec2 oLinearGray;
@@ -62,7 +64,20 @@ internal object GlesYuvSabreShaders {
             // nearly equal order-one squares to recover a much smaller local variance.
             float variance = max(deltaSquareSum / 9.0 - (deltaSum / 9.0) * (deltaSum / 9.0), 0.0);
             oGuide = vec4(mean, variance * 1024.0);
-            oGray = int(floor(clamp(mean.r, 0.0, 1.0) * 16383.0 + 0.5));
+            float gray = mean.r;
+            if (uUseGrayLut != 0) {
+                // Bracket frames: map the grey level to the reference's tone (histogram match).
+                int lutSize = textureSize(uGrayLut, 0).x;
+                float position = clamp(gray, 0.0, 1.0) * float(lutSize) - 0.5;
+                int lower = clamp(int(floor(position)), 0, lutSize - 1);
+                int upper = min(lower + 1, lutSize - 1);
+                gray = mix(
+                    texelFetch(uGrayLut, ivec2(lower, 0), 0).r,
+                    texelFetch(uGrayLut, ivec2(upper, 0), 0).r,
+                    clamp(position - float(lower), 0.0, 1.0)
+                );
+            }
+            oGray = int(floor(clamp(gray, 0.0, 1.0) * 16383.0 + 0.5));
             float coarse = floor(float(oGray) / 16.0);
             oLinearGray = vec2(coarse, float(oGray) - 16.0 * coarse);
         }
