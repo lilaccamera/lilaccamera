@@ -12380,7 +12380,9 @@ class Camera2Controller(private val context: Context) {
                 !requestUsesManualExposure &&
                 !useMultiFrameTorch &&
                 !state.isLivePhotoEnabled &&
-                (preferManualExposureLock || !aeLockAvailable)
+                (preferManualExposureLock || !aeLockAvailable ||
+                    // A darker burst needs manual exposure; AE lock alone would keep the clipped highlights.
+                    (!state.isHdrPlusBracketExposureEnabled && MultiFrameExposurePlanner.clipsHighlights(state.histogram)))
             if (shouldSwitchToManualExposure) {
                 val lockedIso = baseResult?.get(CaptureResult.SENSOR_SENSITIVITY)
                 val lockedExposure = baseResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
