@@ -775,7 +775,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val currentEnginePreviewSettings = _currentEnginePreviewSettings.asStateFlow()
     private var yuvEnginePreviewPlan: RawEnginePreviewPlan? = null
 
-    private val _lutLookSelection = MutableStateFlow(CameraLookSelection("standard"))
+    private val _lutLookSelection = MutableStateFlow(CameraLookSelection("none"))
     internal val lutLookSelection = _lutLookSelection.asStateFlow()
 
     val allPresets: StateFlow<List<CameraPreset>> = userPreferencesRepository.userPreferences

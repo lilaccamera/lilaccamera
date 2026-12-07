@@ -211,7 +211,7 @@ data class CameraPreset(
             CameraPreset(
                 id = "builtin_default",
                 name = "builtin_default",
-                lutId = "standard",
+                lutId = null,
                 colorRecipe = ColorRecipeParams.DEFAULT,
                 effects = EffectParams.DEFAULT,
                 isBuiltIn = true
