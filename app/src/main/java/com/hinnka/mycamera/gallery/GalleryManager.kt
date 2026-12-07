@@ -56,6 +56,7 @@ import com.hinnka.mycamera.processor.PhotonImagingProfile
 import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.processor.RawBurstCapture
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
+import com.hinnka.mycamera.raw.ViewfinderToneGuide
 import com.hinnka.mycamera.processor.RawStackBufferLayout
 import com.hinnka.mycamera.processor.RawStackFrame
 import com.hinnka.mycamera.processor.ShadowCastFix
@@ -5051,7 +5052,7 @@ object GalleryManager {
                         mergeSharpenTuningSnr = finalStackResult.mgcSharpenTuningSnr,
                         mergeSharpenAttenuationScale = finalStackResult.mgcSharpenAttenuationScale,
                     )
-                    if (!RenderJob.write(context, job)) {
+                    if (!RenderJob.write(context, job, capturePreviewThumbnail?.takeUnless { it.isRecycled })) {
                         PLog.e(TAG, "Render job for $photoId not written; the photo keeps its DNG only")
                         return@withContext
                     }
@@ -5391,6 +5392,8 @@ object GalleryManager {
         shouldAutoSave: Boolean,
         capturePreviewThumbnail: Bitmap? = null,
         captureExposureInputs: RawCaptureExposureInputs? = null,
+        /** The viewfinder frame whose large-scale brightness the render takes; see [ViewfinderToneGuide]. */
+        viewfinderGuide: Bitmap? = null,
         /** Capture-time profile for a queued render; null reads the current preference. */
         rawNoiseProfileId: String? = null,
         /** The merge's own sharpen tuning, for a merged burst's first render; null for later renders. */
@@ -5488,6 +5491,9 @@ object GalleryManager {
             )
             if (resumeFrom == null) onRawRendered?.invoke(rawResult, updatedMetadata)
             var bitmap = rawResult.sdrBitmap
+            if (!jpegSaved && viewfinderGuide != null && !viewfinderGuide.isRecycled) {
+                ViewfinderToneGuide.apply(bitmap, viewfinderGuide)
+            }
 
             if (updatedMetadata.isMirrored) {
                 bitmap = BitmapUtils.flipHorizontal(bitmap)

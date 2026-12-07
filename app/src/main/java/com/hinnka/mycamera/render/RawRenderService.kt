@@ -129,10 +129,9 @@ class RawRenderService : Service() {
                 ?: checkNotNull(GalleryManager.loadMetadata(this, photoId)) { "No metadata for $photoId" }
             if (checkpoint != null) {
                 PLog.w(TAG, "Resuming $photoId from its RAW render checkpoint; RAW render skipped, JPEG kept=$jpegSaved")
-            } else {
-                viewfinder = RenderJob.viewfinderFile(this, photoId).takeIf { it.isFile }
-                    ?.let { BitmapFactory.decodeFile(it.absolutePath) }
             }
+            viewfinder = RenderJob.viewfinderFile(this, photoId).takeIf { it.isFile }
+                ?.let { BitmapFactory.decodeFile(it.absolutePath) }
             // The callbacks below add to what is on disk, so each write keeps the other's flag.
             var current = job.copy(rawRendered = checkpoint != null)
             broadcast(photoId, if (checkpoint != null) Stage.RESUMED else Stage.RENDERING)
@@ -151,6 +150,8 @@ class RawRenderService : Service() {
                 photoQuality = job.photoQuality,
                 shouldAutoSave = job.shouldAutoSave && !job.exported,
                 captureExposureInputs = if (job.mergedBurst) null else job.exposureInputs(viewfinder),
+                // A merged burst's first render only: later edits keep the user's own exposure.
+                viewfinderGuide = viewfinder.takeIf { job.mergedBurst },
                 rawNoiseProfileId = job.rawNoiseProfileId,
                 mergeSharpenTuningSnr = job.mergeSharpenTuningSnr,
                 mergeSharpenAttenuationScale = job.mergeSharpenAttenuationScale,
