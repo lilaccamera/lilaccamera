@@ -156,6 +156,7 @@
     <!-- Frame Watermark -->
     <string name="frame">边框</string>
     <string name="none">无</string>
+    <string name="lut_clear_filter">清除滤镜</string>
     <string name="show_app_branding">显示 App 品牌</string>
     <string name="import_photo">导入</string>
     <string name="import_from_photo_library">相册</string>
@@ -233,6 +234,19 @@
     <string name="settings_video_lock_white_balance_description">视频录制过程中锁定白平衡。</string>
     <string name="settings_section_quality_perf">画质与性能</string>
     <string name="settings_section_photo_mode">照片模式设置</string>
+    <string name="settings_photo_capture_template">拍摄模板</string>
+    <string name="settings_photo_capture_template_description">使用所选 Camera2 模板创建照片拍摄请求。相机不支持所选模板时使用「静态照片」。</string>
+    <string name="settings_photo_capture_intent">拍摄意图</string>
+    <string name="settings_photo_capture_intent_description">向相机指定照片拍摄请求的用途。相机不支持所选意图时跟随模板。</string>
+    <string name="settings_photo_capture_option_default">跟随模板</string>
+    <string name="settings_photo_capture_option_still_capture">静态照片</string>
+    <string name="settings_photo_capture_option_preview">预览</string>
+    <string name="settings_photo_capture_option_video_record">录像</string>
+    <string name="settings_photo_capture_option_video_snapshot">录像快照</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">零快门延迟</string>
+    <string name="settings_photo_capture_option_manual">手动</string>
+    <string name="settings_photo_capture_option_motion_tracking">运动跟踪</string>
+    <string name="settings_photo_capture_option_custom">自定义</string>
     <string name="settings_section_professional_mode">专业模式设置</string>
     <string name="settings_section_ultra_high_resolution_mode">超清模式设置</string>
     <string name="settings_raw_preview_stream">预览流</string>
@@ -286,6 +300,11 @@
     <string name="settings_raw_output_upscale_mode_description">选择专业模式的超分算法。RAISR 与 Lanczos-3 倍率放大互斥。</string>
     <string name="settings_raw_output_upscale_mode_lanczos">Lanczos-3</string>
     <string name="settings_raw_output_upscale_mode_raisr">RAISR</string>
+    <string name="settings_raw_color_calibration_mode">色彩标定矩阵</string>
+    <string name="settings_raw_color_calibration_mode_description">选择用于校准色彩的矩阵。自动模式会忽略相机上报的占位矩阵。默认模式按 DNG 规范优先使用 ForwardMatrix，跳过占位检查。内置修复矩阵始终使用预设的校准值。</string>
+    <string name="settings_raw_color_calibration_mode_auto">自动</string>
+    <string name="settings_raw_color_calibration_mode_dng_default">默认</string>
+    <string name="settings_raw_color_calibration_mode_built_in">内置修复矩阵</string>
     <string name="settings_raw_max_output_scale_description_raisr">RAISR 仅在 2× 下放大，选中期间输出倍率固定为 2×。</string>
     <string name="settings_multi_frame_denoise_frame_count">多帧降噪帧数</string>
     <string name="settings_multi_frame_denoise_frame_count_description">照片模式下多帧降噪使用的帧数。帧数越多降噪越明显，但处理时间也越长。</string>
@@ -950,10 +969,11 @@
     <string name="settings_raw_adaptive_exposure_mode">动态范围优化</string>
     <string name="settings_raw_short_exposure_target_ev">短曝光目标 EV</string>
     <string name="settings_raw_long_exposure_target_ev">长曝光目标 EV</string>
-    <string name="settings_raw_exposure_target_ev_description">覆盖对应的 RAW tuning 值。双击滑块恢复调校值。</string>
+    <string name="settings_raw_short_exposure_target_ev_description">调低可减少亮部过曝，保留更多高光细节。调高可让高光更亮。双击滑块恢复调校值。</string>
+    <string name="settings_raw_long_exposure_target_ev_description">调高可提亮中间调和暗部，调低可压暗这些区域。双击滑块恢复调校值。</string>
     <string name="settings_raw_adaptive_exposure_mode_description">用于专业模式实时预览和 RAW 成片的曝光与局部影调处理。</string>
     <string name="settings_raw_adaptive_exposure_mode_qualcomm_adrc">高通 ADRC</string>
-    <string name="settings_raw_adaptive_exposure_mode_photon_hdr">HDRNet</string>
+    <string name="settings_raw_adaptive_exposure_mode_hdrnet">HDRNet</string>
     <string name="settings_raw_agx_white_relative_exposure">AgX 白色相对曝光</string>
     <string name="settings_raw_agx_black_relative_exposure">AgX 黑色相对曝光</string>
     <string name="settings_raw_agx_shoulder">AgX 肩部</string>
@@ -1199,6 +1219,8 @@
     <string name="gallery">相册</string>
     <string name="settings_raw_max_default_sharpening">默认锐化</string>
     <string name="settings_raw_tuning_title">配置文件</string>
+    <string name="settings_raw_tuning_modified">已修改</string>
+    <string name="settings_raw_tuning_reapply">重新应用</string>
     <string name="settings_raw_tuning_scope">调参范围</string>
     <string name="settings_raw_tuning_common">通用</string>
     <string name="settings_raw_tuning_sensor_small">小底传感器 (small)</string>

@@ -274,6 +274,7 @@ class RawDemosaicProcessor {
         xb: Float, yb: Float,
         xw: Float, yw: Float,
         embeddedCalibrationOnly: Boolean,
+        colorCalibrationMode: Int,
     ): DngRawData?
 
     private external fun estimateMgcReferenceSignalNative(
@@ -2106,7 +2107,7 @@ class RawDemosaicProcessor {
                 rawRenderingEngine = RawRenderingEngine.AdobeCurve,
                 rawToneMappingParameters = RawToneMappingParameters.DEFAULT.withProfileToneMapMode(
                     RawProfileToneMapMode.Default
-                ).withPhotonHdr(false),
+                ).withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF),
                 rawBlackBorderCrop = rawBlackBorderCrop,
                 captureHdrNetMaxRatio = hdrNetMaxRatio,
                 captureExposureTargetOverrides = targetOverrides,
@@ -2580,6 +2581,7 @@ class RawDemosaicProcessor {
                 profileWorkingColorSpace.xb, profileWorkingColorSpace.yb,
                 profileWorkingColorSpace.xw, profileWorkingColorSpace.yw,
                 embeddedCalibrationOnly = requestedColorEngine.usesCameraInputDomain,
+                colorCalibrationMode = RawColorCalibrationPolicy.mode.nativeCode,
             )
             if (decodedRawData == null) {
                 if (requestedColorEngine.usesCameraInputDomain) {
@@ -2632,36 +2634,35 @@ class RawDemosaicProcessor {
                 .firstOrNull { it.id == DngEmbeddedProfile.PRIMARY_PROFILE_ID }?.profile
             val embeddedCalibration = primarySourceProfile?.let(RawCameraCalibration::fromProfile)
                 ?: dngRawData.cameraCalibration
-            val importedMetadata = convertDngRawDataToMetadata(dngRawData, exposureBias, actualMetadata)
-            val forwardOnlyMetadata = embeddedCalibration
-                ?.takeIf { it.isForwardOnly }
-                ?.let { calibration ->
-                    // AsShotNeutral supplies camera white. Only AsShotWhiteXY can supply
-                    // independent scene white for interpolating a dual-illuminant pair.
-                    val whiteXy = dngRawData.whitePointXy.takeIf {
-                        dngRawData.hasAsShotWhiteXy &&
-                            it.size == 2 && it.all { value -> value.isFinite() && value > 0f } &&
-                            it.sum() < 1f
-                    }
-                    val source = primarySourceProfile ?: calibration.toDcpProfile()
-                    DngSdkColorSpec.resolveSourceMetadata(
-                        source,
-                        importedMetadata.copy(whitePointXy = whiteXy, colorTemperature = null),
-                        profileWorkingColorSpace,
-                    )
-                }
+            // Keep the existing handling for FM-only files without an independent scene
+            // white. In camera-domain engines that means bypass, not guessed interpolation.
             val sourceCalibration = embeddedCalibration?.takeUnless {
-                it.isForwardOnly && forwardOnlyMetadata == null
+                it.isForwardOnly && !dngRawData.hasAsShotWhiteXy
             }
-            val calibratedMetadata = forwardOnlyMetadata
-                ?: if (primarySourceProfile != null && sourceCalibration != null &&
-                    sourceCalibration != dngRawData.cameraCalibration
-                ) {
-                    // The Kotlin TIFF reader can expose a profile absent from LibRaw.
-                    DngSdkColorSpec.resolveSourceMetadata(
-                        primarySourceProfile, importedMetadata, profileWorkingColorSpace,
-                    ) ?: importedMetadata
-                } else importedMetadata
+            val importedMetadata = convertDngRawDataToMetadata(dngRawData, exposureBias, actualMetadata)
+            // The TIFF reader can expose embedded standard calibration even when LibRaw
+            // does not promote that IFD for a proprietary RAW. Keep the prepass and the
+            // engine on the same embedded source, never a LibRaw table matrix.
+            val calibratedMetadata = if (sourceCalibration?.isForwardOnly == true) {
+                // Do not inherit a previous camera/file's white point. FM cannot recover it
+                // from AsShotNeutral; native exports AsShotWhiteXY when it is present.
+                val whiteXy = dngRawData.whitePointXy.takeIf {
+                    it.size == 2 && it.all { value -> value.isFinite() && value > 0f } && it.sum() < 1f
+                }
+                val source = primarySourceProfile ?: sourceCalibration.toDcpProfile()
+                requireNotNull(DngSdkColorSpec.resolveSourceMetadata(source,
+                    importedMetadata.copy(whitePointXy = whiteXy, colorTemperature = whiteXy?.let(DngSdkColorSpec::colorTemperatureForXy)),
+                    profileWorkingColorSpace)) {
+                    "ForwardMatrix calibration requires an independent scene white for dual-illuminant interpolation"
+                }
+            } else if (primarySourceProfile != null &&
+                sourceCalibration != dngRawData.cameraCalibration
+            ) {
+                // The Kotlin TIFF reader can resolve a real profile that LibRaw did not
+                // expose. Replace native's fixed fallback and its derived white together.
+                DngSdkColorSpec.resolveSourceMetadata(primarySourceProfile, importedMetadata, profileWorkingColorSpace)
+                    ?: importedMetadata
+            } else importedMetadata
             actualMetadata = applyDngMetadataOverrides(
                 metadata = calibratedMetadata.copy(
                     cameraCalibration = sourceCalibration,
@@ -3219,20 +3220,20 @@ class RawDemosaicProcessor {
             selectedEmbeddedProfileIsActive -> selectedProfileGainTableMap
             else -> null
         }
-        PLog.i(TAG, "RAW_PHOTON_HDR requested=$photonHdrRequested " +
+        PLog.i(TAG, "RAW_HDRNET requested=$photonHdrRequested " +
             "qualcommAdrc=$qualcommAdrcRequested " +
             "googleLtm=$googleLtmRequested regenerateGoogleLtm=$regenerateGoogleLtmPgtm " +
             "regenerate=$regeneratePhotonPgtm regenerateQualcomm=$regenerateQualcommAdrcPgtm " +
             "trigger=$photonPgtmRegenerationTrigger " +
             "reusablePhotonPgtm=$hasReusablePhotonPgtm " +
             "activeMap=${when {
-                regeneratePhotonPgtm -> "generate-photon"
+                regeneratePhotonPgtm -> "generate-hdrnet"
                 regenerateQualcommAdrcPgtm -> "generate-qualcomm-adrc"
                 regenerateGoogleLtmPgtm -> "generate-google-ltm"
                 embeddedProfileGainTableMap == null -> "none"
                 googleLtmRequested -> "google-ltm"
                 qualcommAdrcRequested -> "qualcomm-adrc"
-                photonHdrRequested -> "photon"
+                photonHdrRequested -> "hdrnet"
                 else -> "selected-native-profile"
             }}")
         if (embeddedDngProfiles.isNotEmpty() || sourceProfileGainTableMap != null) {
@@ -3246,7 +3247,7 @@ class RawDemosaicProcessor {
                         regeneratePhotonPgtm ->
                             "regenerate-hdrnet:$photonPgtmRegenerationTrigger"
                         embeddedProfileGainTableMap == null -> "none"
-                        photonHdrRequested -> "photon-hdr"
+                        photonHdrRequested -> "hdrnet"
                         else -> "selected-profile"
                     }}"
             )
@@ -3563,7 +3564,7 @@ class RawDemosaicProcessor {
             } ?: 0
             if (captureProfilePass) {
                 val capturePgtmMode = when (captureExposureMode) {
-                    RawAdaptiveExposureMode.PHOTON_HDR -> DngPhotonProfileGainTableAlgorithm.Mode.HDR_NET
+                    RawAdaptiveExposureMode.HDR_NET -> DngPhotonProfileGainTableAlgorithm.Mode.HDR_NET
                     RawAdaptiveExposureMode.QUALCOMM_ADRC -> DngPhotonProfileGainTableAlgorithm.Mode.QUALCOMM_ADRC
                     RawAdaptiveExposureMode.GOOGLE_LTM -> DngPhotonProfileGainTableAlgorithm.Mode.GOOGLE_LTM
                     RawAdaptiveExposureMode.OFF -> null
@@ -6139,10 +6140,7 @@ class RawDemosaicProcessor {
                 "captureFrames=${metadata.frameCount} " +
                 "read=${read.contentToString()} shot=${shot.contentToString()}",
         )
-        return metadata.copy(
-            frameCount = 1,
-            mgcSpatialStrengthMap = null,
-        )
+        return metadata.copy(frameCount = 1)
     }
 
     private fun runStandardBayerVgnDemosaic(

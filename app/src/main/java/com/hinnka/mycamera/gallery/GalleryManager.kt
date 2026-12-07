@@ -922,7 +922,10 @@ object GalleryManager {
     private val MediaMetadata.usesAutomaticBokehFocus: Boolean
         get() = focusPointX?.isFinite() != true || focusPointY?.isFinite() != true
 
-    private fun bokehRenderKey(metadata: MediaMetadata, includeFocusVersion: Boolean = true): String = buildString {
+    private fun bokehRenderKey(metadata: MediaMetadata): String =
+        previousBokehRenderKey(metadata, includeFocusVersion = true) + "|focal-layer-v4"
+
+    private fun previousBokehRenderKey(metadata: MediaMetadata, includeFocusVersion: Boolean): String = buildString {
         append(bokehSettingsKey(metadata))
         val model = metadata.bokehDepthModel
         if (model == DepthModel.APPLE_DEPTH_PRO_2) append('|').append(model.modelId)
@@ -958,16 +961,16 @@ object GalleryManager {
         val committedKey = readBokehRenderKey(committed)
         if (committedKey == key) return committed
         // Rows written before model selection can still use their original DA3 rendition.
-        val legacyDa3 = committedKey == null && metadata.computationalDepthModel == null &&
-            (!requireCurrentRender || !metadata.usesAutomaticBokehFocus)
-        if (legacyDa3) return committed
         if (requireCurrentRender) return null
         // Keep committed JPEGs readable after model and automatic focus updates.
+        val legacyDa3 = committedKey == null && metadata.computationalDepthModel == null
         val legacyDepthPro2 = metadata.bokehDepthModel == DepthModel.APPLE_DEPTH_PRO_2 &&
             committedKey == bokehSettingsKey(metadata)
-        val legacyFocus = metadata.usesAutomaticBokehFocus &&
-            committedKey == bokehRenderKey(metadata, includeFocusVersion = false)
-        return committed.takeIf { legacyDepthPro2 || legacyFocus }
+        val priorFocusKey = previousBokehRenderKey(metadata, includeFocusVersion = true)
+        val legacyFocus = committedKey == priorFocusKey || committedKey == "$priorFocusKey|focal-layer-v1" ||
+            committedKey == "$priorFocusKey|focal-layer-v2" || committedKey == "$priorFocusKey|focal-layer-v3" ||
+            (metadata.usesAutomaticBokehFocus && committedKey == previousBokehRenderKey(metadata, includeFocusVersion = false))
+        return committed.takeIf { legacyDa3 || legacyDepthPro2 || legacyFocus }
     }
 
     internal fun denoiseSourceName(file: File): String = when (file.name) {
@@ -6636,7 +6639,8 @@ object GalleryManager {
             .userPreferences
             .firstOrNull()
             ?.rawToneMappingParameters
-            ?: rawToneMappingParameters
+            ?.normalized()
+            ?: rawToneMappingParameters.normalized()
         val embeddedProfiles = if (isDng) {
             DngEmbeddedProfile.readAllFrom(dngFile)
         } else {
@@ -6659,12 +6663,22 @@ object GalleryManager {
             .filter { it.hasProfileGainTableMap || it.profile?.toneCurve?.isValid == true }
             .sortedBy { it.id != DngEmbeddedProfile.PRIMARY_PROFILE_ID }
             .firstOrNull()
-        val importedToneMappingDefaults = globalToneMappingParameters
-            .withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
+        val importedAdaptiveToneMapping = when {
+            embeddedPhotonProfile?.isGoogleLtm == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.GOOGLE_LTM)
+            embeddedPhotonProfile?.isQualcommAdrc == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.QUALCOMM_ADRC)
+            embeddedPhotonProfile != null -> globalToneMappingParameters.withPhotonHdr(true)
+            // Keep the camera's local tone map together with its profile curve and exposure.
+            // A global ADRC setting would otherwise rebuild the map when the DNG is opened.
+            embeddedProfile?.hasProfileGainTableMap == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
+            else -> globalToneMappingParameters.withPhotonHdr(false)
+        }
         val importedToneMappingParameters = if (embeddedProfile != null) {
-            importedToneMappingDefaults.withProfileToneMapMode(RawProfileToneMapMode.Profile)
+            importedAdaptiveToneMapping.withProfileToneMapMode(RawProfileToneMapMode.Profile)
         } else {
-            importedToneMappingDefaults
+            importedAdaptiveToneMapping
         }
         PLog.d(
             TAG,
@@ -6673,7 +6687,11 @@ object GalleryManager {
                 "embeddedProfile=${embeddedProfile?.profileName ?: "none"} " +
                 "embeddedPhotonPgtm=${embeddedPhotonProfile?.id ?: "none"} " +
                 "adaptiveExposure=${importedToneMappingParameters.adaptiveExposureMode} " +
-                "dng=$isDng"
+                "dng=$isDng activation=${when {
+                    embeddedPhotonProfile != null -> "embedded-photon-pgtm"
+                    embeddedProfile != null -> "embedded-profile"
+                    else -> "manual-only"
+                }}"
         )
         return copy(
             rawEmbeddedDngProfileId = embeddedProfile?.id,
@@ -6850,6 +6868,7 @@ object GalleryManager {
         photoId: String? = null,
         videoUri: Uri? = null,
         deferRawPreview: Boolean = false,
+        bokehStyle: BokehStyle = BokehStyle.NATURAL,
     ): String? {
         return withContext(Dispatchers.IO) {
             try {
@@ -6859,6 +6878,7 @@ object GalleryManager {
                 val metadata = MediaMetadata.fromUri(context, uri).copy(
                     lutId = lutId,
                     computationalAperture = computationalAperture,
+                    computationalBokehStyle = bokehStyle.persistedName,
                     sourceUri = uri.toString()
                 )
                 if (mimeType == "application/octet-stream" && !isRaw && metadata.mimeType?.startsWith("image/") != true) {

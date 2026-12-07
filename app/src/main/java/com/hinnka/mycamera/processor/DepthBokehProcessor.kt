@@ -89,7 +89,7 @@ class DepthBokehProcessor(
         focusX: Float?,
         focusY: Float?,
         aperture: Float,
-        bokehStyle: BokehStyle = BokehStyle.DEFAULT,
+        bokehStyle: BokehStyle = BokehStyle.NATURAL,
         depthModel: DepthModel = DepthModel.DEPTH_ANYTHING_V3,
         quickBlur: Boolean? = null,
         focalWidthScale: Float = 1f,
