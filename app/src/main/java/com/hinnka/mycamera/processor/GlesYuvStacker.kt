@@ -481,6 +481,8 @@ class GlesYuvStacker(
                             targetTexture = if (high) hdrHighTexture else hdrLowTexture,
                             label = if (high) "renderHdrHighTexture" else "renderHdrLowTexture",
                             alignment = alignment,
+                            // The bright frame at the 0 EV level; the dark frame keeps its own for the highlights.
+                            exposureGain = if (high) currentToReferenceScale else 1f,
                         )
                         alignment?.let { freeTexturesEarly(it.texture) }
                         if (high) hasHighFrame = true else hasLowFrame = true
@@ -2546,6 +2548,7 @@ class GlesYuvStacker(
         targetTexture: Int,
         label: String,
         alignment: Alignment?,
+        exposureGain: Float,
     ) {
         val program = if (outputUpscaleEnabled) lanczosFrameOutputProgram else alignedFrameOutputProgram
         bindFramebufferOutput(targetTexture, label)
@@ -2557,6 +2560,7 @@ class GlesYuvStacker(
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uUseAlignment"), if (alignment != null) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uInputSize"), width, height)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uIsP010"), if (highPrecisionInput) 1 else 0)
+        GLES31.glUniform1f(GLES31.glGetUniformLocation(program, "uSideExposureGain"), exposureGain)
         val transform = if (outputUpscaleEnabled) computeOutputResampleTransform() else computeRenderTransform()
         GLES31.glUniform3f(
             GLES31.glGetUniformLocation(program, "uTransformX"),
@@ -2726,9 +2730,6 @@ class GlesYuvStacker(
         bindTexture(mertensWeightProgram, "uImage", 0, imageTexture)
         bindTexture(mertensWeightProgram, "uReferenceImage", 1, referenceTexture)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(mertensWeightProgram, "uImageSize"), target.width, target.height)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uContrastWeight"), DEFAULT_MERTENS_CONTRAST_WEIGHT)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uSaturationWeight"), DEFAULT_MERTENS_SATURATION_WEIGHT)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uExposureWeight"), DEFAULT_MERTENS_EXPOSURE_WEIGHT)
         GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uExposureScale"), exposureScale)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(mertensWeightProgram, "uUseDeghostMask"), if (useDeghostMask) 1 else 0)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
@@ -3410,9 +3411,6 @@ class GlesYuvStacker(
         private const val REJECTION_FILTER_COLOR_SIGMA_BOOST = 500f
         private const val REJECTION_FILTER_MAX_RADIUS = 3
         private const val REJECTION_CLIPPED_THRESHOLD = 3f
-        private const val DEFAULT_MERTENS_CONTRAST_WEIGHT = 1.0f
-        private const val DEFAULT_MERTENS_SATURATION_WEIGHT = 1.0f
-        private const val DEFAULT_MERTENS_EXPOSURE_WEIGHT = 1.0f
 
         fun supportsImageFormat(format: Int): Boolean {
             return format == ImageFormat.YUV_420_888 || format == ImageFormat.YCBCR_P010
@@ -3966,6 +3964,7 @@ class GlesYuvStacker(
             out vec4 fragColor;
 
             ${GlesYuvSpatialShaders.interpolatedFlow.prependIndent("            ")}
+            ${GlesYuvSpatialShaders.toReferenceExposure.prependIndent("            ")}
 
             vec3 sampleYcc(vec2 pixel) {
                 vec2 uv = (pixel + vec2(0.5)) / vec2(uInputSize);
@@ -4015,7 +4014,7 @@ class GlesYuvStacker(
                 if (uUseAlignment != 0) source = floor(source + interpolatedFlow(uAlignment, source) + vec2(0.5));
                 source = clamp(source, vec2(0.0), maxInput);
                 vec3 ycc = sampleYcc(source);
-                fragColor = vec4(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0)), 1.0);
+                fragColor = vec4(toReferenceExposure(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0))), 1.0);
             }
         """.trimIndent()
 
@@ -4068,9 +4067,6 @@ class GlesYuvStacker(
             uniform sampler2D uImage;
             uniform sampler2D uReferenceImage;
             uniform ivec2 uImageSize;
-            uniform float uContrastWeight;
-            uniform float uSaturationWeight;
-            uniform float uExposureWeight;
             uniform float uExposureScale;
             uniform int uUseDeghostMask;
 
@@ -4081,13 +4077,6 @@ class GlesYuvStacker(
                 if (m < 0) m = -m;
                 m = m - (m / period) * period;
                 return m >= size ? period - m : m;
-            }
-
-            float grayAt(ivec2 coord) {
-                int x = reflect101(coord.x, uImageSize.x);
-                int y = reflect101(coord.y, uImageSize.y);
-                vec3 rgb = texelFetch(uImage, ivec2(x, y), 0).rgb;
-                return dot(rgb, vec3(0.299, 0.587, 0.114));
             }
 
             float luma(vec3 rgb) {
@@ -4149,7 +4138,8 @@ class GlesYuvStacker(
                 int y = reflect101(coord.y, uImageSize.y);
                 vec3 side = texelFetch(uImage, ivec2(x, y), 0).rgb;
                 vec3 reference = texelFetch(uReferenceImage, ivec2(x, y), 0).rgb;
-                float scale = clamp(uExposureScale, 0.03125, 32.0);
+                // The bright frame arrives already brought to the reference exposure.
+                float scale = uExposureScale > 1.0 ? 1.0 : clamp(uExposureScale, 0.03125, 32.0);
 
                 float sideLuma = luma(side);
                 float referenceLuma = luma(reference);
@@ -4186,27 +4176,10 @@ class GlesYuvStacker(
             void main() {
                 ivec2 coord = ivec2(gl_FragCoord.xy);
                 vec3 rgb = texelFetch(uImage, coord, 0).rgb;
-                float center = grayAt(coord);
-                float contrast = abs(
-                    grayAt(coord + ivec2(-1, 0)) +
-                    grayAt(coord + ivec2(1, 0)) +
-                    grayAt(coord + ivec2(0, -1)) +
-                    grayAt(coord + ivec2(0, 1)) -
-                    center * 4.0
-                );
-
-                float mean = (rgb.r + rgb.g + rgb.b) / 3.0;
-                vec3 deviation = rgb - vec3(mean);
-                float saturation = sqrt(dot(deviation, deviation));
-
                 vec3 expoDelta = rgb - vec3(0.5);
                 vec3 expo = exp(-(expoDelta * expoDelta) / 0.08);
                 float wellExposedness = expo.r * expo.g * expo.b;
 
-                float qualityWeight =
-                    pow(max(contrast, 0.0), uContrastWeight) *
-                    pow(max(saturation, 0.0), uSaturationWeight) *
-                    pow(max(wellExposedness, 0.0), uExposureWeight);
                 // The 0 EV and bright frames give way to the dark frame well before they clip: their flat
                 // near-white areas otherwise outweigh its detail (bracketed photos kept the 0 EV frame's blown
                 // highlights while the dark frame had them). Only the dark frame keeps the clip-only gate.
@@ -4214,14 +4187,20 @@ class GlesYuvStacker(
                     ? highlightValidity(rgb)
                     : 1.0 - smoothstep(0.88, 0.96, max3(rgb));
                 float admissibility = highlight * computeDeghostAlpha(coord);
+                // The 0 EV input is a clean multi-frame stack, the side frames single noisy frames, so a
+                // contrast weight (noise reads as detail) let them win everywhere: shadows came from the
+                // bright frame and the photo looked flat and too bright. The 0 EV frame now leads; the bright
+                // frame only fills its deep shadows and the dark frame only its near-clipped highlights.
+                vec3 reference = texelFetch(uReferenceImage, coord, 0).rgb;
+                if (uExposureScale > 1.01) admissibility *= 1.0 - smoothstep(0.03, 0.10, luma(reference));
+                if (uExposureScale < 0.99) admissibility *= smoothstep(0.80, 0.95, max3(reference));
+                float priority = abs(uExposureScale - 1.0) < 0.01 ? 4.0 : 1.0;
+                float qualityWeight = wellExposedness * priority;
 
-                // Store independent weight tiers. Flat or neutral regions have no
-                // contrast/saturation and therefore no quality weight; the next
-                // pass can then fall back to well-exposedness without assigning an
-                // equal share to clipped frames. The final tier preserves a valid
-                // deterministic choice if all quality metrics become too small.
+                // Weight tiers: the next pass falls back to admissibility alone when
+                // every well-exposedness weight is too small to normalise.
                 float primaryWeight = qualityWeight * admissibility;
-                float fallbackWeight = wellExposedness * admissibility;
+                float fallbackWeight = wellExposedness * priority * admissibility;
                 fragColor = vec4(primaryWeight, fallbackWeight, admissibility, 1.0);
             }
         """.trimIndent()
