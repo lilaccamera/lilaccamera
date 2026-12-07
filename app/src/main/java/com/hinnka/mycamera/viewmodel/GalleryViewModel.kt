@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -46,6 +47,7 @@ import com.hinnka.mycamera.hdr.HdrGainmapStrength
 import com.hinnka.mycamera.hdr.UnifiedGainmapProducer
 import com.hinnka.mycamera.hdr.UltraHdrWriter
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
+import com.hinnka.mycamera.lut.LivePreviewGeometry
 import com.hinnka.mycamera.lut.sortLutsByUserOrder
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.LutConfig
@@ -413,6 +415,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     // 正在刷新的照片 ID 集合
     val refreshingPhotos = mutableStateListOf<String>()
 
+    // 编辑预览底图内存缓存（避免滑块每次变动重复从磁盘解码 JPEG）
+    private val previewSourceBitmapCache = LruCache<String, Bitmap>(2)
+
     // 预览图 LRU 缓存，按 Bitmap 字节数计算大小
     private val previewBitmapCache = object : LruCache<String, Bitmap>(
         // 限制缓存大小为可用内存的 1/8
@@ -532,7 +537,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     // Computational Bokeh editing state
     var editComputationalAperture = MutableStateFlow<Float?>(null)
         private set
-    var editBokehStyle = MutableStateFlow(BokehStyle.DEFAULT)
+    var editBokehStyle = MutableStateFlow(userPreferencesRepository.current.defaultBokehStyle)
         private set
     var editDepthModel = MutableStateFlow(DepthModel.DEPTH_ANYTHING_V3)
         private set
@@ -586,7 +591,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setBokehStyle(value: BokehStyle) {
-        if (isSavingEditMetadata || editBokehStyle.value == value || !requireEditPurchase()) return
+        if (isSavingEditMetadata || !requireEditPurchase()) return
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            userPreferencesRepository.update { defaultBokehStyle = value }
+        }
+        if (editBokehStyle.value == value) return
         editBokehStyle.value = value
         updateBokehPhoto()
     }
@@ -2932,6 +2941,46 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editRawToneMappingParameters.value = metadata.rawToneMappingParameters
     }
 
+    data class DetailZoomSnapshot(
+        val photoId: String,
+        val userZoom: Float,
+        val focusNormalizedX: Float,
+        val focusNormalizedY: Float,
+    )
+
+    private var detailZoomSnapshot: DetailZoomSnapshot? = null
+    private var pendingEditInitialZoom: DetailZoomSnapshot? = null
+
+    fun updateDetailZoomSnapshot(
+        photoId: String,
+        userZoom: Float,
+        focusNormalizedX: Float,
+        focusNormalizedY: Float,
+    ) {
+        detailZoomSnapshot = if (userZoom > 1.01f) {
+            DetailZoomSnapshot(
+                photoId = photoId,
+                userZoom = userZoom,
+                focusNormalizedX = focusNormalizedX.coerceIn(0f, 1f),
+                focusNormalizedY = focusNormalizedY.coerceIn(0f, 1f),
+            )
+        } else {
+            detailZoomSnapshot?.takeUnless { it.photoId == photoId }
+        }
+    }
+
+    fun clearDetailZoomSnapshot(photoId: String) {
+        if (detailZoomSnapshot?.photoId == photoId) {
+            detailZoomSnapshot = null
+        }
+    }
+
+    fun consumePendingEditInitialZoom(photoId: String): DetailZoomSnapshot? {
+        val pending = pendingEditInitialZoom
+        pendingEditInitialZoom = null
+        return pending?.takeIf { it.photoId == photoId }
+    }
+
     /**
      * 进入编辑模式
      */
@@ -2939,6 +2988,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val targetPhoto = getCurrentPhoto() ?: return
         deferEditWrites = true
         rawEditsPending = false
+        val editPhotoId = (targetPhoto.relatedPhoto ?: targetPhoto).id
+        pendingEditInitialZoom = detailZoomSnapshot?.takeIf {
+            it.photoId == editPhotoId || it.photoId == targetPhoto.id
+        }?.copy(photoId = editPhotoId)
         editVideoSourceProfile = null
         editVideoProfileDetected = false
         editVideoProfileOverride = null
@@ -2958,6 +3011,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
 
         isEditing = true
+        if (selectedTab == GalleryTab.PHOTON) {
+            viewModelScope.launch { GalleryManager.removeInterruptedBokehSaves(getApplication(), targetPhoto.id) }
+        }
         appliedPresetId = null
         editSyncAdjustmentsToLut = false
         publishEditLook(restoreEditLook(currentMediaMetadata), loadConfig = true)
@@ -2966,6 +3022,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         } else {
             0f
         }
+        val preferredBokehStyle = userPreferencesRepository.current.defaultBokehStyle
         // 从当前元数据恢复编辑状态
         currentMediaMetadata?.let { metadata ->
             editFrameId.value = metadata.frameId
@@ -3341,6 +3398,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 退出编辑模式
      */
     fun exitEditMode() {
+        pendingEditInitialZoom = null
         val editingPhotoId = getCurrentPhoto()?.let { it.relatedPhoto ?: it }?.id
         val canceledBokehJob = bokehJob
         bokehJob = null
@@ -4779,6 +4837,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun hasAppliedAiDenoise(): Boolean = aiDenoiseApplied
 
     fun invalidatePreviewCache(photoId: String) {
+        val sourceSnapshot = previewSourceBitmapCache.snapshot()
+        sourceSnapshot.keys.filter { it.startsWith("${photoId}_") }.forEach {
+            previewSourceBitmapCache.remove(it)
+        }
         val snapshot = previewBitmapCache.snapshot()
         snapshot.keys.filter { it.startsWith("${photoId}_") }.forEach {
             previewBitmapCache.remove(it)
@@ -4976,10 +5038,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val denoise = if (useGlobalEdit) photonDenoiseEditStrengths[photo.id] else finalNR to finalCNR
                 // Without an aperture no blurred rendition is picked, as input or as the denoise source.
                 val inputMetadata = if (ignoreBokeh) finalMetadata.copy(computationalAperture = null) else finalMetadata
-                val currentBitmap = bitmap ?: loadPreviewInput(
+                val sourceCacheKey = buildPreviewSourceCacheKey(
+                    photoId = photo.id,
+                    refreshKey = photoRefreshKeys[photo.id] ?: 0L,
+                    metadata = inputMetadata,
+                    showOrigin = showOrigin,
+                    maxEdge = maxEdge,
+                    denoise = denoise,
+                    includeEdit = useGlobalEdit,
+                )
+                val cachedSource = if (bitmap == null) {
+                    previewSourceBitmapCache.get(sourceCacheKey)?.takeUnless { it.isRecycled }
+                } else {
+                    null
+                }
+                val currentBitmap = bitmap ?: cachedSource ?: loadPreviewInput(
                     context, photo, inputMetadata, showOrigin, isRawPhoto, denoise, includeEdit = useGlobalEdit,
                 ) { uri ->
                     GalleryManager.loadBitmap(context, uri, maxEdge, preserveExternalHdr)
+                }?.also { decoded ->
+                    if (!decoded.isRecycled) {
+                        previewSourceBitmapCache.put(sourceCacheKey, decoded)
+                    }
                 } ?: return@withContext null
 
                 // 只在全分辨率路径下缓存原始底图（避免低分辨率污染 origin 缓存）
@@ -5000,19 +5080,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     val previewSharpening = if (applyBitmapSharpening) finalS else 0f
 
                     // 预览生成
-                    val result = editorGpu.light {
-                        contentRepository.photoProcessor.processBitmap(
-                            context, photo.id, currentBitmap, previewMetadata,
-                            previewSharpening,
-                            false
-                        )
-                    }
-                    // 只在全分辨率路径下更新亮度估计（结果更准确）
+                    val result = contentRepository.photoProcessor.processBitmap(
+                        context, photo.id, currentBitmap, previewMetadata,
+                        previewSharpening,
+                        false
+                    )
+                    // 仅全分辨率路径写入渲染结果缓存，避免高频滑块中间帧冲爆 LRU
                     if (maxEdge >= FULL_QUALITY_PREVIEW_MAX_EDGE) {
                         currentBrightness[photo.id] = estimateAverageBrightness(result)
+                        previewBitmapCache.put(previewCacheKey, result)
                     }
-                    // 存入缓存
-                    previewBitmapCache.put(previewCacheKey, result)
 
                     if (timeBokehPreview) {
                         PLog.d(TAG, "Bokeh edit display bitmap: model=${finalMetadata.bokehDepthModel} photo=${photo.id} " +
@@ -5027,6 +5104,128 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 PLog.e(TAG, "Failed to create preview", e)
                 null
             }
+        }
+    }
+
+    private fun buildPreviewSourceCacheKey(
+        photoId: String,
+        refreshKey: Long,
+        metadata: MediaMetadata,
+        showOrigin: Boolean,
+        maxEdge: Int,
+        denoise: Pair<Float, Float>?,
+        includeEdit: Boolean,
+    ): String {
+        return "${photoId}_${refreshKey}_${showOrigin}_${maxEdge}_${includeEdit}_" +
+            "${metadata.computationalAperture}_${metadata.computationalBokehStyle}_" +
+            "${metadata.bokehDepthModel}_${metadata.focusPointX}_${metadata.focusPointY}_" +
+            "${metadata.hasAiDenoisedBase}_${denoise?.first}_${denoise?.second}"
+    }
+
+    private fun buildLiveEditMetadata(photo: MediaData): MediaMetadata {
+        val look = editLook.value
+        val savedMetadata = currentMediaMetadata ?: photo.metadata ?: MediaMetadata()
+        return savedMetadata.copy(
+            lutId = look.lutId,
+            colorRecipeParams = look.recipe,
+            baselineTarget = editRawBaselineLutId.value?.let { BaselineColorCorrectionTarget.RAW },
+            baselineLutId = editRawBaselineLutId.value,
+            baselineColorRecipeParams = editRawBaselineLutId.value?.let { editRawBaselineRecipeParams.value },
+            computationalAperture = editComputationalAperture.value,
+            computationalBokehStyle = editBokehStyle.value.persistedName,
+            computationalDepthModel = editDepthModel.value.persistedName,
+            focusPointX = editFocusPointX.value,
+            focusPointY = editFocusPointY.value,
+        ).keepLegacyBokehCache(savedMetadata)
+    }
+
+    /**
+     * 准备并上传编辑页实时预览底图到常驻 GPU 纹理，相同基底直接命中显存。
+     */
+    internal suspend fun prepareLivePreviewSource(
+        photo: MediaData,
+        maxEdge: Int = 1440,
+    ): String? = withContext(Dispatchers.IO) {
+        if (photo.isVideo) return@withContext null
+        val context = getApplication<Application>()
+        val isRawPhoto = isRawCapture(context, photo.id)
+        val finalMetadata = buildLiveEditMetadata(photo)
+        val denoise = photonDenoiseEditStrengths[photo.id]
+        val sourceKey = buildPreviewSourceCacheKey(
+            photoId = photo.id,
+            refreshKey = photoRefreshKeys[photo.id] ?: 0L,
+            metadata = finalMetadata,
+            showOrigin = false,
+            maxEdge = maxEdge,
+            denoise = denoise,
+            includeEdit = true,
+        )
+        val sourceBitmap = previewSourceBitmapCache.get(sourceKey)?.takeUnless { it.isRecycled }
+            ?: loadPreviewInput(
+                context = context,
+                photo = photo,
+                metadata = finalMetadata,
+                showOrigin = false,
+                isRaw = isRawPhoto,
+                denoise = denoise,
+                includeEdit = true,
+            ) { uri ->
+                GalleryManager.loadBitmap(context, uri, maxEdge, preserveHdr = false)
+            }?.also { decoded ->
+                if (!decoded.isRecycled) {
+                    previewSourceBitmapCache.put(sourceKey, decoded)
+                }
+            }
+            ?: return@withContext null
+
+        val uploaded = contentRepository.photoProcessor.uploadLivePreviewSource(sourceKey, sourceBitmap)
+        if (uploaded) sourceKey else null
+    }
+
+    /**
+     * 执行一帧 60fps 编辑页 GPU 直出渲染（零回读、零 Bitmap 分配）。
+     */
+    internal suspend fun renderLivePreviewFrame(
+        photo: MediaData,
+        surfaceTexture: SurfaceTexture,
+        surfaceWidth: Int,
+        surfaceHeight: Int,
+        sourceKey: String,
+        geometry: LivePreviewGeometry,
+        showOrigin: Boolean,
+    ): Boolean {
+        val metadata = buildLiveEditMetadata(photo)
+        val colorCorrection = contentRepository.photoProcessor.resolveColorCorrection(metadata)
+        return contentRepository.photoProcessor.renderLivePreviewToSurface(
+            surfaceTexture = surfaceTexture,
+            surfaceWidth = surfaceWidth,
+            surfaceHeight = surfaceHeight,
+            sourceKey = sourceKey,
+            baselineLayer = colorCorrection.baselineLayer,
+            creativeLayer = colorCorrection.creativeLayer,
+            geometry = geometry,
+            showOrigin = showOrigin,
+        )
+    }
+
+    internal fun detachLivePreviewSurfaceAsync(
+        surfaceTexture: SurfaceTexture,
+        releaseAfterDetach: Boolean = false,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                contentRepository.photoProcessor.detachLivePreviewSurface(surfaceTexture)
+            } finally {
+                if (releaseAfterDetach) {
+                    runCatching { surfaceTexture.release() }
+                }
+            }
+        }
+    }
+
+    internal fun releaseLivePreviewResourcesAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            contentRepository.photoProcessor.releaseLivePreviewResources()
         }
     }
 

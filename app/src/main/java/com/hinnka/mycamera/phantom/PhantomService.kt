@@ -24,6 +24,8 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -57,6 +59,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -590,7 +593,8 @@ class PhantomService(val context: Context) : LifecycleOwner, SavedStateRegistryO
         }
         val saveAsNew = userPreferencesRepository.latest().phantomSaveAsNew
         val phantomFrameId = preferences?.phantomFrameId
-        val computationalAperture = userPreferencesRepository.latest().defaultVirtualAperture.takeIf { it > 0f }
+        val bokehPreferences = userPreferencesRepository.latest()
+        val computationalAperture = bokehPreferences.defaultVirtualAperture.takeIf { it > 0f }
         val existingPhotoId = if (processingInfo?.uri == uri) processingInfo?.photoId else null
         val isRawSource = isRawMedia(name, mimeType)
         val photoId =
@@ -599,7 +603,8 @@ class PhantomService(val context: Context) : LifecycleOwner, SavedStateRegistryO
                 uri,
                 lutId,
                 computationalAperture,
-                existingPhotoId
+                existingPhotoId,
+                bokehStyle = bokehPreferences.defaultBokehStyle,
             ) ?: run {
                 return@withContext
             }
@@ -1248,16 +1253,30 @@ class PhantomService(val context: Context) : LifecycleOwner, SavedStateRegistryO
                         editingParams = params
                     }
 
+                    var isScrubbing by remember { mutableStateOf(false) }
+                    val bgAlpha by animateFloatAsState(
+                        targetValue = if (isScrubbing) 0f else 1f,
+                        animationSpec = tween(140),
+                        label = "phantomEditorBgAlpha",
+                    )
+                    val headerAlpha by animateFloatAsState(
+                        targetValue = if (isScrubbing) 0.06f else 1f,
+                        animationSpec = tween(140),
+                        label = "phantomEditorHeaderAlpha",
+                    )
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.88f))
+                            .background(Color.Black.copy(alpha = 0.88f * bgAlpha))
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        PhantomEditorHeader(
-                            title = stringResource(R.string.edit),
-                            onClose = { closeRecipeEditor() }
-                        )
+                        Box(modifier = Modifier.alpha(headerAlpha)) {
+                            PhantomEditorHeader(
+                                title = stringResource(R.string.edit),
+                                onClose = { closeRecipeEditor() }
+                            )
+                        }
                         ColorRecipePanel(
                             currentParams = editingParams,
                             onParamChange = { param, value ->
@@ -1284,6 +1303,7 @@ class PhantomService(val context: Context) : LifecycleOwner, SavedStateRegistryO
                             onEffectsChange = { effects ->
                                 updateRecipeParams(effects.applyTo(editingParams))
                             },
+                            onScrubbingChange = { isScrubbing = it },
                             modifier = Modifier.fillMaxWidth()
                         )
                     }

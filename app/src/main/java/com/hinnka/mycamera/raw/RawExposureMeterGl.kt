@@ -6,6 +6,9 @@ import android.hardware.camera2.CaptureResult
 import android.opengl.GLES30
 import android.opengl.GLES31
 import com.hinnka.mycamera.camera.MeteringMode
+import com.hinnka.mycamera.lut.VideoRenderTiming
+import com.hinnka.mycamera.lut.compute
+import com.hinnka.mycamera.lut.cpu
 import com.hinnka.mycamera.processor.GlesComputeWorkGroup
 import com.hinnka.mycamera.utils.PLog
 import java.nio.Buffer
@@ -14,8 +17,16 @@ import java.nio.ByteOrder
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-/** Solves exposure from the source frame on the GL context that owns its texture. */
-internal class RawExposureMeterGl(context: Context) {
+/**
+ * Solves exposure from the source frame on the GL context that owns its texture.
+ *
+ * [finishPasses] waits for the GPU after every pass, for drivers that let a pass read what the previous
+ * one has not finished writing despite glMemoryBarrier. A capture meter needs it: its buffers and result
+ * texture are fresh on the first shot of a process, so such a read yields zeros and the shot is dropped.
+ */
+internal class RawExposureMeterGl(context: Context, private val timing: VideoRenderTiming? = null,
+    private val finishPasses: Boolean = false,
+) {
     private val assets = context.applicationContext.assets
     private val toSrgb by lazy {
         RawToneMappingGl.computeWorkingToOutputTransform(ColorSpace.ProPhoto, ColorSpace.SRGB)
@@ -26,15 +37,20 @@ internal class RawExposureMeterGl(context: Context) {
     private val display = RawGlesTexture()
     private var lastTimestampNs = 0L
 
-    fun prepare(source: RawPreviewDemosaicGl.Frame, plan: RawExposureMeteringPlan, maxHdrRatio: Float, timestampNs: Long): Int {
+    fun prepare(
+        source: RawPreviewDemosaicGl.Frame,
+        plan: RawExposureMeteringPlan,
+        maxHdrRatio: Float,
+        timestampNs: Long,
+    ): Int = timing.cpu("raw.ae.total") {
         val baseline = DngBaselineExposure.exactGain(source.metadata.baselineExposure)
         val exposure = measure(
             source.bayer.textureId, source.crop.outputBounds, source.crop.samplingArea, source.metadata,
             plan, maxHdrRatio, baseline, source.bayer,
         )
-        if (exposure == 0) return 0
-        val tet = sourceExposure(source.metadata)?.tet ?: return 0
-        return smooth(exposure, tet, baseline, timestampNs)
+        if (exposure == 0) return@cpu 0
+        val tet = sourceExposure(source.metadata)?.tet ?: return@cpu 0
+        smooth(exposure, tet, baseline, timestampNs)
     }
 
     fun prepareCaptureBayer(
@@ -115,128 +131,169 @@ internal class RawExposureMeterGl(context: Context) {
         val activeWidth = shadingArea.extentH.toFloat() / scaleX
         val activeHeight = shadingArea.extentV.toFloat() / scaleY
 
-        passes.updateLensGrid(lenses)
-        passes.updateFaces(plan.faces, scaleX, scaleY, offsetX, offsetY)
-        val boxPass = if (bayer != null) passes.bayerBoxes else passes.linearBoxes
-        boxPass.use()
-        passes.bind(passes.boxes.ensure(boxes * 32), 0, passes.reciprocals.id)
-        GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
-        GLES31.glBindSampler(0, 0)
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, textureId)
-        with(boxPass) {
-            ints("uCropSize", width, height)
-            ints("uBoxSize", boxWidth, boxHeight)
-            if (bayer != null) {
-                int("uRaw", 0)
-                ints("uRawPacking", bayer.packingShift, bayer.packedXOffset)
-                ints("uRawOrigin", bounds.left + area.left, bounds.top + area.top)
-                int("uCfaBlock", calibration.cfaBlock)
-                floats("uBoxAxisReciprocal", 1f / boxWidth, 1f / boxHeight)
-                val phases = calibration.phases
-                GLES31.glUniform4i(location("uPhase"), phases[0], phases[1], phases[2], phases[3])
-                GLES31.glUniform1ui(location("uWhite"), metadata.whiteLevel.toInt())
-            } else {
-                int("uSource", 0)
-                ints("uOrigin", bounds.left + area.left, bounds.top + area.top)
-                float("uSignalScale", calibration.sensorRange.toFloat())
+        timing.cpu("raw.ae.upload") {
+            passes.updateLensGrid(lenses)
+            passes.updateFaces(plan.faces, scaleX, scaleY, offsetX, offsetY)
+        }
+        timing.compute("raw.ae.boxes") {
+            val boxPass = if (bayer != null) passes.bayerBoxes else passes.linearBoxes
+            boxPass.use()
+            passes.bind(passes.boxes.ensure(boxes * 32), 0, passes.reciprocals.id)
+            GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
+            GLES31.glBindSampler(0, 0)
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, textureId)
+            with(boxPass) {
+                ints("uCropSize", width, height)
+                ints("uBoxSize", boxWidth, boxHeight)
+                if (bayer != null) {
+                    int("uRaw", 0)
+                    ints("uRawPacking", bayer.packingShift, bayer.packedXOffset)
+                    ints("uRawOrigin", bounds.left + area.left, bounds.top + area.top)
+                    int("uCfaBlock", calibration.cfaBlock)
+                    floats("uBoxAxisReciprocal", 1f / boxWidth, 1f / boxHeight)
+                    val phases = calibration.phases
+                    GLES31.glUniform4i(location("uPhase"), phases[0], phases[1], phases[2], phases[3])
+                    GLES31.glUniform1ui(location("uWhite"), metadata.whiteLevel.toInt())
+                } else {
+                    int("uSource", 0)
+                    ints("uOrigin", bounds.left + area.left, bounds.top + area.top)
+                    float("uSignalScale", calibration.sensorRange.toFloat())
+                }
             }
+            passes.dispatch(GlesComputeWorkGroup.imageGroupCount(boxWidth), GlesComputeWorkGroup.imageGroupCount(boxHeight))
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
         }
-        passes.dispatch(GlesComputeWorkGroup.imageGroupCount(boxWidth), GlesComputeWorkGroup.imageGroupCount(boxHeight))
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
 
-        passes.bayerSplit.use()
-        passes.bind(passes.boxes.id, passes.split.ensure(cells * 32), passes.reciprocals.id)
-        passes.bayerSplit.ints("uBoxSize", boxWidth, boxHeight)
-        passes.bayerSplit.ints("uSplitSize", meterWidth, meterHeight)
-        passes.dispatch(GlesComputeWorkGroup.imageGroupCount(meterWidth), GlesComputeWorkGroup.imageGroupCount(meterHeight))
-
-        passes.calibrateRows.use()
-        passes.bind(passes.split.id, passes.shading.id, passes.shaded.ensure(cells * 32), passes.rows.ensure(meterHeight * 16))
-        with(passes.calibrateRows) {
-            ints("uGridSize", gridWidth, gridHeight)
-            floats("uBlack", calibration.black[0], calibration.black[1], calibration.black[2])
-            floats("uHalfCell", .5f / meterWidth, .5f / meterHeight)
-            floats("uLensArea", activeX, activeY, activeWidth, activeHeight)
-            int("uWidth", meterWidth)
+        timing.compute("raw.ae.split") {
+            passes.bayerSplit.use()
+            passes.bind(passes.boxes.id, passes.split.ensure(cells * 32), passes.reciprocals.id)
+            passes.bayerSplit.ints("uBoxSize", boxWidth, boxHeight)
+            passes.bayerSplit.ints("uSplitSize", meterWidth, meterHeight)
+            passes.dispatch(GlesComputeWorkGroup.imageGroupCount(meterWidth), GlesComputeWorkGroup.imageGroupCount(meterHeight))
         }
-        passes.dispatch(meterHeight)
 
-        passes.calibrateEncode.use()
-        passes.bind(passes.shaded.id, passes.rows.id, passes.calibrated.ensure(32 + cells * 32))
-        with(passes.calibrateEncode) {
-            GLES31.glUniformMatrix3fv(location("uMatrix"), 1, false, calibration.matrix, 0)
-            val wb = calibration.whiteBalance
-            floats("uWhiteBalance", wb[0], wb[1], wb[2])
-            float("uShortTet", exposure.tet)
-            int("uSensorRange", calibration.sensorRange)
-            ints("uSize", meterWidth, meterHeight)
+        timing.compute("raw.ae.calibrateRows") {
+            passes.calibrateRows.use()
+            passes.bind(passes.split.id, passes.shading.id, passes.shaded.ensure(cells * 32), passes.rows.ensure(meterHeight * 16))
+            with(passes.calibrateRows) {
+                ints("uGridSize", gridWidth, gridHeight)
+                floats("uBlack", calibration.black[0], calibration.black[1], calibration.black[2])
+                floats("uHalfCell", .5f / meterWidth, .5f / meterHeight)
+                floats("uLensArea", activeX, activeY, activeWidth, activeHeight)
+                int("uWidth", meterWidth)
+            }
+            passes.dispatch(meterHeight)
         }
-        passes.dispatch(1)
 
-        passes.clipReduce.use()
-        passes.bind(passes.boxes.id, passes.calibrated.id)
-        passes.clipReduce.int("uBoxCount", boxes)
-        passes.dispatch(1)
-
-        passes.spatial.use()
-        passes.bind(passes.metering.ensure(64 + cells * 16), passes.faceRegions.id, passes.calibrated.id)
-        with(passes.spatial) {
-            ints("uSize", meterWidth, meterHeight)
-            ints("uFrameSize", width, height)
-            int("uMeteringMode", plan.mode.ordinal)
-            int("uIsolatedSpot", if (plan.mode == MeteringMode.SPOT && faceCount == 0) 1 else 0)
-            floats("uWindow", (window?.center?.first ?: .5f) * scaleX - offsetX,
-                (window?.center?.second ?: .5f) * scaleY - offsetY,
-                (window?.radiusX ?: 0f) * scaleX, (window?.radiusY ?: 0f) * scaleY)
-            val tuning = plan.tuning
-            floats("uLocalWeights", tuning.centerWeight, tuning.spotWeight, tuning.highlightWeight, tuning.highlightLumaStrength)
-            floats("uFaceFractions", tuning.faceShortFraction, tuning.faceLongFraction)
-            int("uFaceCount", faceCount)
-            float("uBaseTetMs", exposure.tet)
+        timing.compute("raw.ae.calibrateEncode") {
+            passes.calibrateEncode.use()
+            passes.bind(passes.shaded.id, passes.rows.id, passes.calibrated.ensure(32 + cells * 32))
+            with(passes.calibrateEncode) {
+                GLES31.glUniformMatrix3fv(location("uMatrix"), 1, false, calibration.matrix, 0)
+                val wb = calibration.whiteBalance
+                floats("uWhiteBalance", wb[0], wb[1], wb[2])
+                float("uShortTet", exposure.tet)
+                int("uSensorRange", calibration.sensorRange)
+                ints("uSize", meterWidth, meterHeight)
+            }
+            passes.dispatch(1)
         }
-        passes.dispatch(1)
+
+        timing.compute("raw.ae.weights") {
+            passes.clipReduce.use()
+            passes.bind(passes.boxes.id, passes.calibrated.id)
+            passes.clipReduce.int("uBoxCount", boxes)
+            passes.dispatch(1)
+
+            passes.spatial.use()
+            passes.bind(passes.metering.ensure(64 + cells * 16), passes.faceRegions.id, passes.calibrated.id)
+            with(passes.spatial) {
+                ints("uSize", meterWidth, meterHeight)
+                ints("uFrameSize", width, height)
+                int("uMeteringMode", plan.mode.ordinal)
+                int("uIsolatedSpot", if (plan.mode == MeteringMode.SPOT && faceCount == 0) 1 else 0)
+                floats("uWindow", (window?.center?.first ?: .5f) * scaleX - offsetX,
+                    (window?.center?.second ?: .5f) * scaleY - offsetY,
+                    (window?.radiusX ?: 0f) * scaleX, (window?.radiusY ?: 0f) * scaleY)
+                val tuning = plan.tuning
+                floats("uLocalWeights", tuning.centerWeight, tuning.spotWeight, tuning.highlightWeight, tuning.highlightLumaStrength)
+                floats("uFaceFractions", tuning.faceShortFraction, tuning.faceLongFraction)
+                int("uFaceCount", faceCount)
+                float("uBaseTetMs", exposure.tet)
+            }
+            passes.dispatch(1)
+        }
+
         passes.match(meterWidth, meterHeight, exposure.sensitivity)
 
-        passes.solve.use()
-        passes.bind(passes.records.id, passes.calibrated.id, passes.metering.id, passes.curves.id)
-        with(passes.solve) {
-            ints("uAnalysisSize", meterWidth, meterHeight)
-            floats("uShotTetBounds", exposure.minimumTet, exposure.maximumTet)
-            floats("uExposureControls", exposure.tet, baselineGain,
-                metadata.exposureCompensation, RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(maxHdrRatio))
-            floats("uTargetEvOffsets", plan.tuning.shortExposureTargetEv, plan.tuning.longExposureTargetEv)
-            floats("uSaturation", 1f, 1.67f)
+        timing.compute("raw.ae.solve") {
+            passes.solve.use()
+            passes.bind(passes.records.id, passes.calibrated.id, passes.metering.id, passes.curves.id)
+            with(passes.solve) {
+                ints("uAnalysisSize", meterWidth, meterHeight)
+                floats("uShotTetBounds", exposure.minimumTet, exposure.maximumTet)
+                floats("uLogShotTetBounds", RawExposureUniformMath.logTet(exposure.minimumTet),
+                    RawExposureUniformMath.logTet(exposure.maximumTet))
+                floats("uSaturation", 1f, 1.67f)
+            }
+            passes.dispatch(2)
         }
-        GLES31.glBindImageTexture(0, output.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
-        GLES31.glDispatchCompute(1, 1, 1)
-        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
-        GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
+
+        timing.compute("raw.ae.finalize") {
+            val longEv = metadata.exposureCompensation + plan.tuning.longExposureTargetEv
+            val shortEv = metadata.exposureCompensation + plan.tuning.shortExposureTargetEv
+            val longGain = RawExposureUniformMath.compensationGain(longEv)
+            val shortGain = if (shortEv == longEv) longGain else RawExposureUniformMath.compensationGain(shortEv)
+            passes.finalizeExposure.use()
+            passes.bind(passes.calibrated.id, passes.metering.id, passes.curves.id)
+            with(passes.finalizeExposure) {
+                ints("uAnalysisSize", meterWidth, meterHeight)
+                floats("uShotTetBounds", exposure.minimumTet, exposure.maximumTet)
+                floats("uExposureGains", shortGain, longGain)
+                floats("uExposureControls", exposure.tet, baselineGain,
+                    RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(maxHdrRatio))
+                floats("uSaturation", 1f, 1.67f)
+            }
+            GLES31.glBindImageTexture(0, output.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
+            GLES31.glDispatchCompute(1, 1, 1)
+            memoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+            GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
+        }
+
         return finishDispatch(output.id)
     }
 
     private fun smooth(exposure: Int, tet: Float, baselineGain: Float, timestampNs: Long): Int {
         val passes = pipeline ?: return 0
         if (!display.ensure(1, 1, GLES30.GL_RGBA32F)) return 0
-        passes.displayExposure.use()
-        passes.bind(passes.displayHistory.id)
-        GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
-        GLES31.glBindSampler(0, 0)
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, exposure)
-        with(passes.displayExposure) {
-            int("solvedExposure", 0)
-            floats("uFrameExposure", tet, baselineGain)
-            int("uReset", if (lastTimestampNs == 0L) 1 else 0)
-            float("uMaximumEvChange", ((timestampNs - lastTimestampNs).coerceAtLeast(0L) * DISPLAY_EV_PER_NS).toFloat())
+        timing.compute("raw.ae.smooth") {
+            passes.displayExposure.use()
+            passes.bind(passes.displayHistory.id)
+            GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
+            GLES31.glBindSampler(0, 0)
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, exposure)
+            with(passes.displayExposure) {
+                int("solvedExposure", 0)
+                floats("uFrameExposure", tet, baselineGain)
+                int("uReset", if (lastTimestampNs == 0L) 1 else 0)
+                float("uMaximumEvChange", ((timestampNs - lastTimestampNs).coerceAtLeast(0L) * DISPLAY_EV_PER_NS).toFloat())
+            }
+            GLES31.glBindImageTexture(0, display.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
+            GLES31.glDispatchCompute(1, 1, 1)
+            memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or
+                GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+            GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
         }
-        GLES31.glBindImageTexture(0, display.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
-        GLES31.glDispatchCompute(1, 1, 1)
-        GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or
-            GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
-        GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
+
         val texture = finishDispatch(display.id)
         if (texture != 0) lastTimestampNs = maxOf(lastTimestampNs, timestampNs)
         return texture
+    }
+
+    private fun memoryBarrier(bits: Int) {
+        GLES31.glMemoryBarrier(bits)
+        if (finishPasses) GLES31.glFinish()
     }
 
     private fun finishDispatch(texture: Int): Int {
@@ -262,7 +319,7 @@ internal class RawExposureMeterGl(context: Context) {
         if (bytes[0] < RECORD_BYTES + FACTOR_BYTES) return null
         val candidate = Pipeline()
         pipeline = try {
-            candidate.initialize()
+            timing.cpu("raw.ae.init") { candidate.initialize() }
             candidate
         } catch (error: Exception) {
             PLog.e(TAG, "Unable to initialize the RAW exposure meter: ${error.message}")
@@ -443,7 +500,6 @@ internal class RawExposureMeterGl(context: Context) {
         val displayHistory = storage()
         private val samples = storage()
         private val histograms = storage()
-        private val summary = storage()
         private val candidateRange = storage()
         private val candidateScores = storage()
         private var lastLensGrid: FloatArray? = null
@@ -458,6 +514,7 @@ internal class RawExposureMeterGl(context: Context) {
         lateinit var clipReduce: Program
         lateinit var spatial: Program
         lateinit var solve: Program
+        lateinit var finalizeExposure: Program
         lateinit var displayExposure: Program
         private lateinit var histogramSamples: Program
         private lateinit var weightedHistogram: Program
@@ -475,6 +532,23 @@ internal class RawExposureMeterGl(context: Context) {
                 check(it.size == expectedSize) { "Invalid size for $name" }
             }
 
+        private fun uploadColorCurves() {
+            val curveBytes = COLOR_CURVE_ENTRIES * Short.SIZE_BYTES
+            val encoded = ByteBuffer.wrap(assetBytes("exposure_curves.bin", 2 * curveBytes))
+                .order(ByteOrder.LITTLE_ENDIAN)
+            val table = ByteBuffer.allocateDirect(COLOR_CURVE_ENTRIES * Float.SIZE_BYTES + curveBytes)
+                .order(ByteOrder.nativeOrder())
+            for (index in 0 until COLOR_CURVE_ENTRIES) {
+                val code = encoded.getShort().toFloat()
+                // Preserve the separate Float rounds of the reciprocal and product.
+                val reciprocal = 1f / maxOf(index, 1)
+                table.putFloat((code * reciprocal).coerceIn(1f, 32767f))
+            }
+            repeat(curveBytes / Int.SIZE_BYTES) { table.putInt(encoded.getInt()) }
+            table.flip()
+            curves.ensure(table.remaining(), table, immutable = true)
+        }
+
         private fun program(name: String, vararg snippets: Pair<String, String>): Program {
             var source = assetText("$name.comp")
             for ((marker, file) in snippets) source = source.replace("/* $marker */", assetText("$file.glsl"))
@@ -485,6 +559,7 @@ internal class RawExposureMeterGl(context: Context) {
 
         fun initialize() {
             val division = "DIVIDE_NORMAL" to "divide_normal"
+            val sceneQ56 = "SCENE_Q56" to "scene_q56"
             bayerBoxes = program("bayer_boxes")
             linearBoxes = program("linear_boxes")
             bayerSplit = program("bayer_split")
@@ -494,26 +569,28 @@ internal class RawExposureMeterGl(context: Context) {
             spatial = program("spatial_weights", division)
             histogramSamples = program("histogram_samples", "QUERY_FLOAT" to "histogram_float")
             weightedHistogram = program("weighted_histogram", "QUERY_FLOAT" to "histogram_float")
-            queryDescriptor = program("query_descriptor", "QUERY_FLOAT" to "histogram_float", "QUERY_SCENE_MATH" to "scene_math")
+            queryDescriptor = program("query_descriptor", "QUERY_FLOAT" to "histogram_float", sceneQ56,
+                "QUERY_SCENE_MATH" to "scene_math")
             findRange = program("candidate_range")
             score = program("candidate_score")
             aggregate = program("aggregate_targets", "SECONDARY_FACTOR" to "secondary_target_factor")
-            solve = program("exposure_solve", "EXPOSURE_FLOAT" to "divide_normal", "EXPOSURE_SCENE_MATH" to "scene_math",
-                "EXPOSURE_COLOR" to "exposure_color")
+            val exposureSnippets = arrayOf("EXPOSURE_MATCH" to "exposure_match", "EXPOSURE_FLOAT" to "divide_normal",
+                sceneQ56, "EXPOSURE_EXP_MATH" to "exposure_exp", "EXPOSURE_COLOR" to "exposure_color")
+            val solveStartedAt = System.nanoTime()
+            solve = program("exposure_solve", *exposureSnippets)
+            finalizeExposure = program("exposure_finalize", *exposureSnippets)
+            PLog.d(TAG, "RAW exposure solve and finalize programs built, took=${(System.nanoTime() - solveStartedAt) / 1_000_000}ms")
             displayExposure = program("exposure_display")
             val recordsAndFactors = ByteBuffer.allocateDirect(RECORD_BYTES + FACTOR_BYTES)
                 .put(assetBytes("target_records.bin", RECORD_BYTES))
                 .put(assetBytes("secondary_target_factor.bin", FACTOR_BYTES)).apply { position(0) }
             records.ensure(recordsAndFactors.capacity(), recordsAndFactors, immutable = true)
-            val colorCurves = ByteBuffer.allocateDirect(16_384)
-                .put(assetBytes("exposure_curves.bin", 16_384)).apply { position(0) }
-            curves.ensure(colorCurves.capacity(), colorCurves, immutable = true)
+            uploadColorCurves()
             val table = ByteBuffer.allocateDirect(65_537 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
             table.put(0, 0f)
             for (i in 1..65_536) table.put(i, 1f / i)
             reciprocals.ensure(65_537 * 4, table, immutable = true)
-            histograms.ensure(6 * 256 * 16)
-            summary.ensure(2 * 16)
+            histograms.ensure(6 * 256 * 2 * Int.SIZE_BYTES)
             candidateRange.ensure(2 * Int.SIZE_BYTES)
             candidateScores.ensure(LONG_RECORDS * 4)
             displayHistory.ensure(2 * 4)
@@ -526,7 +603,7 @@ internal class RawExposureMeterGl(context: Context) {
 
         fun dispatch(x: Int, y: Int = 1) {
             GLES31.glDispatchCompute(x, y, 1)
-            GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+            memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
         }
 
         fun updateLensGrid(grid: FloatArray) {
@@ -556,45 +633,49 @@ internal class RawExposureMeterGl(context: Context) {
 
         fun match(width: Int, height: Int, sensitivity: Float) {
             val cells = width * height
-            histogramSamples.use()
-            bind(samples.ensure(cells * 32), calibrated.id)
-            histogramSamples.int("uWidth", width)
-            histogramSamples.int("uHeight", height)
-            dispatch(GlesComputeWorkGroup.linearGroupCount(cells))
-            weightedHistogram.use()
-            bind(samples.id, metering.id, histograms.id)
-            weightedHistogram.int("uCellCount", cells)
-            dispatch(1, 6)
-            queryDescriptor.use()
-            bind(records.id, histograms.id, summary.id, calibrated.id)
-            with(queryDescriptor) {
-                int("uQueryFirst", 0)
-                int("uUseCalibratedClipping", 1)
-                float("uSensitivity", sensitivity)
-                float("uInitialTarget", 0f)
-                floats("uClipped", 0f, 0f)
-                ints("uCategory", 0, 0)
+            timing.compute("raw.ae.descriptor") {
+                histogramSamples.use()
+                bind(samples.ensure(cells * 32), calibrated.id)
+                histogramSamples.int("uWidth", width)
+                histogramSamples.int("uHeight", height)
+                dispatch(GlesComputeWorkGroup.linearGroupCount(cells))
+                weightedHistogram.use()
+                bind(samples.id, metering.id, histograms.id)
+                weightedHistogram.int("uCellCount", cells)
+                dispatch(1, 6)
+                queryDescriptor.use()
+                bind(records.id, histograms.id, calibrated.id)
+                with(queryDescriptor) {
+                    int("uQueryFirst", 0)
+                    int("uUseCalibratedClipping", 1)
+                    float("uSensitivity", sensitivity)
+                    float("uInitialTarget", 0f)
+                    floats("uClipped", 0f, 0f)
+                    ints("uCategory", 0, 0)
+                }
+                dispatch(2)
             }
-            dispatch(2)
 
-            for (head in 0..1) {
-                val count = if (head == 0) SHORT_RECORDS else LONG_RECORDS
-                val offset = if (head == 0) 2 else 2 + SHORT_RECORDS
-                bind(records.id, metering.id, candidateScores.id, candidateRange.id)
-                findRange.use()
-                bindTableRange(findRange, head, count, offset)
-                dispatch(1)
-                score.use()
-                bindTableRange(score, head, count, offset)
-                score.int("uFixedQuery", 2)
-                // The score shader exits before reading records outside the GPU-selected range.
-                dispatch(GlesComputeWorkGroup.linearGroupCount(count))
-                aggregate.use()
-                aggregate.int("uMode", head)
-                aggregate.int("uTableFirst", offset)
-                aggregate.float("uModifier", 0f)
-                aggregate.int("uSecondaryFactorWordOffset", RECORD_BYTES / Int.SIZE_BYTES)
-                dispatch(1)
+            timing.compute("raw.ae.match") {
+                for (head in 0..1) {
+                    val count = if (head == 0) SHORT_RECORDS else LONG_RECORDS
+                    val offset = if (head == 0) 2 else 2 + SHORT_RECORDS
+                    bind(records.id, metering.id, candidateScores.id, candidateRange.id)
+                    findRange.use()
+                    bindTableRange(findRange, head, count, offset)
+                    dispatch(1)
+                    score.use()
+                    bindTableRange(score, head, count, offset)
+                    score.int("uFixedQuery", 2)
+                    // The score shader exits before reading records outside the GPU-selected range.
+                    dispatch(GlesComputeWorkGroup.linearGroupCount(count))
+                    aggregate.use()
+                    aggregate.int("uMode", head)
+                    aggregate.int("uTableFirst", offset)
+                    aggregate.float("uModifier", 0f)
+                    aggregate.int("uSecondaryFactorWordOffset", RECORD_BYTES / Int.SIZE_BYTES)
+                    dispatch(1)
+                }
             }
         }
 
@@ -619,6 +700,7 @@ internal class RawExposureMeterGl(context: Context) {
         const val LONG_RECORDS = 23_839
         const val RECORD_BYTES = (SHORT_RECORDS + LONG_RECORDS + 2) * 88
         const val FACTOR_BYTES = 2_182_400
+        const val COLOR_CURVE_ENTRIES = 4_096
         const val DISPLAY_EV_PER_NS = 6.0 / 1_000_000_000.0
         val IDENTITY_SHADING = floatArrayOf(1f, 1f, 1f, 1f)
     }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Rect
 import android.opengl.GLES30
 import android.opengl.GLES31
+import com.hinnka.mycamera.camera.DeviceQuirks
 import com.hinnka.mycamera.lut.RawAdrcPgtmExportGl
 import com.hinnka.mycamera.lut.RawAdrcPreviewLtmGl
 import com.hinnka.mycamera.lut.RawAdrcPreviewStatsGl
@@ -192,7 +193,7 @@ internal class DngPhotonProfileGainTableAlgorithm {
         frameNumber: Long?,
         targetOverrides: RawExposureTargetOverrides,
     ): RawCaptureCfaMeter? {
-        val meter = exposureMeter ?: RawExposureMeterGl(context).also { exposureMeter = it }
+        val meter = exposureMeter ?: RawExposureMeterGl(context, finishPasses = DeviceQuirks.isLilac).also { exposureMeter = it }
         val bounds = Rect(0, 0, metadata.width, metadata.height)
         val plan = metadata.exposureMetering.resolve(
             metadata.width, metadata.height, metadata.resolvedPhotonImagingTuning.exposureMetering, targetOverrides,
@@ -300,7 +301,7 @@ internal class DngPhotonProfileGainTableAlgorithm {
         meteringPlan: RawExposureMeteringPlan,
         sourceBaselineGain: Float,
     ): Int {
-        val meter = exposureMeter ?: RawExposureMeterGl(input.context).also { exposureMeter = it }
+        val meter = exposureMeter ?: RawExposureMeterGl(input.context, finishPasses = DeviceQuirks.isLilac).also { exposureMeter = it }
         return if (cfaBounds != null) {
             meter.prepareCaptureBayer(
                 textureId = input.cfaTexture,

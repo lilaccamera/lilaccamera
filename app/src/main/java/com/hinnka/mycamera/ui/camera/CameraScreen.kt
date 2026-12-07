@@ -660,6 +660,10 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.burstNotSavedEvent.collect { noteLine.say(R.string.camera_shot_not_saved) }
+    }
+
     // 显影在拍摄请求完成时开始，不等待图像处理或保存。
     LaunchedEffect(Unit) {
         viewModel.captureCompletedEvent.collect { metadata ->

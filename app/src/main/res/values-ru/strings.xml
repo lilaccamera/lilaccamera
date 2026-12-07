@@ -162,6 +162,7 @@
     <!-- Frame Watermark -->
     <string name="frame">Рамка</string>
     <string name="none">Нет</string>
+    <string name="lut_clear_filter">Отключить фильтр</string>
     <string name="show_app_branding">Показывать логотип приложения</string>
     <string name="import_photo">Импортировать</string>
     <string name="import_from_photo_library">Фотогалерея</string>
@@ -292,6 +293,11 @@
     <string name="settings_raw_output_upscale_mode_description">Выберите алгоритм повышения разрешения в профессиональном режиме. RAISR и Lanczos-3 используются по отдельности.</string>
     <string name="settings_raw_output_upscale_mode_lanczos">Lanczos-3</string>
     <string name="settings_raw_output_upscale_mode_raisr">RAISR</string>
+    <string name="settings_raw_color_calibration_mode">Калибровка цвета</string>
+    <string name="settings_raw_color_calibration_mode_description">Выберите цветовую матрицу. Автоматический режим пропускает матрицы-заглушки, полученные от камеры. Стандарт DNG отдаёт предпочтение ForwardMatrix без проверки на заглушки. Встроенная коррекция всегда использует матрицу приложения.</string>
+    <string name="settings_raw_color_calibration_mode_auto">Авто</string>
+    <string name="settings_raw_color_calibration_mode_dng_default">Стандарт DNG</string>
+    <string name="settings_raw_color_calibration_mode_built_in">Встроенная коррекция</string>
     <string name="settings_raw_max_output_scale_description_raisr">При выборе RAISR доступен только масштаб 2×.</string>
     <string name="settings_multi_frame_denoise_frame_count">Кадры для шумоподавления</string>
     <string name="settings_multi_frame_denoise_frame_count_description">Число кадров для многокадрового шумоподавления в фоторежиме. Чем больше кадров, тем меньше шума и дольше обработка.</string>
@@ -947,10 +953,13 @@
     <string name="settings_raw_adaptive_exposure_mode">Оптимизация динамического диапазона</string>
     <string name="settings_raw_short_exposure_target_ev">Целевое EV короткой экспозиции</string>
     <string name="settings_raw_long_exposure_target_ev">Целевое EV длинной экспозиции</string>
-    <string name="settings_raw_exposure_target_ev_description">Переопределяет соответствующее значение настройки RAW. Дважды коснитесь ползунка, чтобы восстановить значение настройки.</string>
+    <string name="settings_raw_short_exposure_target_ev_description">Уменьшите значение, чтобы сохранить детали в светлых участках. Увеличьте его, чтобы сделать эти участки ярче. Дважды коснитесь ползунка, чтобы восстановить значение настройки RAW.</string>
+    <string name="settings_raw_long_exposure_target_ev_description">Увеличьте значение, чтобы осветлить полутона и тени, или уменьшите, чтобы затемнить их. Дважды коснитесь ползунка, чтобы восстановить значение настройки RAW.</string>
+    <string name="settings_raw_tuning_modified">Изменено</string>
+    <string name="settings_raw_tuning_reapply">Применить заново</string>
     <string name="settings_raw_adaptive_exposure_mode_description">Регулирует экспозицию и локальные тона в видоискателе профессионального режима и при обработке RAW.</string>
     <string name="settings_raw_adaptive_exposure_mode_qualcomm_adrc">Qualcomm ADRC</string>
-    <string name="settings_raw_adaptive_exposure_mode_photon_hdr">HDRNet</string>
+    <string name="settings_raw_adaptive_exposure_mode_hdrnet">HDRNet</string>
     <string name="settings_raw_agx_white_relative_exposure">Относительная экспозиция белого (AgX)</string>
     <string name="settings_raw_agx_black_relative_exposure">Относительная экспозиция чёрного (AgX)</string>
     <string name="settings_raw_agx_shoulder">Плечо кривой AgX</string>
@@ -1534,4 +1543,17 @@
     <string name="frequent_filters">Частые</string>
     <string name="camera_looks_more">Ещё</string>
     <string name="camera_looks_collapse">Свернуть</string>
+    <string name="settings_photo_capture_template">Шаблон съёмки</string>
+    <string name="settings_photo_capture_template_description">Создаёт запрос на съёмку фото с выбранным шаблоном Camera2. Если шаблон не поддерживается, используется «Фотосъёмка».</string>
+    <string name="settings_photo_capture_intent">Назначение съёмки</string>
+    <string name="settings_photo_capture_intent_description">Указывает камере назначение запроса на съёмку фото. Если выбранное назначение не поддерживается, оно берётся из шаблона.</string>
+    <string name="settings_photo_capture_option_default">По шаблону</string>
+    <string name="settings_photo_capture_option_preview">Предпросмотр</string>
+    <string name="settings_photo_capture_option_still_capture">Фотосъёмка</string>
+    <string name="settings_photo_capture_option_video_record">Видеозапись</string>
+    <string name="settings_photo_capture_option_video_snapshot">Фото при видеозаписи</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">Без задержки затвора</string>
+    <string name="settings_photo_capture_option_manual">Ручной режим</string>
+    <string name="settings_photo_capture_option_custom">Пользовательское</string>
+    <string name="settings_photo_capture_option_motion_tracking">Отслеживание движения</string>
 </resources>

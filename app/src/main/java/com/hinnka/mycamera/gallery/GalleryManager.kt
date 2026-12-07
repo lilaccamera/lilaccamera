@@ -15,8 +15,10 @@ import android.os.FileObserver
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.core.graphics.createBitmap
 import androidx.exifinterface.media.ExifInterface
+import com.hinnka.mycamera.R
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CaptureInfo
@@ -200,6 +202,8 @@ object GalleryManager {
     private const val EDIT_BOKEH_FILE = "bokeh-edit.jpg"
     private const val EDIT_DEPTH_PRO_BOKEH_FILE = "bokeh-edit-depth-pro-2.jpg"
     private const val EXTERNAL_BOKEH_EDIT_CACHE = "external-bokeh-edits"
+    private val INTERRUPTED_BOKEH_SAVE = Regex("""bokeh_\d+\.jpg""")
+    private const val INTERRUPTED_SAVE_MIN_AGE_MS = 10 * 60_000L
     private const val DEPTH_CACHE_FILE = "depthmap.phdp"
     private const val DEPTH_PRO_2_CACHE_FILE = "depthmap-depth-pro-2.phdp"
     /** 8-bit depth PNG of versions before the float cache; never read any more. */
@@ -532,7 +536,7 @@ object GalleryManager {
         val waitsForRender = withContext(Dispatchers.IO) {
             if (saved && hasQueuedRender(context, photoId)) return@withContext true
             // Remove only an unsuccessful capture's empty draft; never discard saved image/RAW data.
-            if (!saved && getOriginalImageFile(context, photoId) == null && getDngFile(context, photoId).length() == 0L) {
+            if (!saved && !hasSavedImage(context, photoId)) {
                 GalleryMediaStore.deleteMedia(context, photoId)
                 getPhotoDir(context, photoId).deleteRecursively()
             }
@@ -845,6 +849,10 @@ object GalleryManager {
         return null
     }
 
+    /** True when the photo has a non-empty image or DNG on disk. */
+    fun hasSavedImage(context: Context, photoId: String): Boolean =
+        getOriginalImageFile(context, photoId) != null || getDngFile(context, photoId).length() > 0L
+
     fun getHdrFile(context: Context, photoId: String): File {
         return File(getPhotoDir(context, photoId), HDR_FILE)
     }
@@ -923,7 +931,10 @@ object GalleryManager {
     private val MediaMetadata.usesAutomaticBokehFocus: Boolean
         get() = focusPointX?.isFinite() != true || focusPointY?.isFinite() != true
 
-    private fun bokehRenderKey(metadata: MediaMetadata, includeFocusVersion: Boolean = true): String = buildString {
+    private fun bokehRenderKey(metadata: MediaMetadata): String =
+        previousBokehRenderKey(metadata, includeFocusVersion = true) + "|focal-layer-v4"
+
+    private fun previousBokehRenderKey(metadata: MediaMetadata, includeFocusVersion: Boolean): String = buildString {
         append(bokehSettingsKey(metadata))
         val model = metadata.bokehDepthModel
         if (model == DepthModel.APPLE_DEPTH_PRO_2) append('|').append(model.modelId)
@@ -959,16 +970,16 @@ object GalleryManager {
         val committedKey = readBokehRenderKey(committed)
         if (committedKey == key) return committed
         // Rows written before model selection can still use their original DA3 rendition.
-        val legacyDa3 = committedKey == null && metadata.computationalDepthModel == null &&
-            (!requireCurrentRender || !metadata.usesAutomaticBokehFocus)
-        if (legacyDa3) return committed
         if (requireCurrentRender) return null
         // Keep committed JPEGs readable after model and automatic focus updates.
+        val legacyDa3 = committedKey == null && metadata.computationalDepthModel == null
         val legacyDepthPro2 = metadata.bokehDepthModel == DepthModel.APPLE_DEPTH_PRO_2 &&
             committedKey == bokehSettingsKey(metadata)
-        val legacyFocus = metadata.usesAutomaticBokehFocus &&
-            committedKey == bokehRenderKey(metadata, includeFocusVersion = false)
-        return committed.takeIf { legacyDepthPro2 || legacyFocus }
+        val priorFocusKey = previousBokehRenderKey(metadata, includeFocusVersion = true)
+        val legacyFocus = committedKey == priorFocusKey || committedKey == "$priorFocusKey|focal-layer-v1" ||
+            committedKey == "$priorFocusKey|focal-layer-v2" || committedKey == "$priorFocusKey|focal-layer-v3" ||
+            (metadata.usesAutomaticBokehFocus && committedKey == previousBokehRenderKey(metadata, includeFocusVersion = false))
+        return committed.takeIf { legacyDa3 || legacyDepthPro2 || legacyFocus }
     }
 
     internal fun denoiseSourceName(file: File): String = when (file.name) {
@@ -979,6 +990,35 @@ object GalleryManager {
     internal fun deleteBokehFiles(context: Context, photoId: String) {
         DepthModel.entries.forEach { model -> getBokehFile(context, photoId, model).delete() }
         deleteEditBokehFile(context, photoId)
+    }
+
+    /**
+     * Deletes the temp files a blur save leaves behind when the app dies before the save ends, and
+     * tells the user. Only the temp name [File.createTempFile] gives a blur save ("bokeh_<digits>.jpg")
+     * is touched: a finished save renames its file to bokeh*.jpg, so finished blurs never match. A file
+     * younger than 10 minutes may still be a save in progress and is kept.
+     */
+    suspend fun removeInterruptedBokehSaves(context: Context, photoId: String) {
+        val removed = withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            listOf(getPhotoDir(context, photoId), File(context.cacheDir, EXTERNAL_BOKEH_EDIT_CACHE).resolve(photoId))
+                .sumOf { directory ->
+                    directory.listFiles()?.count { file ->
+                        file.isFile && INTERRUPTED_BOKEH_SAVE.matches(file.name) &&
+                            now - file.lastModified() >= INTERRUPTED_SAVE_MIN_AGE_MS &&
+                            "${file.name} (${file.length()} B)".let { label ->
+                                file.delete().also { if (it) PLog.i(TAG, "Removed interrupted blur save $label of $photoId") }
+                            }
+                    } ?: 0
+                }
+        }
+        if (removed > 0) {
+            Toast.makeText(
+                context,
+                context.resources.getQuantityString(R.plurals.gallery_interrupted_blur_removed, removed, removed),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     internal fun deleteEditBokehFile(context: Context, photoId: String) {
@@ -6654,7 +6694,8 @@ object GalleryManager {
             .userPreferences
             .firstOrNull()
             ?.rawToneMappingParameters
-            ?: rawToneMappingParameters
+            ?.normalized()
+            ?: rawToneMappingParameters.normalized()
         val embeddedProfiles = if (isDng) {
             DngEmbeddedProfile.readAllFrom(dngFile)
         } else {
@@ -6677,12 +6718,22 @@ object GalleryManager {
             .filter { it.hasProfileGainTableMap || it.profile?.toneCurve?.isValid == true }
             .sortedBy { it.id != DngEmbeddedProfile.PRIMARY_PROFILE_ID }
             .firstOrNull()
-        val importedToneMappingDefaults = globalToneMappingParameters
-            .withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
+        val importedAdaptiveToneMapping = when {
+            embeddedPhotonProfile?.isGoogleLtm == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.GOOGLE_LTM)
+            embeddedPhotonProfile?.isQualcommAdrc == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.QUALCOMM_ADRC)
+            embeddedPhotonProfile != null -> globalToneMappingParameters.withPhotonHdr(true)
+            // Keep the camera's local tone map together with its profile curve and exposure.
+            // A global ADRC setting would otherwise rebuild the map when the DNG is opened.
+            embeddedProfile?.hasProfileGainTableMap == true ->
+                globalToneMappingParameters.withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
+            else -> globalToneMappingParameters.withPhotonHdr(false)
+        }
         val importedToneMappingParameters = if (embeddedProfile != null) {
-            importedToneMappingDefaults.withProfileToneMapMode(RawProfileToneMapMode.Profile)
+            importedAdaptiveToneMapping.withProfileToneMapMode(RawProfileToneMapMode.Profile)
         } else {
-            importedToneMappingDefaults
+            importedAdaptiveToneMapping
         }
         PLog.d(
             TAG,
@@ -6691,7 +6742,11 @@ object GalleryManager {
                 "embeddedProfile=${embeddedProfile?.profileName ?: "none"} " +
                 "embeddedPhotonPgtm=${embeddedPhotonProfile?.id ?: "none"} " +
                 "adaptiveExposure=${importedToneMappingParameters.adaptiveExposureMode} " +
-                "dng=$isDng"
+                "dng=$isDng activation=${when {
+                    embeddedPhotonProfile != null -> "embedded-photon-pgtm"
+                    embeddedProfile != null -> "embedded-profile"
+                    else -> "manual-only"
+                }}"
         )
         return copy(
             rawEmbeddedDngProfileId = embeddedProfile?.id,
@@ -6868,6 +6923,7 @@ object GalleryManager {
         photoId: String? = null,
         videoUri: Uri? = null,
         deferRawPreview: Boolean = false,
+        bokehStyle: BokehStyle = BokehStyle.NATURAL,
     ): String? {
         return withContext(Dispatchers.IO) {
             try {
@@ -6877,6 +6933,7 @@ object GalleryManager {
                 val metadata = MediaMetadata.fromUri(context, uri).copy(
                     lutId = lutId,
                     computationalAperture = computationalAperture,
+                    computationalBokehStyle = bokehStyle.persistedName,
                     sourceUri = uri.toString()
                 )
                 if (mimeType == "application/octet-stream" && !isRaw && metadata.mimeType?.startsWith("image/") != true) {

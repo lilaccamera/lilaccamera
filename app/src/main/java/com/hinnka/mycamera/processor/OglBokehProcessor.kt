@@ -49,6 +49,14 @@ class OglBokehProcessor {
         private const val STRIP_ROWS = 256
         /** Rows per full-resolution readback submission. */
         private const val OUTPUT_BAND_ROWS = 512
+
+        // XZ1 Compact: GPU work per submission, sized to stay near 10 ms; see finishAndYieldToUi.
+        private const val LILAC_COMPOSITE_BAND_ROWS = 128
+        private const val LILAC_MEDIAN_SLIDING_GROUPS_X = 32
+        private const val LILAC_MEDIAN_TILES_PER_DISPATCH = 128
+        /** Source pixels times PSF rows per scatter dispatch. */
+        private const val LILAC_SCATTER_SAMPLES_PER_DISPATCH = 300_000L
+        private const val LILAC_MAX_UI_YIELD_MS = 20L
         private const val SPREAD_CAP_PIXELS = 10f
         private const val BOOST_RADIUS_FRACTION = 0.005f
         private const val NEAR_PASS = true
@@ -109,10 +117,10 @@ class OglBokehProcessor {
     private data class PortraitTexture(
         val base: MatteTexture,
         val depth: Float,
-        val width: Int,
-        val height: Int,
         val detail: MatteTexture?,
     )
+
+    private data class FocalLayerTextures(val coverage: Int, val guideGrid: Int?, val rgbEncoding: Int)
 
     private data class DomainTargets(
         val domain: LensBlurSplatDomain,
@@ -129,6 +137,8 @@ class OglBokehProcessor {
         val rowHigh: Int,
         val sourceLow: Int,
         val sourceGroups: Int,
+        /** Rows a source pixel's PSF reaches above and below it. */
+        val reach: Int,
     ) {
         fun hasBand(rows: IntArray, bit: Int): Boolean {
             val tileSize = GlesComputeWorkGroup.IMAGE_TILE_SIZE
@@ -187,7 +197,7 @@ class OglBokehProcessor {
         focusX: Float?,
         focusY: Float?,
         aperture: Float,
-        bokehStyle: BokehStyle = BokehStyle.DEFAULT,
+        bokehStyle: BokehStyle = BokehStyle.NATURAL,
         automaticSubject: DepthBokehSubject.Range? = null,
         portrait: PortraitBokehDepth.Result? = null,
         focalWidthScale: Float = 1f,
@@ -201,7 +211,8 @@ class OglBokehProcessor {
         try {
             val focus = resolveFocus(lowResDepthMap, focusX, focusY, automaticSubject, portrait)
             val halfFloatOutput = originalImage.config == Bitmap.Config.RGBA_F16
-            val linearInput = originalImage.colorSpace?.id ==
+            val colorSpace = originalImage.colorSpace
+            val linearInput = colorSpace?.id ==
                 ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB).id
             val renderImage = lilacWorkingImage(originalImage, photoLongEdge)
                 ?.also { workingImage = it } ?: originalImage
@@ -254,8 +265,6 @@ class OglBokehProcessor {
                     PortraitTexture(
                         MatteTexture(track(createPortraitMatteTexture(it.matte.base)), it.matte.base.region),
                         LensBlurFocalRange.depthCode(it.representativeDisparity) / 255f,
-                        width,
-                        height,
                         it.matte.detail?.let { detail ->
                             MatteTexture(track(createPortraitMatteTexture(detail)), detail.region)
                         },
@@ -268,6 +277,22 @@ class OglBokehProcessor {
                 }.scaledWidth(focalWidthScale)
                 PLog.d(TAG, "Lens blur focal range: $focalRange")
                 val depthSubmittedAtMs = SystemClock.elapsedRealtime()
+                val focalLayer = if (portraitTexture == null) {
+                    LensBlurFocalMatte.estimate(originalImage, lowResDepthMap, focalRange)
+                        ?.let { layer ->
+                            val rgbEncoding = when {
+                                colorSpace == null || colorSpace.isSrgb -> 1
+                                linearInput || colorSpace.id == ColorSpace.get(ColorSpace.Named.LINEAR_SRGB).id -> 2
+                                else -> 0
+                            }
+                            FocalLayerTextures(
+                                createFocalLayerTexture(layer),
+                                if (rgbEncoding == 0) null else createFocalGuideGridTexture(layer),
+                                rgbEncoding,
+                            )
+                        }
+                } else null
+                val matteFinishedAtMs = SystemClock.elapsedRealtime()
 
                 val guideStartedAtMs = SystemClock.elapsedRealtime()
                 val (guideTex, highlightScale) = renderHighlightGuide(framebuffer, inputTex, renderImage, linearInput)
@@ -282,7 +307,7 @@ class OglBokehProcessor {
                     val refinedDepth = renderRefinedDepth(guidedDepthTex, domainWidth, domainHeight, domain.level)
                     val cocTexture = renderCoc(
                         framebuffer, refinedDepth, domain, domainWidth, domainHeight, focalRange, params, layout,
-                        portraitTexture,
+                        portraitTexture, focalLayer, inputTex, width, height,
                     )
                     release(refinedDepth)
                     DomainTargets(
@@ -299,6 +324,10 @@ class OglBokehProcessor {
                     release(it.base.texture)
                     it.detail?.let { detail -> release(detail.texture) }
                 }
+                focalLayer?.let {
+                    release(it.coverage)
+                    it.guideGrid?.let(::release)
+                }
 
                 val bandRows = buildBandCoverage(targets, layout)
                 val activeMask = bandRows.fold(0) { mask, rows -> rows.fold(mask, Int::or) }
@@ -310,8 +339,9 @@ class OglBokehProcessor {
                 val outputTex = track(createStorageTexture(width, height, outputFormat))
                 renderStrips(
                     targets, layout, params, nearBands, farBands, bandRows, inputTex, guideTex, highlightScale,
-                    width, height, outputTex, outputFormat, linearInput, tangentialSwirl, portrait != null,
-                    isCancelled,
+                    width, height, outputTex, outputFormat, linearInput, tangentialSwirl,
+                    hasSharpLayer = portraitTexture != null || focalLayer != null,
+                    isCancelled = isCancelled,
                 )
                 val stripsSubmittedAtMs = SystemClock.elapsedRealtime()
                 release(guideTex)
@@ -341,6 +371,7 @@ class OglBokehProcessor {
                     "Lens blur completed: nearBands=$nearBands, farBands=$farBands, " +
                         "total=${readbackFinishedAtMs - startedAtMs}ms, " +
                         "depthSubmit=${depthSubmittedAtMs - renderStartedAtMs}ms, " +
+                        "focalMatte=${matteFinishedAtMs - depthSubmittedAtMs}ms, " +
                         "highlightGuide=${guideFinishedAtMs - guideStartedAtMs}ms, " +
                         "cocAndBandCoverage=${cocFinishedAtMs - cocStartedAtMs}ms, " +
                         "stripsSubmit=${stripsSubmittedAtMs - cocFinishedAtMs}ms, " +
@@ -412,9 +443,10 @@ class OglBokehProcessor {
             uniform1f(program, "uMaxRadius", maxRadius)
             // Row bands, paced one at a time, keep the UI renderer's GPU slots open.
             GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+            val bandRows = if (DeviceQuirks.isLilac) LILAC_COMPOSITE_BAND_ROWS else OUTPUT_BAND_ROWS
             var bandRow = 0
             while (bandRow < height) {
-                val rows = min(OUTPUT_BAND_ROWS, height - bandRow)
+                val rows = min(bandRows, height - bandRow)
                 paced("lens blur composite") {
                     GLES30.glScissor(0, bandRow, width, rows)
                     drawQuad(program)
@@ -445,8 +477,7 @@ class OglBokehProcessor {
             null
         }
         if (portrait != null && point == null) {
-            val disparity = portrait.representativeDisparity
-            return FocusTarget.Matte(LensBlurFocalRange.forSubject(disparity, disparity))
+            return FocusTarget.Matte(portrait.focusRange)
         }
         if (point != null) return point
         val subject = automaticSubject ?: DepthBokehSubject.detect(depth)
@@ -654,13 +685,29 @@ class OglBokehProcessor {
                 uniform1f(slidingProgram, "uRangeSigmaBins", DEPTH_MEDIAN_SIGMA_BINS)
                 uniform1f(slidingProgram, "uEdgeWeight", DEPTH_MEDIAN_EDGE_WEIGHT)
                 uniform1i(slidingProgram, "uGroupRowOffset", band)
-                profileDispatch("depth.medianSliding", groupsX, slidingGroupsPerBand)
-                memoryBarrier(GLES31.GL_COMMAND_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+                val slidingGroupsX = if (DeviceQuirks.isLilac) LILAC_MEDIAN_SLIDING_GROUPS_X else groupsX
+                for (firstGroup in 0 until groupsX step slidingGroupsX) {
+                    uniform1i(slidingProgram, "uGroupColumnOffset", firstGroup)
+                    profileDispatch("depth.medianSliding", min(slidingGroupsX, groupsX - firstGroup), slidingGroupsPerBand)
+                    memoryBarrier(GLES31.GL_COMMAND_BARRIER_BIT or GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+                }
 
                 useProgram(tileProgram)
                 uniform1f(tileProgram, "uRangeSigmaBins", DEPTH_MEDIAN_SIGMA_BINS)
                 uniform1f(tileProgram, "uEdgeWeight", DEPTH_MEDIAN_EDGE_WEIGHT)
-                profilePass("depth.medianRadix") { GLES31.glDispatchComputeIndirect(0) }
+                if (DeviceQuirks.isLilac) {
+                    // The tile count is read back so the tiles can go in several short dispatches.
+                    memoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
+                    val tiles = readIntBuffer(tileList, TILE_LIST_HEADER_WORDS)[0]
+                    for (firstTile in 0 until tiles step LILAC_MEDIAN_TILES_PER_DISPATCH) {
+                        uniform1i(tileProgram, "uTileOffset", firstTile)
+                        profileDispatch("depth.medianRadix", min(LILAC_MEDIAN_TILES_PER_DISPATCH, tiles - firstTile), 1)
+                        memoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+                    }
+                } else {
+                    uniform1i(tileProgram, "uTileOffset", 0)
+                    profilePass("depth.medianRadix") { GLES31.glDispatchComputeIndirect(0) }
+                }
                 passTiming?.let { timing ->
                     memoryBarrier(GLES31.GL_BUFFER_UPDATE_BARRIER_BIT)
                     val radixTiles = readIntBuffer(tileList, TILE_LIST_HEADER_WORDS)[0]
@@ -739,6 +786,10 @@ class OglBokehProcessor {
         params: LensBlurParams,
         layout: LensBlurLayout,
         portrait: PortraitTexture?,
+        focalLayer: FocalLayerTextures?,
+        inputTex: Int,
+        originalWidth: Int,
+        originalHeight: Int,
     ): Int {
         val cocTex = track(createRenderTexture(width, height, filterNearest = false))
         bindTargets(framebuffer, cocTex)
@@ -747,10 +798,15 @@ class OglBokehProcessor {
         useProgram(cocProgramId)
         bindSampler(cocProgramId, "uDepthTexture", 0, refinedDepthTex)
         bindPortraitDepth(cocProgramId, refinedDepthTex, portrait)
+        bindSampler(cocProgramId, "uFocalLayer", 3, focalLayer?.coverage ?: refinedDepthTex)
+        bindSampler(cocProgramId, "uFocalGuideGrid", 4, focalLayer?.guideGrid ?: refinedDepthTex)
+        bindSampler(cocProgramId, "uFocalColorGuide", 5, inputTex)
+        uniform1i(cocProgramId, "uHasFocalLayer", if (focalLayer == null) 0 else 1)
+        uniform1i(cocProgramId, "uFocalRgbEncoding", focalLayer?.rgbEncoding ?: 0)
         setCocUniforms(cocProgramId, focalRange, params)
         uniform1f(cocProgramId, "uSpreadCap", SPREAD_CAP_PIXELS / layout.maxRadiusFull)
         uniform1f(cocProgramId, "uMaxRadius", layout.maxRadiusFull)
-        uniform2i(cocProgramId, "uOriginalSize", portrait?.width ?: width, portrait?.height ?: height)
+        uniform2i(cocProgramId, "uOriginalSize", originalWidth, originalHeight)
         uniform1i(cocProgramId, "uHalfDomain", if (domain.level == 0) 0 else 1)
         profilePass("coc.signed") { drawQuad(cocProgramId) }
         requireNoGlError("lens blur CoC")
@@ -856,7 +912,7 @@ class OglBokehProcessor {
         outputFormat: Int,
         linearInput: Boolean,
         tangentialSwirl: Boolean,
-        hasPortrait: Boolean,
+        hasSharpLayer: Boolean,
         isCancelled: () -> Boolean = { false },
     ) {
         val stripPixels = width.toLong() * STRIP_ROWS
@@ -924,7 +980,7 @@ class OglBokehProcessor {
                             scatter(
                                 target, deltaBuffers[index], strip, nearField, band, params,
                                 layout, inputTex, guideTex, guideScale, boostRadius,
-                                linearInput, colorFixedScale, tangentialSwirl, fullCocTex, hasPortrait,
+                                linearInput, colorFixedScale, tangentialSwirl, fullCocTex, hasSharpLayer,
                             )
                             if (target.domain.level == 0) {
                                 integrate(deltaBuffers[index], bandBuffer, target.width, rows, true, colorFixedScale)
@@ -950,7 +1006,7 @@ class OglBokehProcessor {
                         throw java.util.concurrent.CancellationException("lens blur replaced by a newer one")
                     }
                 }
-                if (nearField && hasPortrait) {
+                if (nearField && hasSharpLayer) {
                     paced("lens blur sharp layer") {
                         sharpBlend(sceneBuffer, inputTex, fullCocTex, width, stripRow, stripRows, linearInput)
                     }
@@ -997,7 +1053,7 @@ class OglBokehProcessor {
         val sourceLow = max(0, rowLow - reach)
         val sourceHigh = min(target.height, rowHigh + reach)
         val sourceGroups = GlesComputeWorkGroup.imageGroupCount(sourceHigh - sourceLow)
-        return DomainStrip(index, rowLow, rowHigh, sourceLow, sourceGroups)
+        return DomainStrip(index, rowLow, rowHigh, sourceLow, sourceGroups, reach)
     }
 
     private fun scatter(
@@ -1016,7 +1072,7 @@ class OglBokehProcessor {
         colorFixedScale: Float,
         tangentialSwirl: Boolean,
         fullCocTex: Int,
-        hasPortrait: Boolean,
+        hasSharpLayer: Boolean,
     ) {
         val domain = target.domain
         val program = scatterProgramId
@@ -1027,9 +1083,8 @@ class OglBokehProcessor {
         bindSampler(program, "uInputTexture", 1, inputTex)
         bindSampler(program, "uGuideTexture", 2, guideTex)
         bindSampler(program, "uFullCocTexture", 3, fullCocTex)
-        uniform1i(program, "uHasPortrait", if (hasPortrait) 1 else 0)
+        uniform1i(program, "uHasSharpLayer", if (hasSharpLayer) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uDomainSize"), target.width, target.height)
-        uniform1i(program, "uSourceRow", strip.sourceLow)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uStripRows"), strip.rowLow, strip.rowHigh)
         uniform1i(program, "uNearField", if (nearField) 1 else 0)
         uniform4f(program, "uBandTent", band)
@@ -1043,12 +1098,22 @@ class OglBokehProcessor {
         uniform1i(program, "uTangentialSwirl", if (tangentialSwirl) 1 else 0)
         uniform1f(program, "uColorFixedScale", colorFixedScale)
         uniform1i(program, "uLinearInput", if (linearInput) 1 else 0)
-        profileDispatch(
-            "strips.scatter",
-            GlesComputeWorkGroup.imageGroupCount(target.width),
-            strip.sourceGroups,
-        )
-        memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+        val groupsX = GlesComputeWorkGroup.imageGroupCount(target.width)
+        val tile = GlesComputeWorkGroup.IMAGE_TILE_SIZE
+        val groupRowsPerDispatch = if (DeviceQuirks.isLilac) {
+            (LILAC_SCATTER_SAMPLES_PER_DISPATCH / (groupsX.toLong() * tile * tile * (2 * strip.reach + 1)))
+                .toInt().coerceIn(1, strip.sourceGroups)
+        } else {
+            strip.sourceGroups
+        }
+        var firstGroup = 0
+        while (firstGroup < strip.sourceGroups) {
+            val groups = min(groupRowsPerDispatch, strip.sourceGroups - firstGroup)
+            uniform1i(program, "uSourceRow", strip.sourceLow + firstGroup * tile)
+            profileDispatch("strips.scatter", groupsX, groups)
+            memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+            firstGroup += groups
+        }
     }
 
     /** Delta / integrated rows of one strip in a 2^-level domain, including the upsample's apron. */
@@ -1293,7 +1358,26 @@ class OglBokehProcessor {
      */
     private fun memoryBarrier(bits: Int) {
         GLES31.glMemoryBarrier(bits)
-        if (DeviceQuirks.isLilac) GLES30.glFinish()
+        if (DeviceQuirks.isLilac) finishAndYieldToUi()
+    }
+
+    private var gpuSliceStartNs = 0L
+
+    /**
+     * The XZ1 Compact's GPU does not interrupt a running pass for the UI's frame. A UI frame stuck
+     * behind a long pass is taken for a GPU hang: the kernel skips it, the screen shows garbage and
+     * HWUI eventually aborts. The blur's passes there are cut to about 10 ms each, and after each
+     * one the GPU stays free for about as long as the pass took, so UI frames run in between.
+     */
+    private fun finishAndYieldToUi() {
+        GLES30.glFinish()
+        val busyMs = (System.nanoTime() - gpuSliceStartNs) / 1_000_000L
+        try {
+            Thread.sleep(busyMs.coerceIn(1L, LILAC_MAX_UI_YIELD_MS))
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        gpuSliceStartNs = System.nanoTime()
     }
 
     private fun ceilDiv(value: Int, divisor: Int): Int = (value + divisor - 1) / divisor
@@ -1431,6 +1515,60 @@ class OglBokehProcessor {
     private fun createPortraitMatteTexture(coverage: SubjectMask): Int {
         return createR8Texture(coverage.width, coverage.height, GLES30.GL_LINEAR, "portrait matte") { buffer ->
             coverage.values.forEach { alpha -> buffer.put(round(alpha * 255f).toInt().toByte()) }
+        }
+    }
+
+    private fun createFocalLayerTexture(layer: LensBlurFocalMatte.Result): Int {
+        val texture = track(createStorageTexture(layer.width, layer.height, GLES30.GL_RGBA8))
+        val buffer = LargeDirectBuffer.allocate(layer.pixels.size.toLong(), "OGL focal matte upload")
+            ?: error("Unable to allocate focal matte upload buffer")
+        try {
+            for (index in layer.pixels.indices step 4) {
+                val coverage = layer.pixels[index].toInt() and 0xff
+                val depth = layer.pixels[index + 1].toInt() and 0xff
+                val weight = layer.pixels[index + 2].toInt() and 0xff
+                // Keep interpolation at the edge of the trimap from importing an unused depth.
+                buffer.put(((coverage * weight + 127) / 255).toByte())
+                buffer.put(((depth * weight + 127) / 255).toByte())
+                buffer.put(weight.toByte())
+                buffer.put(0xff.toByte())
+            }
+            buffer.flip()
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0, layer.width, layer.height,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buffer,
+            )
+            requireNoGlError("lens blur focal matte upload")
+            return texture
+        } finally {
+            LargeDirectBuffer.free(buffer)
+        }
+    }
+
+    private fun createFocalGuideGridTexture(layer: LensBlurFocalMatte.Result): Int {
+        val texture = track(createStorageTexture(layer.width, layer.height, GLES30.GL_RGBA8))
+        val buffer = LargeDirectBuffer.allocate(layer.guideRgb.size.toLong() * 4, "OGL focal guide grid upload")
+            ?: error("Unable to allocate focal guide grid upload buffer")
+        try {
+            for (color in layer.guideRgb) {
+                buffer.put((color ushr 16).toByte())
+                buffer.put((color ushr 8).toByte())
+                buffer.put(color.toByte())
+                buffer.put(0xff.toByte())
+            }
+            buffer.flip()
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0, layer.width, layer.height,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buffer,
+            )
+            requireNoGlError("lens blur focal guide grid upload")
+            return texture
+        } finally {
+            LargeDirectBuffer.free(buffer)
         }
     }
 
@@ -1667,7 +1805,7 @@ class OglBokehProcessor {
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, indexBufferId)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, 6, GLES30.GL_UNSIGNED_SHORT, 0)
         // Draw passes feed compute passes too; see memoryBarrier.
-        if (DeviceQuirks.isLilac) GLES30.glFinish()
+        if (DeviceQuirks.isLilac) finishAndYieldToUi()
 
         if (posLoc >= 0) GLES30.glDisableVertexAttribArray(posLoc)
         if (texLoc >= 0) GLES30.glDisableVertexAttribArray(texLoc)

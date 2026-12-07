@@ -20,6 +20,9 @@ import com.hinnka.mycamera.camera.IszRawDngMetadataCorrections
 import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.MultiFrameConfig
 import com.hinnka.mycamera.camera.NoiseReductionLevel
+import com.hinnka.mycamera.camera.PhotoCaptureIntent
+import com.hinnka.mycamera.camera.PhotoCaptureOptions
+import com.hinnka.mycamera.camera.PhotoCaptureTemplate
 import com.hinnka.mycamera.camera.RawCaptureFormat
 import com.hinnka.mycamera.camera.RawPreviewStream
 import com.hinnka.mycamera.camera.VendorCaptureSettingsByLens
@@ -30,6 +33,7 @@ import com.hinnka.mycamera.model.AppAppearance
 import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.LutSelectorMode
+import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.processor.MgcRawMaxMode
 import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.raw.CanonPictureStyle
@@ -39,6 +43,7 @@ import com.hinnka.mycamera.raw.HncsProfileManager
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
+import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
 import com.hinnka.mycamera.raw.RawExposureTargetOverrides
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
@@ -133,6 +138,10 @@ class UserPreferences internal constructor(
             videoIsFromLastRun = false
             storedCaptureMode = value
         }
+    var photoCaptureTemplate by enum("photo_capture_template", PhotoCaptureTemplate.STILL_CAPTURE)
+    var photoCaptureIntent by enum("photo_capture_intent", PhotoCaptureIntent.DEFAULT)
+    val photoCaptureOptions: PhotoCaptureOptions
+        get() = PhotoCaptureOptions(photoCaptureTemplate, photoCaptureIntent)
     var aspectRatio by string("aspect_ratio", "RATIO_4_3")
 
     /**
@@ -255,7 +264,6 @@ class UserPreferences internal constructor(
     var multipleExposureCount by int("multiple_exposure_count", 2, normalize = { it.coerceIn(2, 9) })  // 多重曝光张数
     var photoQuality by int("photo_quality", 95)  // 照片质量: 90, 95, 100
     var enableDevelopAnimation by bool("enable_develop_animation", false)  // 是否启用拍摄后的显影动画
-    var colorPaletteEnabled by bool("color_palette_enabled", false)
     var autoRotateEnabled by bool("auto_rotate_enabled", true)  // App 内界面元素是否跟随设备方向自适应旋转
     var applyUltraHDR by bool("apply_ultra_hdr", false)  // 是否应用 Ultra HDR 策略
     var useP010 by bool("use_p010", false)
@@ -287,6 +295,11 @@ class UserPreferences internal constructor(
     // Portrait lens effect, a BokehStyle persisted name; "BUBBLE" is the Natural style.
     var portraitBokehStyle by string("portrait_bokeh_style", "BUBBLE")
     var defaultVirtualAperture by float("default_virtual_aperture", 0f)  // 默认虚化光圈，0表示关闭
+    var defaultBokehStyle by KeyField(
+        stringPreferencesKey("default_bokeh_style"), BokehStyle.NATURAL,
+        decode = { BokehStyle.fromPersistedName(it) },
+        encode = { it.persistedName },
+    )
     var useHdrScreenMode by bool("use_hdr_screen_mode", true)
     var deleteExported by bool("delete_exported", true)
     // The gallery explained what Add to Lilac does; later presses add at once.
@@ -348,11 +361,25 @@ class UserPreferences internal constructor(
         else p[K.RAW_TUNING_CONFIGURATION] = remapped.toJson()
     }
 
-    internal fun resetRawTuning() {
-        rawTuningProfileId = RawTuningProfileManager.DEFAULT_PROFILE_ID
-        rawTuningConfiguration = RawTuningConfiguration.empty
+    internal fun isRawTuningModified(baseline: RawTuningConfiguration): Boolean {
+        if (rawAdaptiveExposureModeOverride != null || rawShortExposureTargetEv != null || rawLongExposureTargetEv != null) {
+            return true
+        }
+        val aliases = iszLensIdAliases.legacyIszIdRemaps()
+        return !rawTuningConfiguration.remapLensIds(aliases).hasSameOverridesAs(baseline.remapLensIds(aliases))
+    }
+
+    internal fun applyRawTuningProfile(profileId: String, configuration: RawTuningConfiguration) {
+        rawTuningProfileId = profileId
+        rawTuningConfiguration = configuration
+        rawAdaptiveExposureModeOverride = null
+        rawShortExposureTargetEv = null
+        rawLongExposureTargetEv = null
         mutablePreferences().removeLegacyRawTuningKeys()
     }
+
+    internal fun resetRawTuning() =
+        applyRawTuningProfile(RawTuningProfileManager.DEFAULT_PROFILE_ID, RawTuningConfiguration.empty)
 
     var rawNoiseProfileId: String
         get() = rawTuningConfiguration.settingsForLens(null).rawNoiseProfileId
@@ -405,10 +432,8 @@ class UserPreferences internal constructor(
             hncsColorMatchingEnabled = p[K.RAW_HNCS_COLOR_MATCHING_KEY] ?: true,
             canonUseR5ColorMatrix = p[K.RAW_CANON_USE_R5_COLOR_MATRIX_KEY] ?: false,
             leicaUseM9ColorMatrix = p[K.RAW_LEICA_USE_M9_COLOR_MATRIX_KEY] ?: false,
-        ).withAdaptiveExposureMode(resolveRawAdaptiveExposureMode(p))
-    }) { p, value ->
-        val mode = resolveRawAdaptiveExposureMode(p)
-        val v = value.withAdaptiveExposureMode(mode)
+        ).withAdaptiveExposureMode(rawAdaptiveExposureModeForLens(null))
+    }) { p, v ->
         p[K.RAW_AGX_BLACK_RELATIVE_EXPOSURE_KEY] = v.agxBlackRelativeExposure
         p[K.RAW_AGX_WHITE_RELATIVE_EXPOSURE_KEY] = v.agxWhiteRelativeExposure
         p[K.RAW_AGX_TOE_KEY] = v.agxToe
@@ -425,11 +450,17 @@ class UserPreferences internal constructor(
         p[K.RAW_CANON_USE_R5_COLOR_MATRIX_KEY] = v.canonUseR5ColorMatrix
         p[K.RAW_LEICA_USE_M9_COLOR_MATRIX_KEY] = v.leicaUseM9ColorMatrix
     }
-    var rawAdaptiveExposureMode: RawAdaptiveExposureMode by stored({ p ->
-        resolveRawAdaptiveExposureMode(p)
+    var rawAdaptiveExposureModeOverride: RawAdaptiveExposureMode? by stored({ p ->
+        RawAdaptiveExposureMode.parsePersistedValue(p[K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY])
     }) { p, v ->
-        p[K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY] = v.persistedValue
+        p.put(K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY, v?.persistedValue)
     }
+    internal fun rawAdaptiveExposureModeForLens(
+        lensId: String?,
+        sensorSizeGroup: PhotonSensorSizeGroup? = null,
+    ): RawAdaptiveExposureMode = rawAdaptiveExposureModeOverride
+        ?: rawTuningConfiguration.settingsForLens(resolveIszCameraId(lensId), sensorSizeGroup).rawAdaptiveExposureMode
+
     /** 以下五项按 cameraId 存储 DNG 元数据校正。 */
     var rawBlackLevelModes: Map<String, String> by stored({ p -> parseMapString(p[K.RAW_BLACK_LEVEL_MODES_KEY]) }) { p, v ->
         p[K.RAW_BLACK_LEVEL_MODES_KEY] = serializeMapString(v)
@@ -620,6 +651,10 @@ class UserPreferences internal constructor(
     var rawMaxOutputScale: Float by commonRawTuning(RawTuningSettings::rawMaxOutputScale) { value ->
         copy(rawMaxOutputScale = MultiFrameConfig.normalizeOutputScale(value))
     }
+    /** RAW 色彩标定矩阵来源。 */
+    var rawColorCalibrationMode: RawColorCalibrationMode by stored({ p ->
+        RawColorCalibrationMode.fromName(p[K.RAW_COLOR_CALIBRATION_MODE])
+    }) { p, v -> p[K.RAW_COLOR_CALIBRATION_MODE] = v.name }
     /** 是否优先使用 HEIC 导出，开启时关闭 JPEG 4:4:4。 */
     var useHeicExport: Boolean by stored({ p -> p[K.USE_HEIC_EXPORT] ?: false }) { p, v ->
         p[K.USE_HEIC_EXPORT] = v
@@ -909,10 +944,6 @@ private class JsonField<T : Any>(
     }
 }
 
-private fun resolveRawAdaptiveExposureMode(p: Preferences): RawAdaptiveExposureMode {
-    return RawAdaptiveExposureMode.fromPersistedValue(p[K.RAW_ADAPTIVE_EXPOSURE_MODE_KEY])
-}
-
 private fun bool(key: String, default: Boolean): ReadWriteProperty<UserPreferences, Boolean> =
     KeyField(booleanPreferencesKey(key), default, { it }, { it })
 
@@ -1159,6 +1190,7 @@ internal object PreferenceKeys {
     val LEGACY_USE_SUPER_RESOLUTION = booleanPreferencesKey("use_super_resolution")
     val RAW_MAX_OUTPUT_SCALE = floatPreferencesKey("raw_max_output_scale")
     val RAW_OUTPUT_UPSCALE_MODE = stringPreferencesKey("raw_output_upscale_mode")
+    val RAW_COLOR_CALIBRATION_MODE = stringPreferencesKey("raw_color_calibration_mode")
     val LEGACY_RAW_SUPER_RESOLUTION_SCALE = floatPreferencesKey("raw_super_resolution_scale")
     val USE_HEIC_EXPORT = booleanPreferencesKey("use_heic_export")
     val USE_JPEG_444_EXPORT = booleanPreferencesKey("use_jpeg_444_export")

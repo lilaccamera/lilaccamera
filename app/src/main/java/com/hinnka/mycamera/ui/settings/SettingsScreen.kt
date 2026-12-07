@@ -497,7 +497,6 @@ fun SettingsScreen(
         hdrPlusBracketExposureEnabled
     var multipleExposureCount by rememberPreference(UserPreferences::multipleExposureCount)
     var enableDevelopAnimation by rememberPreference(UserPreferences::enableDevelopAnimation)
-    var colorPaletteEnabled by rememberPreference(UserPreferences::colorPaletteEnabled)
     var autoRotateEnabled by rememberPreference(UserPreferences::autoRotateEnabled)
     val developAnimationStyle by preferenceValue { it.developAnimationStyle }
     var zoomControl by rememberPreference(UserPreferences::zoomControl)
@@ -2549,15 +2548,6 @@ fun SettingsScreen(
                                 galleryIcon = it
                                 galleryLauncherIconPref = it
                             }
-                        )
-
-                        SettingsRowDivider()
-
-                        SwitchSettingItem(
-                            title = stringResource(R.string.settings_color_palette),
-                            description = stringResource(R.string.settings_color_palette_description),
-                            checked = colorPaletteEnabled,
-                            onCheckedChange = { colorPaletteEnabled = it }
                         )
 
                         SettingsRowDivider()
