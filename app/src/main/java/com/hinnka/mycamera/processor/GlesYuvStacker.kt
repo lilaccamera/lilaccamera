@@ -299,6 +299,8 @@ class GlesYuvStacker(
     // compare against unaligned side frames with `adb shell setprop debug.photon.yuv_stack.hdr_align off`.
     private val hdrSideAlignEnabled = !(RawStackRuntimeDebug.enabled &&
         SystemPropertiesUtil.get("debug.photon.yuv_stack.hdr_align")?.trim()?.lowercase() == "off")
+    private val hdrSpatialMerge = RawStackRuntimeDebug.enabled &&
+        SystemPropertiesUtil.get("debug.photon.yuv_stack.hdr_merge")?.trim()?.lowercase() == "spatial"
     // The reference frame counts fully; each other frame adds its mean merge weight.
     private var mergedWeightSum = 1.0
 
@@ -399,8 +401,8 @@ class GlesYuvStacker(
         }
 
         // The 0 EV frames merge as a plain Sabre stack; the bright and dark frames only borrow its alignment.
-        sabreMode = true
-        timing.start("mode=HDR-Sabre input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=compute-rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
+        sabreMode = !hdrSpatialMerge
+        timing.start("mode=HDR-${if (sabreMode) "Sabre" else "Spatial"} input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=compute-rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
         var succeeded = false
         val startTime = System.currentTimeMillis()
         val originalThreadPriority = GlesGpuScheduler.lowerCurrentThreadPriority(TAG)
@@ -427,9 +429,14 @@ class GlesYuvStacker(
             val curPyramid = timing.cpu("allocate.currentPyramid") { createPyramid(linearSampling = true) }
             prepareGuideAndPyramid(refY, refCbCr, referenceGuideTexture, refPyramid, 1.0f)
             val referenceAlignmentProducts = buildReferenceAlignmentProducts(refPyramid)
-            prepareSabreNoiseAndCovariance(refY, refCbCr, referenceGuideTexture, referenceGuideNoiseTexture)
-            clearSabreAccumulators()
-            accumulateSabreFrame(refY, refCbCr, isReference = true)
+            if (sabreMode) {
+                prepareSabreNoiseAndCovariance(refY, refCbCr, referenceGuideTexture, referenceGuideNoiseTexture)
+                clearSabreAccumulators()
+                accumulateSabreFrame(refY, refCbCr, isReference = true)
+            } else {
+                clearAccumulator()
+                accumulateFrame(refY, refCbCr, isReference = true, currentToReferenceScale = 1.0f)
+            }
             timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
 
             for ((index, frame) in frames.withIndex()) {
@@ -447,7 +454,10 @@ class GlesYuvStacker(
                 )
 
                 when (frame.role) {
-                    HdrFrameRole.ZERO_EV -> {
+                    HdrFrameRole.ZERO_EV -> if (!sabreMode) {
+                        prepareSpatialTemporalFrame(refPyramid, curPyramid, referenceAlignmentProducts, currentToReferenceScale)
+                        accumulateFrame(curY, curCbCr, isReference = false, currentToReferenceScale = currentToReferenceScale)
+                    } else {
                         prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, curPyramid, 1.0f)
                         val alignment = alignPyramids(refPyramid, curPyramid, referenceAlignmentProducts)
                         mergeAlignmentTexture = alignment.texture
@@ -484,7 +494,7 @@ class GlesYuvStacker(
                 return null
             }
             timing.frame("output")
-            if (outputUpscaleEnabled) resolveSabreAccumulator()
+            if (sabreMode && outputUpscaleEnabled) resolveSabreAccumulator()
             renderAccumulatorToTexture(
                 accumulatorTexture = currentAccumulatorTexture,
                 targetTexture = hdrZeroTexture,
