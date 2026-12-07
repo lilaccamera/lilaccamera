@@ -6811,6 +6811,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     brightenGain = settings.state.nightBrightenGain,
                 )
             }
+            // A failed RAW merge returns without writing an image; it must not count as saved.
+            if (isRawStack && !withContext(Dispatchers.IO) { GalleryManager.hasSavedImage(context, photoId) }) {
+                PLog.e(TAG, "Failed to save burst image")
+                return
+            }
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")
             markCapturedThumbnailSaved(settings, photoId)
             _imageSavedEvent.emit(photoId)
