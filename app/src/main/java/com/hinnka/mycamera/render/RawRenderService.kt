@@ -133,8 +133,10 @@ class RawRenderService : Service() {
                 chromaNoiseReductionValue = job.chromaNoiseReductionValue,
                 photoQuality = job.photoQuality,
                 shouldAutoSave = job.shouldAutoSave && !job.exported,
-                captureExposureInputs = job.exposureInputs(viewfinder),
+                captureExposureInputs = if (job.mergedBurst) null else job.exposureInputs(viewfinder),
                 rawNoiseProfileId = job.rawNoiseProfileId,
+                mergeSharpenTuningSnr = job.mergeSharpenTuningSnr,
+                mergeSharpenAttenuationScale = job.mergeSharpenAttenuationScale,
                 onJpegSaved = {
                     if (RenderJob.write(this, current.copy(jpegDone = true))) {
                         current = current.copy(jpegDone = true)

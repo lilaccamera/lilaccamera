@@ -38,6 +38,13 @@ data class RenderJob(
     val sceneExposureDeviceLimits: RawSceneExposureDeviceLimits?,
     val maxHdrRatio: Float?,
     val portraitMask: PortraitMask?,
+    /**
+     * A merged RAW burst: its DNG already holds the merge's prepared profile, so the render takes
+     * no capture exposure inputs, and applies the merge's own sharpen tuning below.
+     */
+    val mergedBurst: Boolean = false,
+    val mergeSharpenTuningSnr: Float? = null,
+    val mergeSharpenAttenuationScale: Float? = null,
     val version: Int = VERSION,
     val state: State = State.QUEUED,
     /** Counted by the `:queue` process's queue, never by the render. */
@@ -102,14 +109,16 @@ data class RenderJob(
     // Gson skips constructors, so a field missing from the file is null even when typed non-null.
     @Suppress("SENSELESS_COMPARISON")
     private fun isValid(expectedPhotoId: String): Boolean =
-        version == VERSION && photoId == expectedPhotoId && state != null &&
+        // Version 1 files lack the merged-burst fields, which Gson then leaves at false and null.
+        version in 1..VERSION && photoId == expectedPhotoId && state != null &&
             rawNoiseProfileId != null &&
             aspectRatio != null && AspectRatio.valueOfOrNull(aspectRatio) != null &&
             runCatching { portraitMask?.toSnapshot() }.isSuccess
 
     companion object {
         private const val TAG = "RenderJob"
-        const val VERSION = 1
+        /** 2 added the merged-burst fields; older apps reject such jobs instead of rendering them as single frames. */
+        const val VERSION = 2
         const val JOB_FILE = "render_job.json"
         const val VIEWFINDER_FILE = "viewfinder.jpg"
         private const val VIEWFINDER_QUALITY = 95

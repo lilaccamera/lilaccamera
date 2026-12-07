@@ -94,6 +94,8 @@ import com.hinnka.mycamera.render.RenderLook
 import com.hinnka.mycamera.render.RenderQueue
 import com.hinnka.mycamera.raw.RawExposureTargetOverrides
 import com.hinnka.mycamera.raw.RawPhotonHdrMetadata
+import com.hinnka.mycamera.BuildConfig
+import com.hinnka.mycamera.utils.SystemPropertiesUtil
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
 import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.fotufilm.FotufilmDocumentStorage
@@ -163,6 +165,13 @@ object GalleryManager {
     private const val DNG_FILE = "original.dng"
     /** False brings back the in-memory single-frame RAW render in the camera process (compare tests). */
     private const val QUEUE_SINGLE_FRAME_RAW_RENDERS = true
+    /**
+     * Merged RAW bursts render in the `:render` process. Debug builds: `debug.lilac.render.merged_raw camera`
+     * brings back the in-memory render in the camera process for comparisons.
+     */
+    private val queueMergedRawRenders: Boolean
+        get() = !(BuildConfig.DEBUG &&
+            SystemPropertiesUtil.get("debug.lilac.render.merged_raw")?.trim()?.lowercase() == "camera")
     private const val AI_DENOISE_FILE = "ai_denoise.jpg"
     private const val THUMBNAIL_FILE = "thumbnail.jpg"
     private const val CAMERA_JPEG_FILE_SUFFIX = "CameraJPEG"
@@ -4935,6 +4944,47 @@ object GalleryManager {
                     onMetadata = { raw -> updatedMetadata = updatedMetadata.merge(raw) },
                 )
 
+                if (queueMergedRawRenders) {
+                    // The merge stays here; the `:render` process renders the merged DNG as
+                    // renderPersistedDng would, so the render's GPU driver memory never stays in
+                    // the camera process.
+                    if (!materializeAndPersistDng()) {
+                        PLog.e(TAG, "Failed to persist stacked RAW DNG for the render queue")
+                        return@withContext
+                    }
+                    saveMetadata(context, photoId, updatedMetadata)
+                    val job = RenderJob(
+                        photoId = photoId,
+                        aspectRatio = aspectRatio.name,
+                        rotation = rotation,
+                        exposureBias = exposureBias,
+                        sharpeningValue = sharpeningValue,
+                        noiseReductionValue = noiseReductionValue,
+                        chromaNoiseReductionValue = chromaNoiseReductionValue,
+                        photoQuality = photoQuality,
+                        shouldAutoSave = shouldAutoSave,
+                        rawNoiseProfileId = jpegRenderSettings.rawNoiseProfileId,
+                        viewfinderMirroredHorizontally = characteristics.get(
+                            CameraCharacteristics.LENS_FACING,
+                        ) == CameraCharacteristics.LENS_FACING_FRONT,
+                        viewfinderPreviewToCaptureRotationDegrees =
+                            viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
+                        sceneExposureDeviceLimits = RawSceneExposureDeviceLimits.fromCameraCharacteristics(characteristics),
+                        maxHdrRatio = resolveMlAeMaxHdrRatio(context),
+                        portraitMask = null,
+                        mergedBurst = true,
+                        mergeSharpenTuningSnr = finalStackResult.mgcSharpenTuningSnr,
+                        mergeSharpenAttenuationScale = finalStackResult.mgcSharpenAttenuationScale,
+                    )
+                    if (!RenderJob.write(context, job)) {
+                        PLog.e(TAG, "Render job for $photoId not written; the photo keeps its DNG only")
+                        return@withContext
+                    }
+                    PLog.i(TAG, "Merged RAW $photoId (${finalStackResult.mergedFrameCount} frames) saved as DNG; render queued")
+                    RenderQueue.start(context)
+                    return@withContext
+                }
+
                 val directBufferCompatible =
                     RawProcessor.canRenderDngBufferDirectly(
                         width = finalStackResult.width,
@@ -5268,6 +5318,9 @@ object GalleryManager {
         captureExposureInputs: RawCaptureExposureInputs? = null,
         /** Capture-time profile for a queued render; null reads the current preference. */
         rawNoiseProfileId: String? = null,
+        /** The merge's own sharpen tuning, for a merged burst's first render; null for later renders. */
+        mergeSharpenTuningSnr: Float? = null,
+        mergeSharpenAttenuationScale: Float? = null,
         /** Called once the final JPEG and its metadata are both saved, before the HDR outputs. */
         onJpegSaved: (suspend () -> Unit)? = null,
         /** Called once the auto-save export succeeded. */
@@ -5320,6 +5373,8 @@ object GalleryManager {
             rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
             rawCustomWhiteLevel = updatedMetadata.rawCustomWhiteLevel,
             sharpeningValue = rawSharpening,
+            processLocalMgcSharpenTuningSnr = mergeSharpenTuningSnr,
+            processLocalMgcSharpenAttenuationScale = mergeSharpenAttenuationScale,
             denoiseValue = rawNoiseReduction,
             chromaDenoiseValue = rawChromaNoiseReduction,
             rawDcpId = updatedMetadata.rawDcpId,
