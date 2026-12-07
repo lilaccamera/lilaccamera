@@ -2549,7 +2549,8 @@ class GlesYuvStacker(
         }
         val fusionWidth = gpuOutputWidth
         val fusionHeight = gpuOutputHeight
-        val maxLevel = (ln(min(fusionWidth, fusionHeight).toFloat()) / ln(2f)).toInt().coerceAtLeast(0)
+        // Stops at about 8 px: coarser levels blend a large flat highlight with the 0 EV frame's clipped white.
+        val maxLevel = (ln(min(fusionWidth, fusionHeight) / 8f) / ln(2f)).toInt().coerceAtLeast(0)
         val exposureScales = normalizeMertensExposureProducts(exposureProducts)
         val resultPyramid = ArrayList<MertensRenderTarget>(maxLevel + 1)
         var currentImages = inputTextures.map { MertensTextureLevel(fusionWidth, fusionHeight, it, owned = false) }
@@ -4210,10 +4211,9 @@ class GlesYuvStacker(
                         if (admissibleSum > 1e-6) {
                             weights = vec3(raw0.b, raw1.b, raw2.b) / admissibleSum;
                         } else {
-                            // No exposure contains recoverable highlight data.
-                            // Preserve the denoised zero-EV reference instead of
-                            // averaging equally with clipped side frames.
-                            weights = vec3(1.0, 0.0, 0.0);
+                            // Every exposure is past its highlight gate: the dark frame is the
+                            // least clipped (one channel at the top while its luma is far below).
+                            weights = vec3(0.0, 0.0, 1.0);
                         }
                     }
                 }
