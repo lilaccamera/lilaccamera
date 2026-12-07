@@ -7,6 +7,7 @@
         "zh": "无"
       },
       "path": "",
+      "isDefault": true,
       "isVip": false,
       "category": "Digital"
     },
@@ -18,7 +19,6 @@
       },
       "path": "digital/standard.plut",
       "category": "Digital",
-      "isDefault": true,
       "isVip": false
     },
     {
