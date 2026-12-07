@@ -73,7 +73,18 @@ class RawRenderService : Service() {
                 broadcast(photoId, currentStage)
             }
         }
+        // Gives the GPU to a shot at once; the queue renders the photo again (from its checkpoint) once the camera is idle.
+        val cameraWatcher = scope.launch {
+            while (isActive) {
+                if (RenderQueue.cameraHoldOn(this@RawRenderService)) {
+                    PLog.w(TAG, "Camera is shooting; stopping the render of $photoId")
+                    Process.killProcess(Process.myPid())
+                }
+                delay(CAMERA_CHECK_INTERVAL_MS)
+            }
+        }
         val result = render(photoId)
+        cameraWatcher.cancel()
         memoryTicker.cancel()
         broadcast(photoId, result)
         PLog.i(TAG, "Render of $photoId ${result.name.lowercase()}; ending the render process")
@@ -260,6 +271,8 @@ class RawRenderService : Service() {
         /** Total PSS of the render process in kB, an Int. */
         const val EXTRA_PSS_KB = "com.hinnka.mycamera.render.extra.PSS_KB"
         private const val MEMORY_REPORT_INTERVAL_MS = 2_000L
+        /** A stack's GPU merge starts about 0.5 s after the press; the render is gone before that. */
+        private const val CAMERA_CHECK_INTERVAL_MS = 200L
 
         // One job per process lifetime: the process exits after it.
         private val renderClaimed = AtomicBoolean(false)

@@ -52,11 +52,14 @@ object RenderQueue {
     private const val STATUS_SILENCE_MS = 5_000L
     /** From this many low-memory kills of one photo, the app tells the user how to let it finish. */
     const val MEMORY_HINT_KILLS = 2
-    /** Holds back new renders while Pro shots are taken; a render and a RAW capture together got renders killed. */
+    /**
+     * Holds back renders while the camera shoots and merges: a render beside a merge got renders killed,
+     * and a GPU fault with both running once rebooted the phone. A running render stops when a hold starts.
+     */
     private const val CAMERA_HOLD_FILE = "render_camera_hold"
     /** New renders start this long after the last Pro shot was saved. */
     private const val CAMERA_IDLE_MS = 5_000L
-    /** While a Pro shot is in flight; it ends early when the photo is saved, and by itself if a failure never says so. */
+    /** While a shot is in flight; it ends early when the photo is saved, and by itself if a failure never says so. */
     private const val CAMERA_BUSY_HOLD_MS = 60_000L
 
     /** `:queue` to main: the [Status] in [EXTRA_STATUS], the pending and failed ids in [EXTRA_PENDING_IDS], [EXTRA_FAILED_IDS]. */
@@ -227,11 +230,11 @@ object RenderQueue {
         context.sendBroadcast(Intent(ACTION_REQUEST_STATUS).setPackage(context.packageName))
     }
 
-    /**
-     * Main process: a Pro (RAW) shot was taken, so new renders wait until it is saved, at most
-     * [CAMERA_BUSY_HOLD_MS]. Photo mode shots never hold renders: their stacking has not collided with them.
-     */
-    fun holdForProShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+    /** Main process: a shot was taken, so renders wait until it is saved, at most [CAMERA_BUSY_HOLD_MS]. */
+    fun holdForShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+
+    /** Any process: true while the camera holds renders back. */
+    fun cameraHoldOn(context: Context) = cameraHoldLeftMs(context) > 0
 
     /** Main process: a photo finished in the camera; a hold still on ends [CAMERA_IDLE_MS] from now. */
     fun endCameraHoldSoon(context: Context) {
@@ -262,7 +265,7 @@ object RenderQueue {
         var logged = false
         while (!isPaused(context)) {
             if (withContext(Dispatchers.IO) { cameraHoldLeftMs(context) } == 0L) return
-            if (!logged) PLog.i(TAG, "Holding renders while a Pro shot is saved")
+            if (!logged) PLog.i(TAG, "Holding renders while a shot is saved")
             logged = true
             delay(500)
         }

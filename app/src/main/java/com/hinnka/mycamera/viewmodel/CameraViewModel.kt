@@ -3983,8 +3983,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawTuningConfiguration = settings.preferences.rawTuningConfiguration,
             photoCaptureOptions = settings.preferences.photoCaptureOptions,
         ) { id ->
-            // Only Pro: a RAW capture beside a render got renders killed; Photo mode stacking never did.
-            if (settings.state.useRaw && settings.state.isRawSupported) RenderQueue.holdForProShot(getApplication())
+            RenderQueue.holdForShot(getApplication())
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             if (captureForCaller != null) callerPhotoIds += settings.photoId
