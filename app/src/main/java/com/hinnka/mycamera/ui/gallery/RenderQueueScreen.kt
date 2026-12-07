@@ -32,7 +32,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Dp
+import com.hinnka.mycamera.ui.components.LabelledIcon
 import androidx.compose.ui.unit.dp
 import com.hinnka.mycamera.R
 import androidx.compose.foundation.Canvas
@@ -47,7 +49,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.ui.camera.ModeAmber
@@ -501,6 +502,7 @@ fun RenderQueuePhotoChip(
         if (!pause) RenderQueue.start(context)
         pauseAsked++
     }
+    val renderNow = stringResource(R.string.viewer_proc_render_now)
     val icon: @Composable () -> Unit
     val text: String
     var detail: String? = null
@@ -567,7 +569,7 @@ fun RenderQueuePhotoChip(
                 val ordinal = MessageFormat("{0,ordinal}", context.resources.configuration.locales[0]).format(arrayOf(position))
                 detail = stringResource(R.string.viewer_proc_in_line, ordinal)
                 val next = stringResource(R.string.viewer_proc_next)
-                button = stringResource(R.string.viewer_proc_render_now) to {
+                button = renderNow to {
                     scope.launch {
                         RenderQueue.renderNow(context, photoId)
                         reload++
@@ -580,19 +582,18 @@ fun RenderQueuePhotoChip(
     val description = stringResource(R.string.render_chip_description, listOfNotNull(text, detail).joinToString(" · "))
     if (vertical) {
         ProcessingColumn(modifier, icon, columnText ?: text, failed) {
-            button?.let { (label, action) -> RoundIconButton(buttonIcon, label, action.takeUnless { ghost }) }
-            RoundIconButton(AppIcons.ClockLine, description, onClick.takeUnless { ghost })
+            // "Render now" is too wide for the 56 dp column; "Render" says the same there.
+            val render = stringResource(R.string.viewer_proc_render)
+            button?.let { (label, action) ->
+                LabelledButton(buttonIcon, if (label == renderNow) render else label, action.takeUnless { ghost }, ColumnButtonWidth, label)
+            }
+            LabelledButton(AppIcons.ClockLine, stringResource(R.string.viewer_proc_queue), onClick.takeUnless { ghost }, ColumnButtonWidth, description)
         }
         return
     }
     ProcessingLine(modifier, icon, text, detail, failed) {
-        button?.let { (label, action) -> ViewerPill(onClick = action.takeUnless { ghost }, text = label) }
-        ViewerPill(
-            onClick = onClick.takeUnless { ghost },
-            text = stringResource(R.string.viewer_proc_queue),
-            trailing = AppIcons.ChevronRightLine,
-            description = description,
-        )
+        button?.let { (label, action) -> LabelledButton(buttonIcon, label, action.takeUnless { ghost }) }
+        LabelledButton(AppIcons.ClockLine, stringResource(R.string.viewer_proc_queue), onClick.takeUnless { ghost }, description = description)
     }
 }
 
@@ -650,21 +651,30 @@ private fun ProcessingColumn(
     }
 }
 
-/** A 44 dp round button with an [icon] only; [description] names it for TalkBack. Null [onClick] takes no touches. */
+/**
+ * A button in the viewer action row's style: an icon over its [label], [width] wide and 56 dp high. [description]
+ * names it for TalkBack. Null [onClick] takes no touches.
+ */
 @Composable
-private fun RoundIconButton(icon: ImageVector, description: String, onClick: (() -> Unit)?) {
+private fun LabelledButton(
+    icon: ImageVector,
+    label: String,
+    onClick: (() -> Unit)?,
+    width: Dp = 64.dp,
+    description: String = label,
+) {
     Box(
         Modifier
-            .size(44.dp)
-            .clip(CircleShape)
-            .background(com.hinnka.mycamera.ui.components.SonyDivider)
+            .size(width, 56.dp)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .semantics { contentDescription = description },
+            .clearAndSetSemantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = null, tint = SonyText, modifier = Modifier.size(20.dp))
+        LabelledIcon(icon = icon, label = label, tint = SonyText, shadowed = true)
     }
 }
+
+private val ColumnButtonWidth = 56.dp
 
 @Composable
 private fun LineStateIcon(icon: ImageVector, tint: Color) {
