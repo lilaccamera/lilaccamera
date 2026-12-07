@@ -569,7 +569,7 @@ fun RenderQueuePhotoChip(
                 val next = stringResource(R.string.viewer_proc_next)
                 button = stringResource(R.string.viewer_proc_render_now) to {
                     scope.launch {
-                        RenderQueue.renderNext(context, photoId)
+                        RenderQueue.renderNow(context, photoId)
                         reload++
                     }
                     android.widget.Toast.makeText(context, next, android.widget.Toast.LENGTH_SHORT).show()

@@ -73,11 +73,17 @@ class RawRenderService : Service() {
                 broadcast(photoId, currentStage)
             }
         }
-        // Gives the GPU to a shot at once; the queue renders the photo again (from its checkpoint) once the camera is idle.
+        // Gives the GPU to a shot, or to a photo asked for with Render now, at once; the queue renders this photo
+        // again (from its checkpoint) afterwards.
         val cameraWatcher = scope.launch {
             while (isActive) {
-                if (RenderQueue.cameraHoldOn(this@RawRenderService)) {
-                    PLog.w(TAG, "Camera is shooting; stopping the render of $photoId")
+                val why = when {
+                    RenderQueue.cameraHoldOn(this@RawRenderService) -> "camera is shooting"
+                    RenderQueue.givesWayTo(this@RawRenderService, photoId) -> "another photo was asked for now"
+                    else -> null
+                }
+                if (why != null) {
+                    PLog.w(TAG, "Stopping the render of $photoId: $why")
                     Process.killProcess(Process.myPid())
                 }
                 delay(CAMERA_CHECK_INTERVAL_MS)

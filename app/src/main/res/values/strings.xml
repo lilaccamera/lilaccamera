@@ -1824,7 +1824,7 @@
     <string name="viewer_proc_retry">Retry</string>
     <string name="viewer_proc_render">Render</string>
     <string name="viewer_proc_render_now">Render now</string>
-    <string name="viewer_proc_next">Renders next, after the one running now</string>
+    <string name="viewer_proc_next">Rendering it now; the photo that was rendering goes back in line</string>
     <string name="viewer_proc_queue">Queue</string>
     <string name="render_again">Re-render as a copy</string>
     <string name="render_again_subtitle">The original and the app’s settings stay as they are.</string>

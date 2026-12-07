@@ -440,6 +440,12 @@ fun GalleryDetailScreen(
 
     val isCurrentPhotoProcessing = currentPhoto?.id?.let(processingPhotos::containsKey) == true
 
+    // A waiting photo the user opens renders next, after the one running; its Render now button makes it render at once.
+    LaunchedEffect(currentPhoto?.id) {
+        val id = currentPhoto?.id ?: return@LaunchedEffect
+        if (id in RenderQueue.pendingPhotoIds.value && id != RenderQueue.status.value.currentPhotoId) RenderQueue.renderNext(context, id)
+    }
+
     LaunchedEffect(currentPhoto?.id, isCurrentPhotoProcessing) {
         if (isCurrentPhotoProcessing) {
             isZoomed = false

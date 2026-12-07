@@ -58,6 +58,8 @@ object RenderQueue {
      * and a GPU fault with both running once rebooted the phone. A running render stops when a hold starts.
      */
     private const val CAMERA_HOLD_FILE = "render_camera_hold"
+    /** The photo the user asked to render now; a render of another photo gives way while it waits. */
+    private const val FOCUS_FILE = "render_focus"
     /** New renders start this long after the last Pro shot was saved. */
     private const val CAMERA_IDLE_MS = 5_000L
     /** While a shot is in flight; it ends early when the photo is saved, and by itself if a failure never says so. */
@@ -361,6 +363,20 @@ object RenderQueue {
                 compareByDescending<RenderJob> { it.renderNowAt }
                     .thenBy { GalleryManager.getDngFile(context, it.photoId).lastModified() }
             )
+    }
+
+    /** Main process: renders [photoId] now; a render running for another photo stops and goes back in line, not counted. */
+    suspend fun renderNow(context: Context, photoId: String) {
+        // First in line before the running render stops, so the queue does not pick the stopped photo again.
+        renderNext(context, photoId)
+        runCatching { File(context.filesDir, FOCUS_FILE).writeText(photoId) }
+            .onFailure { PLog.w(TAG, "Cannot write the render focus", it) }
+    }
+
+    /** Any process: true while a photo asked for with [renderNow], other than [photoId], still waits to render. */
+    fun givesWayTo(context: Context, photoId: String): Boolean {
+        val focused = runCatching { File(context.filesDir, FOCUS_FILE).readText().trim() }.getOrNull() ?: return false
+        return focused != photoId && RenderJob.read(context, focused)?.state == RenderJob.State.QUEUED
     }
 
     /** Puts a QUEUED job first in line; a render running now finishes first. */
