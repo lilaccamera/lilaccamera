@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -1034,6 +1035,22 @@ fun GalleryDetailScreen(
                     vertical = landscape,
                 )
             }
+        }
+
+        // A dark fade under the item and action rows keeps their icons readable on bright photos.
+        val scrimAlpha by animateFloatAsState(if (overlaysHidden) 0f else 1f, label = "rowsScrim")
+        if (scrimAlpha > 0f) {
+            val rowsDepth = ViewerActionRowHeight + ViewerItemRowHeight + RowsScrimFade
+            val stops = arrayOf(0f to Color.Transparent, RowsScrimFade / rowsDepth to RowsScrimColor, 1f to RowsScrimColor)
+            Box(
+                (if (landscape) {
+                    Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(rowsDepth + navRight)
+                        .background(Brush.horizontalGradient(*stops))
+                } else {
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(rowsDepth)
+                        .background(Brush.verticalGradient(*stops))
+                }).graphicsLayer { alpha = scrimAlpha }
+            )
         }
 
         // Item row, above the actions: the version strip, and the render chip (above the strip when both show).
@@ -2859,6 +2876,8 @@ private val ViewerTopRowLift = 4.dp
 private val ViewerTopRowSpace = ViewerTopRowHeight - ViewerTopRowLift * 2
 private val ViewerItemRowHeight = 56.dp
 private val ViewerActionRowHeight = 64.dp
+private val RowsScrimFade = 48.dp
+private val RowsScrimColor = Color.Black.copy(alpha = 0.5f)
 // The strip centred in the item row, and how far it drops in full view.
 private val VersionStripRest = ViewerActionRowHeight + (ViewerItemRowHeight - VersionStripHeight) / 2
 private val FullViewStripDrop = 56.dp
