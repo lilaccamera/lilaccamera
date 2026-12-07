@@ -8555,7 +8555,11 @@ class RawDemosaicProcessor {
     }
 
     /** [release] on the GL thread, after any queued GL work; the next [getInstance] starts afresh. */
-    suspend fun releaseOnGlThread() = withContext(glDispatcher) { release() }
+    suspend fun releaseOnGlThread() {
+        withContext(glDispatcher) { release() }
+        // release() retires this instance; its GL thread would otherwise idle for the life of the process.
+        if (instance !== this) glDispatcher.close()
+    }
 
     /**
      * 释放资源

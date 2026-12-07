@@ -235,11 +235,14 @@ object RenderQueue {
     fun holdForShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
 
     /** Main process: accepted shots not saved yet; a saved shot must not end the hold while a later one still merges. */
-    private val shotsInCamera = AtomicInteger()
+    private val shotsInCameraCount = AtomicInteger()
+
+    /** Main process: shots the camera accepted and has not saved yet. */
+    val shotsInCamera: Int get() = shotsInCameraCount.get()
 
     /** Main process: the camera accepted a shot; [endCameraHoldSoon] counts it out when it is saved. */
     fun shotAccepted(context: Context) {
-        shotsInCamera.incrementAndGet()
+        shotsInCameraCount.incrementAndGet()
         writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
     }
 
@@ -252,7 +255,7 @@ object RenderQueue {
      * until the app restarts; count failures here too if that shows up.
      */
     fun endCameraHoldSoon(context: Context) {
-        if (shotsInCamera.updateAndGet { maxOf(0, it - 1) } > 0) return
+        if (shotsInCameraCount.updateAndGet { maxOf(0, it - 1) } > 0) return
         if (cameraHoldLeftMs(context) > 0) writeCameraHold(context, CAMERA_IDLE_MS)
     }
 

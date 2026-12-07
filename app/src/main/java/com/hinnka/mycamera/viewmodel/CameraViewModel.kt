@@ -1864,6 +1864,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             userPreferencesRepository.flow { it.saveLocation }.collect { applyLocationTracking(it) }
         }
+        // Pro shots render in :render; here the RAW renderer only meters and profiles before the DNG, yet keeps
+        // its full-size textures (the GPU held 756 MB after 3 Pro bursts), so a bracket merge after Pro got the app
+        // killed. Leaving Pro frees them once no shot is left to save; the next Pro shot sets the renderer up again.
+        viewModelScope.launch {
+            state.map { it.useRaw }.distinctUntilChanged().collectLatest { useRaw ->
+                if (useRaw) return@collectLatest
+                while (RenderQueue.shotsInCamera > 0) delay(500)
+                RawDemosaicProcessor.getInstance().releaseOnGlThread()
+            }
+        }
         cameraController.onVideoStoppedForHeat = { gauge ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 videoHeatStop = gauge
