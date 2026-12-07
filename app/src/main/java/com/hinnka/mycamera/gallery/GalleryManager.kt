@@ -15,8 +15,10 @@ import android.os.FileObserver
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.core.graphics.createBitmap
 import androidx.exifinterface.media.ExifInterface
+import com.hinnka.mycamera.R
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CaptureInfo
@@ -191,6 +193,8 @@ object GalleryManager {
     private const val EDIT_BOKEH_FILE = "bokeh-edit.jpg"
     private const val EDIT_DEPTH_PRO_BOKEH_FILE = "bokeh-edit-depth-pro-2.jpg"
     private const val EXTERNAL_BOKEH_EDIT_CACHE = "external-bokeh-edits"
+    private val INTERRUPTED_BOKEH_SAVE = Regex("""bokeh_\d+\.jpg""")
+    private const val INTERRUPTED_SAVE_MIN_AGE_MS = 10 * 60_000L
     private const val DEPTH_CACHE_FILE = "depthmap.phdp"
     private const val DEPTH_PRO_2_CACHE_FILE = "depthmap-depth-pro-2.phdp"
     /** 8-bit depth PNG of versions before the float cache; never read any more. */
@@ -970,6 +974,35 @@ object GalleryManager {
     internal fun deleteBokehFiles(context: Context, photoId: String) {
         DepthModel.entries.forEach { model -> getBokehFile(context, photoId, model).delete() }
         deleteEditBokehFile(context, photoId)
+    }
+
+    /**
+     * Deletes the temp files a blur save leaves behind when the app dies before the save ends, and
+     * tells the user. Only the temp name [File.createTempFile] gives a blur save ("bokeh_<digits>.jpg")
+     * is touched: a finished save renames its file to bokeh*.jpg, so finished blurs never match. A file
+     * younger than 10 minutes may still be a save in progress and is kept.
+     */
+    suspend fun removeInterruptedBokehSaves(context: Context, photoId: String) {
+        val removed = withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            listOf(getPhotoDir(context, photoId), File(context.cacheDir, EXTERNAL_BOKEH_EDIT_CACHE).resolve(photoId))
+                .sumOf { directory ->
+                    directory.listFiles()?.count { file ->
+                        file.isFile && INTERRUPTED_BOKEH_SAVE.matches(file.name) &&
+                            now - file.lastModified() >= INTERRUPTED_SAVE_MIN_AGE_MS &&
+                            "${file.name} (${file.length()} B)".let { label ->
+                                file.delete().also { if (it) PLog.i(TAG, "Removed interrupted blur save $label of $photoId") }
+                            }
+                    } ?: 0
+                }
+        }
+        if (removed > 0) {
+            Toast.makeText(
+                context,
+                context.resources.getQuantityString(R.plurals.gallery_interrupted_blur_removed, removed, removed),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     internal fun deleteEditBokehFile(context: Context, photoId: String) {

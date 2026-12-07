@@ -452,6 +452,7 @@ internal fun ViewerInfoSheet(
     }
     // What this version's folder really holds, so the sheet never names data that was not kept.
     val savedFiles by produceState<List<File>>(emptyList(), photo.id) {
+        GalleryManager.removeInterruptedBokehSaves(context, photo.id)
         value = withContext(Dispatchers.IO) { GalleryManager.savedPhotoFiles(context, photo.id) }
     }
     var savedExpanded by remember(photo.id) { mutableStateOf(false) }

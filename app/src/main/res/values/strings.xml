@@ -2232,6 +2232,10 @@
     <string name="viewer_protect_line">Can’t be deleted while on</string>
     <string name="viewer_tag_protected_hint">Protected: it can’t be deleted until Protect is off (More).</string>
     <string name="viewer_protected_refused">Protected. Turn Protect off in More to delete it.</string>
+    <plurals name="gallery_interrupted_blur_removed">
+        <item quantity="one">Cleared %d broken blur save. Photo unchanged.</item>
+        <item quantity="other">Cleared %d broken blur saves. Photo unchanged.</item>
+    </plurals>
     <plurals name="delete_protected_kept">
         <item quantity="one">%d protected item was kept</item>
         <item quantity="other">%d protected items were kept</item>

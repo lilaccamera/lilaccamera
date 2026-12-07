@@ -2958,6 +2958,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
 
         isEditing = true
+        if (selectedTab == GalleryTab.PHOTON) {
+            viewModelScope.launch { GalleryManager.removeInterruptedBokehSaves(getApplication(), targetPhoto.id) }
+        }
         appliedPresetId = null
         editSyncAdjustmentsToLut = false
         publishEditLook(restoreEditLook(currentMediaMetadata), loadConfig = true)
