@@ -157,7 +157,7 @@ internal fun rawGroupItems(
 
     // Photon HDR can be switched on an imported RAW only; Re-render rebuilds its tone map on any RAW.
     fun setHdr(on: Boolean) {
-        viewModel.selectRawAdaptiveExposureModeForEdit(if (on) RawAdaptiveExposureMode.PHOTON_HDR else RawAdaptiveExposureMode.OFF)
+        viewModel.selectRawAdaptiveExposureModeForEdit(if (on) RawAdaptiveExposureMode.HDR_NET else RawAdaptiveExposureMode.OFF)
         commit()
     }
     items += RawItem(

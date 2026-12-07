@@ -12,6 +12,7 @@ import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.model.ColorRecipeParams
+import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.hdr.HdrGainmapStrength
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.raw.RawMetadata
@@ -117,7 +118,7 @@ data class MediaMetadata(
     val exportedUris: List<String> = emptyList(),
     // 计算摄影光圈与焦点
     val computationalAperture: Float? = null,
-    val computationalBokehStyle: String = "DEFAULT",
+    val computationalBokehStyle: String = BokehStyle.NATURAL.persistedName,
     val computationalDepthModel: String? = null,
     val focusPointX: Float? = null,
     val focusPointY: Float? = null,
@@ -310,6 +311,7 @@ data class MediaMetadata(
                         null
                     }
 
+                val rawExposureMode = RawAdaptiveExposureMode.parsePersistedValue(obj.optString("rawAutoExposureMode"))
                 MediaMetadata(
                     version = obj.optInt("version", 1),
                     mediaType = obj.optString("mediaType", MediaType.IMAGE.name).let {
@@ -420,15 +422,13 @@ data class MediaMetadata(
                         canonUseR5ColorMatrix = obj.optBoolean("rawCanonUseR5ColorMatrix", false),
                         leicaUseM9ColorMatrix = obj.optBoolean("rawLeicaUseM9ColorMatrix", false),
                         useOppoMasterToneMap = obj.optBoolean("rawOppoMasterToneMap", false),
-                        useGoogleLtm = obj.optString("rawAutoExposureMode")
-                            .equals(RawAdaptiveExposureMode.GOOGLE_LTM.persistedValue, ignoreCase = true),
-                        useQualcommAdrc = obj.optString("rawAutoExposureMode")
-                            .equals(RawAdaptiveExposureMode.QUALCOMM_ADRC.persistedValue, ignoreCase = true) ||
+                        useGoogleLtm = rawExposureMode == RawAdaptiveExposureMode.GOOGLE_LTM,
+                        useQualcommAdrc = rawExposureMode == RawAdaptiveExposureMode.QUALCOMM_ADRC ||
                             obj.optBoolean("rawQualcommAdrc", false),
                         usePhotonHdr =
-                            !obj.optString("rawAutoExposureMode")
-                                .equals(RawAdaptiveExposureMode.QUALCOMM_ADRC.persistedValue, ignoreCase = true) &&
-                                (obj.optBoolean("rawPhotonHdr", false) ||
+                            rawExposureMode != RawAdaptiveExposureMode.QUALCOMM_ADRC &&
+                                (rawExposureMode == RawAdaptiveExposureMode.HDR_NET ||
+                                    obj.optBoolean("rawPhotonHdr", false) ||
                                     obj.optBoolean("rawPhotonPgtmToneMap", false) ||
                                     obj.optBoolean("rawGooglePixelToneMap", false))
                     ).normalized(),
@@ -503,7 +503,7 @@ data class MediaMetadata(
                         .toFloat(),
                     computationalBokehStyle = obj.optString(
                         "computationalBokehStyle",
-                        "DEFAULT",
+                        BokehStyle.DEFAULT.persistedName,
                     ),
                     computationalDepthModel = obj.optString("computationalDepthModel").takeUnless {
                         obj.isNull("computationalDepthModel")
