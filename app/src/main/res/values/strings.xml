@@ -1985,6 +1985,8 @@
     <string name="render_memory_struggle_short">Android keeps stopping it for memory. Swipe the app away to let it finish.</string>
     <string name="render_memory_struggle">Android has stopped this photo several times because the phone is short of memory. Swipe Lilac Camera away from Recents: processing carries on in the background and usually finishes then, because closing the app frees its graphics memory. If it still stops, restart the phone, which frees memory the camera and graphics drivers keep.</string>
     <string name="processing_chip_in_camera">Processing in camera…</string>
+    <!-- The turned viewer's 56 dp column: one short word. -->
+    <string name="processing_chip_saving">Saving…</string>
     <string name="render_memory_info_title">About memory</string>
     <string name="render_memory_info_free_now">Free memory now: %1$d MB</string>
     <string name="render_memory_info_why_title">Why processing needs memory</string>

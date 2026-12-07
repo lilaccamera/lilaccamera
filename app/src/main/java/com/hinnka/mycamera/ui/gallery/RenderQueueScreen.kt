@@ -491,7 +491,7 @@ fun RenderQueuePhotoChip(
     if (!processing && job == null) {
         if (processingInCamera) {
             val spinner = @Composable { CircularProgressIndicator(Modifier.size(24.dp), color = SonyText, strokeWidth = 2.5.dp) }
-            if (vertical) ProcessingColumn(modifier, spinner, stringResource(R.string.camera))
+            if (vertical) ProcessingColumn(modifier, spinner, stringResource(R.string.processing_chip_saving))
             else ProcessingLine(modifier, spinner, stringResource(R.string.processing_chip_in_camera))
         }
         return
