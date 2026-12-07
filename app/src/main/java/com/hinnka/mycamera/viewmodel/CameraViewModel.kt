@@ -3986,6 +3986,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawTuningConfiguration = settings.preferences.rawTuningConfiguration,
             photoCaptureOptions = settings.preferences.photoCaptureOptions,
         ) { id ->
+            RenderQueue.shotAccepted(getApplication())
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             if (captureForCaller != null) callerPhotoIds += settings.photoId

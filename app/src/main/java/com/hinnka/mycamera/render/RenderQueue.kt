@@ -33,6 +33,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -230,14 +231,28 @@ object RenderQueue {
         context.sendBroadcast(Intent(ACTION_REQUEST_STATUS).setPackage(context.packageName))
     }
 
-    /** Main process: a shot was taken, so renders wait until it is saved, at most [CAMERA_BUSY_HOLD_MS]. */
+    /** Main process: the shutter was pressed, so renders wait until the shot is saved, at most [CAMERA_BUSY_HOLD_MS]. */
     fun holdForShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+
+    /** Main process: accepted shots not saved yet; a saved shot must not end the hold while a later one still merges. */
+    private val shotsInCamera = AtomicInteger()
+
+    /** Main process: the camera accepted a shot; [endCameraHoldSoon] counts it out when it is saved. */
+    fun shotAccepted(context: Context) {
+        shotsInCamera.incrementAndGet()
+        writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+    }
 
     /** Any process: true while the camera holds renders back. */
     fun cameraHoldOn(context: Context) = cameraHoldLeftMs(context) > 0
 
-    /** Main process: a photo finished in the camera; a hold still on ends [CAMERA_IDLE_MS] from now. */
+    /**
+     * Main process: a photo finished in the camera; once no accepted shot is left, a hold still on ends [CAMERA_IDLE_MS] from now.
+     * shortcut: a shot that fails without reaching here leaves the count up, so later holds last [CAMERA_BUSY_HOLD_MS]
+     * until the app restarts; count failures here too if that shows up.
+     */
     fun endCameraHoldSoon(context: Context) {
+        if (shotsInCamera.updateAndGet { maxOf(0, it - 1) } > 0) return
         if (cameraHoldLeftMs(context) > 0) writeCameraHold(context, CAMERA_IDLE_MS)
     }
 

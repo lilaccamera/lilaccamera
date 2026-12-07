@@ -549,7 +549,7 @@ object GalleryManager {
             _processingPhotos.update { it - photoId }
         }
         // The hold ends a few seconds after the last shot still in the camera is saved.
-        if ((_processingPhotos.value.keys - renderQueuePhotoIds).isEmpty()) RenderQueue.endCameraHoldSoon(context)
+        RenderQueue.endCameraHoldSoon(context)
         PLog.d(TAG, "Finished processing photo: $photoId, saved=$saved, waitsForRender=$waitsForRender")
         notifyPhotoLibraryChanged()
         deferredRawDngWrites[photoId]?.start?.complete(Unit)
