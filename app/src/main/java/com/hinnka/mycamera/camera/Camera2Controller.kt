@@ -1198,6 +1198,11 @@ class Camera2Controller(private val context: Context) {
             }
             occupied = shotImagesOccupied()
         }
+        if (!continuousBurst && lilacBracketWaits(state, reader)) {
+            PLog.w(TAG, "lilac: HDR bracket refused while an earlier shot still holds frames: occupied=$occupied")
+            showCaptureBusyMessage()
+            return null
+        }
         // The raw19 shim fails a RAW still started while a previous RAW image is still open, and RAW stays broken until the camera reopens.
         if (IS_LILAC && isRawCaptureReader(reader) && occupied > 0) {
             PLog.w(TAG, "lilac: RAW capture refused while a RAW image is still open: occupied=$occupied")
@@ -2354,8 +2359,16 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
+     * lilac: a second 12 MP HDR bracket taken while the first still held its 13 frames got the app killed for
+     * memory, so a bracket waits until earlier shots have let go of their frames (the shutter shows it as busy).
+     */
+    private fun lilacBracketWaits(state: CameraState, reader: ImageReader): Boolean =
+        IS_LILAC && !isRawCaptureReader(reader) && shouldUseJpgMaxHdrCapture(state, false) &&
+            !shouldUseMultiFrameTorch(state) && shotImagesOccupied() > 0
+
+    /**
      * Mirrors the refusals in [reservePhotoCapture] so the shutter button can show them before a press:
-     * the lilac RAW guard, and buffers too full for the next shot (Photo mode shots still being stacked hold their frames).
+     * the lilac RAW and bracket guards, and buffers too full for the next shot (Photo mode shots still being stacked hold their frames).
      */
     private fun updateCaptureBusy() {
         val reader = imageReader
@@ -2364,7 +2377,7 @@ class Camera2Controller(private val context: Context) {
         val full = reader != null &&
             shotImagesOccupied() + captureImageRequestCount(_state.value, reader) >
             CAPTURE_READER_MAX_IMAGES - zslReservedImages()
-        val busy = rawBusy || full
+        val busy = rawBusy || full || (reader != null && lilacBracketWaits(_state.value, reader))
         _state.update { if (it.captureBusy == busy) it else it.copy(captureBusy = busy) }
     }
 
