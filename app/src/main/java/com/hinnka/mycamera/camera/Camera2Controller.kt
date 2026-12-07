@@ -1188,7 +1188,7 @@ class Camera2Controller(private val context: Context) {
         // The ZSL frames already occupy reader slots. Reserve only the missing frames.
         val requested = frameCount - cachedFrames.size
         check(requested >= 0)
-        val capacity = CAPTURE_READER_MAX_IMAGES - zslReservedImages()
+        val capacity = imageReaderMaxImages - zslReservedImages()
         var occupied = shotImagesOccupied()
         while (occupied + requested > capacity) {
             if (!rawZslCache.evictOldest()) {
@@ -1731,10 +1731,13 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    private fun zslBudgetMbSetting(): Int =
+        (if (BuildConfig.DEBUG) SystemPropertiesUtil.get("debug.lilac.zsl.budget_mb")?.trim()?.toIntOrNull() else null)
+            ?.takeIf { it > 0 } ?: ZslRing.DEFAULT_BUDGET_MB
+
     private fun startZslRing(reader: ImageReader) {
         retireZslRing("ring replaced")
-        val budgetMb = (if (BuildConfig.DEBUG) SystemPropertiesUtil.get("debug.lilac.zsl.budget_mb")?.trim()?.toIntOrNull() else null)
-            ?.takeIf { it > 0 } ?: ZslRing.DEFAULT_BUDGET_MB
+        val budgetMb = zslBudgetMbSetting()
         val ring = ZslRing(ZslRing.capacityFor(reader.width, reader.height, budgetMb))
         zslBudgetMb = budgetMb
         zslRing = ring
@@ -1901,7 +1904,7 @@ class Camera2Controller(private val context: Context) {
         }
         val frameCount = shot.expectedFrames
         // Frames taken from the ring become the shot's, so they must fit beside the other shots' buffers.
-        val room = CAPTURE_READER_MAX_IMAGES - zslReservedImages() - (shotImagesOccupied() - shot.reservedFrames)
+        val room = imageReaderMaxImages - zslReservedImages() - (shotImagesOccupied() - shot.reservedFrames)
         val maxTake = if (frameCount == 1) 1 else minOf(room, MultiFrameConfig.MAX_FRAME_COUNT)
         val taken = ring.takeNewest(maxTake, accept)
         // With focus moving at the press every stored frame is soft; capture requests would be too, so wait for the stream.
@@ -2363,12 +2366,21 @@ class Camera2Controller(private val context: Context) {
         val rawBusy = IS_LILAC && isRawCaptureReader(reader) && open > 0
         val full = reader != null &&
             shotImagesOccupied() + captureImageRequestCount(_state.value, reader) >
-            CAPTURE_READER_MAX_IMAGES - zslReservedImages()
+            imageReaderMaxImages - zslReservedImages()
         val busy = rawBusy || full
         _state.update { if (it.captureBusy == busy) it else it.copy(captureBusy = busy) }
     }
 
-    private fun resolveImageReaderMaxImages(): Int = CAPTURE_READER_MAX_IMAGES
+    /**
+     * lilac: a reader allocates buffers up to its limit as frames queue up and keeps them while the session lives;
+     * at 50 the 12 MP stream held 58 buffers (about 1 GB of RAM) after one bracket, and later merges were killed.
+     * Room for the ZSL ring, its pending frames and the largest shot (plus a bracket's two side frames) is enough.
+     */
+    private fun resolveImageReaderMaxImages(width: Int, height: Int, format: Int): Int {
+        if (!IS_LILAC || format != ImageFormat.YUV_420_888) return CAPTURE_READER_MAX_IMAGES
+        val zsl = ZslRing.capacityFor(width, height, zslBudgetMbSetting()) + ZSL_PENDING_STREAM_IMAGES_MAX
+        return minOf(CAPTURE_READER_MAX_IMAGES, zsl + MultiFrameConfig.MAX_FRAME_COUNT + 2)
+    }
 
     /** Reader buffers held or promised for shots; viewfinder stream frames are left out. */
     private fun shotImagesOccupied(): Int =
@@ -4440,7 +4452,7 @@ class Camera2Controller(private val context: Context) {
                     currentCaptureSize = captureSize
                 ) }
 
-                val readerMaxImages = resolveImageReaderMaxImages()
+                val readerMaxImages = resolveImageReaderMaxImages(captureSize.width, captureSize.height, captureFormat)
                 imageReaderMaxImages = readerMaxImages
 
                 PLog.d(
@@ -13835,7 +13847,7 @@ class Camera2Controller(private val context: Context) {
 
     private fun checkBurstCaptureContinue(photoCaptureOptions: PhotoCaptureOptions) {
         if (!state.value.burstCapturing) return
-        if (CAPTURE_READER_MAX_IMAGES - zslReservedImages() - shotImagesOccupied() < BURST_CAPTURE_BATCH_SIZE) {
+        if (imageReaderMaxImages - zslReservedImages() - shotImagesOccupied() < BURST_CAPTURE_BATCH_SIZE) {
             burstCapturing = false
             _state.update { it.copy(burstCapturing = false, isCapturing = false) }
             resetPreviewAfterCapture()
