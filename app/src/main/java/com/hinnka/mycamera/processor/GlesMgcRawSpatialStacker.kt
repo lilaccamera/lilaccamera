@@ -18,6 +18,8 @@ import com.hinnka.mycamera.utils.DngCaptureDiagnostics
 import com.hinnka.mycamera.utils.DirectBufferPixelPacker
 import com.hinnka.mycamera.utils.LargeDirectBuffer
 import com.hinnka.mycamera.utils.PLog
+import com.hinnka.mycamera.camera.DeviceQuirks
+import com.hinnka.mycamera.utils.SystemPropertiesUtil
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -398,6 +400,10 @@ internal class GlesMgcRawSpatialStacker(
     private var renderFbo = 0
     private var renderTargetAttachmentCount = 0
 
+    // Debug builds can turn strip drawing off with `adb shell setprop debug.lilac.raw.ui_strips off`.
+    private val stripPassesForUi = DeviceQuirks.isLilac && !(RawStackRuntimeDebug.enabled &&
+        SystemPropertiesUtil.get("debug.lilac.raw.ui_strips")?.trim() == "off")
+    private val stripNsPerPixel = HashMap<Int, Double>()
     private var guideProgram = 0
     private var covarianceProgram = 0
     private var rawToGrayProgram = 0
@@ -7909,6 +7915,49 @@ internal class GlesMgcRawSpatialStacker(
         )
     }
 
+    /**
+     * XZ1 Compact: the Adreno 540 cannot interrupt a running GPU pass, and single passes here take up
+     * to 200 ms (even on small alignment grids, where each pixel does a lot of work). That is long
+     * enough for the kernel's hang check to fault the app's UI and preview frames queued behind them:
+     * the UI flashes, and after three faults the GL contexts die and the photo is lost. The pass is
+     * drawn in horizontal strips sized from the time per pixel this program's earlier strips took, about
+     * [UI_STRIP_TARGET_NS] each, with a short pause after each so those frames run in between. Each
+     * pixel is still drawn exactly once.
+     */
+    private fun drawInStrips(program: Int, left: Int, top: Int, width: Int, height: Int) {
+        if (!stripPassesForUi) {
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            return
+        }
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        try {
+            var y = 0
+            while (y < height) {
+                val nsPerPixel = stripNsPerPixel[program]
+                val rows = if (nsPerPixel == null) UI_STRIP_PROBE_ROWS else
+                    (UI_STRIP_TARGET_NS / (nsPerPixel * width)).toInt().coerceAtLeast(1)
+                val stripRows = minOf(rows, height - y)
+                GLES30.glScissor(left, top + y, width, stripRows)
+                val startNs = System.nanoTime()
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+                GLES30.glFinish()
+                stripNsPerPixel[program] = (System.nanoTime() - startNs).toDouble() / (stripRows.toLong() * width)
+                pauseForUi()
+                y += stripRows
+            }
+        } finally {
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        }
+    }
+
+    private fun pauseForUi() {
+        try {
+            Thread.sleep(UI_PAUSE_MS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     private fun draw(
         program: Int,
         viewportWidth: Int,
@@ -7920,7 +7969,7 @@ internal class GlesMgcRawSpatialStacker(
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         if (!preserveBlend) GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glUseProgram(program)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        drawInStrips(program, 0, 0, viewportWidth, viewportHeight)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         checkGlError("draw program $program")
     }
@@ -8101,7 +8150,7 @@ internal class GlesMgcRawSpatialStacker(
         )
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glUseProgram(program)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        drawInStrips(program, viewportLeft, viewportTop, viewportWidth, viewportHeight)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         checkGlError("draw program $program region")
     }
@@ -8544,6 +8593,10 @@ internal class GlesMgcRawSpatialStacker(
     }
 
     private companion object {
+        // See drawInStrips.
+        const val UI_STRIP_TARGET_NS = 10_000_000L
+        const val UI_STRIP_PROBE_ROWS = 8
+        const val UI_PAUSE_MS = 2L
         fun gaussianKernel(size: Int, sigma: Float): FloatArray {
             require(size > 0)
             require(sigma.isFinite() && sigma > 0f)
