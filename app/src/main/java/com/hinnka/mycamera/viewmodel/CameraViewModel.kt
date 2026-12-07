@@ -3978,12 +3978,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun submitPhotoCaptureNow() {
         val settings = snapshotCaptureSettings()
+        // At the press: onAccepted comes only after a bracket's side frames, when its merge may already run.
+        // shortcut: a press the camera refuses holds renders up to 60 s; fine while refusals stay rare.
+        RenderQueue.holdForShot(getApplication())
         cameraController.capture(
             cameraId = settings.cameraId,
             rawTuningConfiguration = settings.preferences.rawTuningConfiguration,
             photoCaptureOptions = settings.preferences.photoCaptureOptions,
         ) { id ->
-            RenderQueue.holdForShot(getApplication())
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             if (captureForCaller != null) callerPhotoIds += settings.photoId
