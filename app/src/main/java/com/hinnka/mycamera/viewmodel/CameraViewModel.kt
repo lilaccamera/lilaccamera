@@ -3996,7 +3996,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawTuningConfiguration = settings.preferences.rawTuningConfiguration,
             photoCaptureOptions = settings.preferences.photoCaptureOptions,
         ) { id ->
-            RenderQueue.shotAccepted(getApplication())
+            RenderQueue.shotAccepted(getApplication(), settings.photoId)
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             if (captureForCaller != null) callerPhotoIds += settings.photoId
@@ -7180,6 +7180,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         useSuperResolution = useSuperRes,
                         colorSpace = colorSpace
                     )
+                    // The merge is done: brackets and renders need not wait for the save.
+                    RenderQueue.shotFreed(getApplication(), photoId)
                     val outputBitmap = fusedBitmap ?: return@withContext
 
                     GalleryManager.saveBitmapPhoto(

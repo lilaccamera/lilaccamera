@@ -33,7 +33,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
 import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -236,34 +235,37 @@ object RenderQueue {
     /** Main process: the shutter was pressed, so renders wait until the shot is saved, at most [CAMERA_BUSY_HOLD_MS]. */
     fun holdForShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
 
-    /** Main process: accepted shots not saved yet; a saved shot must not end the hold while a later one still merges. */
-    private val shotsInCameraCount = AtomicInteger()
+    /** Main process: accepted shots that still need the camera's memory (not yet merged or saved), by photo id. */
+    private val shotsInCameraIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** Main process: when the last hold written here ends, on the [SystemClock.elapsedRealtime] clock. */
     @Volatile private var holdUntilElapsed = 0L
 
     /**
-     * Main process: shots the camera accepted and has not saved yet. A shot that failed without being counted out
-     * would block brackets for good, so the count lapses with the hold: [CAMERA_BUSY_HOLD_MS] after the last shot.
+     * Main process: shots still in the camera. A shot that failed without being let go would block brackets for good,
+     * so the set lapses with the hold: [CAMERA_BUSY_HOLD_MS] after the last shot.
      */
-    val shotsInCamera: Int get() = if (SystemClock.elapsedRealtime() < holdUntilElapsed) shotsInCameraCount.get() else 0
-
-    /** Main process: the camera accepted a shot; [endCameraHoldSoon] counts it out when it is saved. */
-    fun shotAccepted(context: Context) {
-        shotsInCameraCount.incrementAndGet()
-        writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
-    }
+    val shotsInCamera: Int
+        get() {
+            if (SystemClock.elapsedRealtime() >= holdUntilElapsed) shotsInCameraIds.clear()
+            return shotsInCameraIds.size
+        }
 
     /** Any process: true while the camera holds renders back. */
     fun cameraHoldOn(context: Context) = cameraHoldLeftMs(context) > 0
 
+    /** Main process: the camera accepted the shot for [photoId]; [shotFreed] lets it go. */
+    fun shotAccepted(context: Context, photoId: String) {
+        shotsInCameraIds += photoId
+        writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+    }
+
     /**
-     * Main process: a photo finished in the camera; once no accepted shot is left, a hold still on ends [CAMERA_IDLE_MS] from now.
-     * A shot that fails without reaching here is dropped from the count once the hold lapses (see [shotsInCamera]).
+     * Main process: the shot for [photoId] no longer needs the camera's memory: its merge is done, or it is saved
+     * (whichever comes first; the second call does nothing). Once no shot is left, a hold still on ends [CAMERA_IDLE_MS] from now.
      */
-    fun endCameraHoldSoon(context: Context) {
-        if (SystemClock.elapsedRealtime() >= holdUntilElapsed) shotsInCameraCount.set(0)
-        if (shotsInCameraCount.updateAndGet { maxOf(0, it - 1) } > 0) return
+    fun shotFreed(context: Context, photoId: String) {
+        if (!shotsInCameraIds.remove(photoId) || shotsInCamera > 0) return
         if (cameraHoldLeftMs(context) > 0) writeCameraHold(context, CAMERA_IDLE_MS)
     }
 

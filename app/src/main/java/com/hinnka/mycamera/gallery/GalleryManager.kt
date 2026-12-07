@@ -532,6 +532,7 @@ object GalleryManager {
     }
 
     suspend fun finishProcessingPhoto(context: Context, photoId: String, saved: Boolean) {
+        RenderQueue.shotFreed(context, photoId)
         if (photoId !in _processingPhotos.value) return
         val waitsForRender = withContext(Dispatchers.IO) {
             if (saved && hasQueuedRender(context, photoId)) return@withContext true
@@ -548,8 +549,6 @@ object GalleryManager {
         } else {
             _processingPhotos.update { it - photoId }
         }
-        // The hold ends a few seconds after the last shot still in the camera is saved.
-        RenderQueue.endCameraHoldSoon(context)
         PLog.d(TAG, "Finished processing photo: $photoId, saved=$saved, waitsForRender=$waitsForRender")
         notifyPhotoLibraryChanged()
         deferredRawDngWrites[photoId]?.start?.complete(Unit)
@@ -4239,6 +4238,8 @@ object GalleryManager {
                 outputGain = brightenGain,
             )
 
+            // The merge is done: brackets and renders need not wait for the save.
+            RenderQueue.shotFreed(context, photoId)
             if (result == null) return@withContext
             ShadowCastFix.apply(result, photoDir) // before the flip, which returns a read-only copy
 
@@ -4609,6 +4610,8 @@ object GalleryManager {
                 )
             }
 
+            // The merge is done: brackets and renders need not wait for the DNG.
+            RenderQueue.shotFreed(context, photoId)
             val finalStackResult = rawStackResult ?: return@withContext
             selectedCaptureCfaMeter = selectedCaptureCfaMeter
                 ?.withExposureNormalizationScale(finalStackResult.exposureNormalizationScale)
