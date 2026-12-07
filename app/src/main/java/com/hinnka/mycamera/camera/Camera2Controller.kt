@@ -2359,12 +2359,14 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
-     * lilac: a second 12 MP HDR bracket taken while the first still held its 13 frames got the app killed for
-     * memory, so a bracket waits until earlier shots have let go of their frames (the shutter shows it as busy).
+     * lilac: a 12 MP HDR bracket taken while an earlier shot was still in the camera got the app killed for memory,
+     * both beside another bracket's 13 frames and beside a Pro merge (whose frames are no longer reader images).
+     * So a bracket waits until earlier shots are saved; the shutter shows it as busy.
      */
     private fun lilacBracketWaits(state: CameraState, reader: ImageReader): Boolean =
         IS_LILAC && !isRawCaptureReader(reader) && shouldUseJpgMaxHdrCapture(state, false) &&
-            !shouldUseMultiFrameTorch(state) && shotImagesOccupied() > 0
+            !shouldUseMultiFrameTorch(state) &&
+            (shotImagesOccupied() > 0 || com.hinnka.mycamera.render.RenderQueue.shotsInCamera > 0)
 
     /**
      * Mirrors the refusals in [reservePhotoCapture] so the shutter button can show them before a press:

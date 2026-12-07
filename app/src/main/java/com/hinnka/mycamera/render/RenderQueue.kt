@@ -239,8 +239,14 @@ object RenderQueue {
     /** Main process: accepted shots not saved yet; a saved shot must not end the hold while a later one still merges. */
     private val shotsInCameraCount = AtomicInteger()
 
-    /** Main process: shots the camera accepted and has not saved yet. */
-    val shotsInCamera: Int get() = shotsInCameraCount.get()
+    /** Main process: when the last hold written here ends, on the [SystemClock.elapsedRealtime] clock. */
+    @Volatile private var holdUntilElapsed = 0L
+
+    /**
+     * Main process: shots the camera accepted and has not saved yet. A shot that failed without being counted out
+     * would block brackets for good, so the count lapses with the hold: [CAMERA_BUSY_HOLD_MS] after the last shot.
+     */
+    val shotsInCamera: Int get() = if (SystemClock.elapsedRealtime() < holdUntilElapsed) shotsInCameraCount.get() else 0
 
     /** Main process: the camera accepted a shot; [endCameraHoldSoon] counts it out when it is saved. */
     fun shotAccepted(context: Context) {
@@ -253,15 +259,16 @@ object RenderQueue {
 
     /**
      * Main process: a photo finished in the camera; once no accepted shot is left, a hold still on ends [CAMERA_IDLE_MS] from now.
-     * shortcut: a shot that fails without reaching here leaves the count up, so later holds last [CAMERA_BUSY_HOLD_MS]
-     * until the app restarts; count failures here too if that shows up.
+     * A shot that fails without reaching here is dropped from the count once the hold lapses (see [shotsInCamera]).
      */
     fun endCameraHoldSoon(context: Context) {
+        if (SystemClock.elapsedRealtime() >= holdUntilElapsed) shotsInCameraCount.set(0)
         if (shotsInCameraCount.updateAndGet { maxOf(0, it - 1) } > 0) return
         if (cameraHoldLeftMs(context) > 0) writeCameraHold(context, CAMERA_IDLE_MS)
     }
 
     private fun writeCameraHold(context: Context, ms: Long) {
+        holdUntilElapsed = SystemClock.elapsedRealtime() + ms
         // Time since boot, the same in every process; this phone's wall clock jumps after a restart.
         runCatching { cameraHoldFile(context).writeText((SystemClock.elapsedRealtime() + ms).toString()) }
             .onFailure { PLog.w(TAG, "Cannot write the camera hold", it) }
@@ -274,9 +281,10 @@ object RenderQueue {
         return if (left in 1..CAMERA_BUSY_HOLD_MS) left else 0
     }
 
-    /** Main process: the gallery or photo view is open, so renders may start now. */
+    /** Main process: the gallery or photo view is open, so renders may start now, unless a shot is still in the camera. */
     fun releaseCameraHold(context: Context) {
-        cameraHoldFile(context).delete()
+        // Shots still merging keep the hold: a render beside a merge once rebooted the phone. It ends after the last save.
+        if (shotsInCamera == 0) cameraHoldFile(context).delete()
         start(context)
     }
 
