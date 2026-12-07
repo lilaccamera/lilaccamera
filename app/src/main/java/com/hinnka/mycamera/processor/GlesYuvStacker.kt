@@ -2367,8 +2367,9 @@ class GlesYuvStacker(
     ): Alignment {
         // First pass unscaled, only to measure the side frame's brightness distribution.
         prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, currentPyramid, 1.0f)
+        val referenceGray = readGrayLevel(referencePyramid[GRAY_MATCH_LEVEL])
         val lut = matchGrayHistogram(
-            reference = readGrayLevel(referencePyramid[GRAY_MATCH_LEVEL]),
+            reference = referenceGray,
             current = readGrayLevel(currentPyramid[GRAY_MATCH_LEVEL]),
         )
         val lutTexture = createFloatTexture(lut.size, 1, GLES30.GL_R32F, GLES30.GL_RED, lut, GLES30.GL_NEAREST)
@@ -2380,9 +2381,9 @@ class GlesYuvStacker(
             referenceAlignmentProducts,
             normalizeAllLevels = true,
         )
-        val smoothed = medianSmoothFlow(
-            readFlowGrid(alignment), alignment.gridWidth, alignment.gridHeight, SIDE_FLOW_MEDIAN_RADIUS,
-        )
+        val flow = readFlowGrid(alignment)
+        useSceneShiftOnFlatTiles(flow, alignment, referenceGray, referencePyramid[GRAY_MATCH_LEVEL], referencePyramid[0])
+        val smoothed = medianSmoothFlow(flow, alignment.gridWidth, alignment.gridHeight, SIDE_FLOW_MEDIAN_RADIUS)
         if (RawStackRuntimeDebug.enabled) {
             logFlowStats(smoothed, alignment.gridWidth * alignment.gridHeight, role, currentToReferenceScale)
         }
@@ -2456,6 +2457,43 @@ class GlesYuvStacker(
         checkGlError("readFlowGrid pixels")
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         return FloatArray(count * 4).also { buffer.asFloatBuffer().get(it) }
+    }
+
+    /**
+     * Tiles where the reference is flat, such as a monitor clipped white in the 0 EV frame, give the side frame
+     * nothing to match: their flow is noise, and warping by it smeared the dark frame's text. They take the
+     * median flow of the tiles that have detail instead (hand shake moves the whole frame alike).
+     */
+    private fun useSceneShiftOnFlatTiles(
+        flow: FloatArray,
+        alignment: Alignment,
+        referenceGray: IntArray,
+        grayLevel: TextureLevel,
+        guideLevel: TextureLevel,
+    ) {
+        val count = alignment.gridWidth * alignment.gridHeight
+        val flat = BooleanArray(count)
+        val sx = grayLevel.width.toFloat() / guideLevel.width
+        val sy = grayLevel.height.toFloat() / guideLevel.height
+        for (ty in 0 until alignment.gridHeight) for (tx in 0 until alignment.gridWidth) {
+            val x0 = (tx * alignment.tileStride * sx).toInt().coerceIn(0, grayLevel.width - 1)
+            val y0 = (ty * alignment.tileStride * sy).toInt().coerceIn(0, grayLevel.height - 1)
+            val x1 = ((tx + 1) * alignment.tileStride * sx).toInt().coerceIn(x0 + 1, grayLevel.width)
+            val y1 = ((ty + 1) * alignment.tileStride * sy).toInt().coerceIn(y0 + 1, grayLevel.height)
+            var lo = Int.MAX_VALUE
+            var hi = Int.MIN_VALUE
+            for (y in y0 until y1) for (x in x0 until x1) {
+                val v = referenceGray[y * grayLevel.width + x]
+                if (v < lo) lo = v
+                if (v > hi) hi = v
+            }
+            flat[ty * alignment.gridWidth + tx] = hi - lo < FLAT_TILE_GRAY_RANGE
+        }
+        val detailed = (0 until count).filter { !flat[it] }
+        for (c in 0..1) {
+            val shift = detailed.map { flow[it * 4 + c] }.sorted().let { if (it.isEmpty()) 0f else it[it.size / 2] }
+            for (i in 0 until count) if (flat[i]) flow[i * 4 + c] = shift
+        }
     }
 
     /**
@@ -3352,6 +3390,8 @@ class GlesYuvStacker(
         private const val GRAY_LUT_SIZE = 1024
         // 5x5 tiles of 16 px: smooth enough for thin lines, local enough for rotation and parallax.
         private const val SIDE_FLOW_MEDIAN_RADIUS = 2
+        // 2 % of the Fixed14 grey range: a tile whose reference varies less has nothing to align to.
+        private const val FLAT_TILE_GRAY_RANGE = 328
         private val ALIGN_LEVEL_TILE_STRIDES = intArrayOf(32, 32, 16, 8)
         private const val NOISE_ALPHA = 0.005f
         private const val NOISE_BETA = 0.001f
@@ -3971,7 +4011,8 @@ class GlesYuvStacker(
                 ivec2 outP = ivec2(gl_FragCoord.xy);
                 vec2 maxInput = vec2(float(uInputSize.x - 1), float(uInputSize.y - 1));
                 vec2 source = referencePixel(outP);
-                if (uUseAlignment != 0) source += interpolatedFlow(uAlignment, source);
+                // Whole pixels: a bilinear read at a fractional shift halved thin text strokes.
+                if (uUseAlignment != 0) source = floor(source + interpolatedFlow(uAlignment, source) + vec2(0.5));
                 source = clamp(source, vec2(0.0), maxInput);
                 vec3 ycc = sampleYcc(source);
                 fragColor = vec4(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0)), 1.0);
