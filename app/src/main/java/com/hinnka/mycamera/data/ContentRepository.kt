@@ -6,9 +6,11 @@ import com.hinnka.mycamera.frame.FrameManager
 import com.hinnka.mycamera.frame.FrameRenderer
 import com.hinnka.mycamera.gallery.GalleryRepository
 import com.hinnka.mycamera.gallery.PhotoProcessor
+import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.lut.LutImageProcessor
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.LutManager
+import com.hinnka.mycamera.lut.initializeFrequentLuts
 import com.hinnka.mycamera.processor.DepthBokehProcessor
 import com.hinnka.mycamera.raw.DcpInfo
 import com.hinnka.mycamera.raw.DcpManager
@@ -50,6 +52,9 @@ class ContentRepository private constructor(context: Context) {
     val rawNoiseProfileManager = startupInit("RawNoiseProfileManager()") {
         RawNoiseProfileManager(appContext)
     }
+    val rawTuningProfileManager = startupInit("RawTuningProfileManager()") {
+        RawTuningProfileManager(appContext)
+    }
     val frameManager = startupInit("FrameManager()") { FrameManager(appContext) }
     private val customImportManager = startupInit("CustomImportManager()") { CustomImportManager(appContext) }
 
@@ -68,6 +73,12 @@ class ContentRepository private constructor(context: Context) {
     private val _availableRawNoiseProfiles = MutableStateFlow<List<RawNoiseProfileInfo>>(emptyList())
     val availableRawNoiseProfiles: StateFlow<List<RawNoiseProfileInfo>> =
         _availableRawNoiseProfiles.asStateFlow()
+
+    private val _availableRawTuningProfiles = MutableStateFlow<List<RawTuningProfileInfo>>(
+        listOf(RawTuningProfileManager.BUILT_IN_DEFAULT_PROFILE),
+    )
+    val availableRawTuningProfiles: StateFlow<List<RawTuningProfileInfo>> =
+        _availableRawTuningProfiles.asStateFlow()
 
     // 边框渲染器
     val frameRenderer = startupInit("FrameRenderer()") { FrameRenderer(appContext, lutManager) }
@@ -107,6 +118,7 @@ class ContentRepository private constructor(context: Context) {
         _availableLuts.value = StartupTrace.measure("ContentRepository.getAvailableLuts") {
             lutManager.getAvailableLuts()
         }
+        initializeFrequentLuts()
         _availableFrames.value = StartupTrace.measure("ContentRepository.getAvailableFrames") {
             frameManager.getAvailableFrames()
         }
@@ -117,6 +129,11 @@ class ContentRepository private constructor(context: Context) {
             "ContentRepository.getAvailableRawNoiseProfiles",
         ) {
             rawNoiseProfileManager.getAvailableProfiles()
+        }
+        _availableRawTuningProfiles.value = StartupTrace.measure(
+            "ContentRepository.getAvailableRawTuningProfiles",
+        ) {
+            rawTuningProfileManager.getAvailableProfiles()
         }
         StartupTrace.mark(
             "ContentRepository.initialize populated",
@@ -129,6 +146,22 @@ class ContentRepository private constructor(context: Context) {
      */
     fun getAvailableLuts(): List<LutInfo> = _availableLuts.value
 
+    private fun initializeFrequentLuts() {
+        val luts = _availableLuts.value
+        userPreferencesRepository.updateAsync { initializeFrequentLuts(luts) }
+    }
+
+    /** 收到实际拍摄图像后调用，使用快门时的滤镜快照；预览、编辑和导入不计数。 */
+    fun recordLutCapture(lutId: String?) {
+        val luts = _availableLuts.value
+        if (lutId == null || lutId == "none" || luts.none { it.id == lutId }) return
+        userPreferencesRepository.updateAsync {
+            initializeFrequentLuts(luts)
+            val usage = frequentLutUsage.orEmpty()
+            frequentLutUsage = usage + (lutId to ((usage[lutId] ?: 0L) + 1L))
+        }
+    }
+
     /**
      * 获取可用边框列表（用于一次性获取）
      */
@@ -138,6 +171,13 @@ class ContentRepository private constructor(context: Context) {
 
     fun getAvailableRawNoiseProfiles(): List<RawNoiseProfileInfo> =
         _availableRawNoiseProfiles.value
+
+    fun getAvailableRawTuningProfiles(): List<RawTuningProfileInfo> =
+        _availableRawTuningProfiles.value
+
+    fun refreshRawTuningProfiles() {
+        _availableRawTuningProfiles.value = rawTuningProfileManager.getAvailableProfiles()
+    }
 
     /**
      * 获取自定义导入管理器
@@ -149,11 +189,25 @@ class ContentRepository private constructor(context: Context) {
      * 更新后会自动通知所有订阅者
      */
     fun refreshCustomContent() {
-        lutManager.initialize()
+        refreshLuts()
         frameManager.initialize()
-        _availableLuts.value = lutManager.getAvailableLuts()
         _availableFrames.value = frameManager.getAvailableFrames()
         _availableDcps.value = dcpManager.getAvailableDcps()
         _availableRawNoiseProfiles.value = rawNoiseProfileManager.getAvailableProfiles()
+        _availableRawTuningProfiles.value = rawTuningProfileManager.getAvailableProfiles()
+    }
+
+    internal fun importGeneratedLut(config: LutConfig, name: String, category: String): LutInfo {
+        val id = customImportManager.importGeneratedLut(config, name, category)
+        return checkNotNull(refreshLuts().find { it.id == id }) { "Generated LUT missing from the library: $id" }
+    }
+
+    @Synchronized
+    private fun refreshLuts(): List<LutInfo> {
+        lutManager.initialize()
+        val luts = lutManager.getAvailableLuts()
+        _availableLuts.value = luts
+        initializeFrequentLuts()
+        return luts
     }
 }

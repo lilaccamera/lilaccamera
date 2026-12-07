@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -36,8 +37,16 @@ import com.hinnka.mycamera.R
 import com.hinnka.mycamera.data.DevelopAnimationStyle
 import com.hinnka.mycamera.frame.FrameRenderer
 import com.hinnka.mycamera.data.PresetPackageManager
+import com.hinnka.mycamera.data.RawTuningConfiguration
+import com.hinnka.mycamera.data.RawTuningProfileInfo
+import com.hinnka.mycamera.data.RawTuningProfileManager
+import com.hinnka.mycamera.data.RawTuningSettings
+import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.data.UserPreferences
 import com.hinnka.mycamera.data.VolumeKeyAction
+import com.hinnka.mycamera.data.builtInPresetRevision
+import com.hinnka.mycamera.data.isBuiltInRecord
+import com.hinnka.mycamera.data.resolveCameraPresets
 import com.hinnka.mycamera.frame.FrameEditorDraft
 import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.frame.FramePreviewFactory
@@ -45,14 +54,15 @@ import com.hinnka.mycamera.frame.FramePreviewSelection
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.gallery.MediaMetadata
 import com.hinnka.mycamera.gallery.db.GalleryMediaStore
+import com.hinnka.mycamera.gallery.PhotoColorRecipeEdits
 import com.hinnka.mycamera.gallery.PhotoSavePath
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.lut.BakedLutExporter
 import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.lut.LutConverter
+import com.hinnka.mycamera.lut.sortLutsByUserOrder
 import com.hinnka.mycamera.lut.LutInfo
 import com.hinnka.mycamera.lut.creator.LutGenerator
-import com.hinnka.mycamera.lut.creator.OpenAIApiClient
 import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.LutSelectorMode
@@ -66,7 +76,6 @@ import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
 import com.hinnka.mycamera.preview.PortraitFace
 import com.hinnka.mycamera.camera.ViewRect
 import com.hinnka.mycamera.camera.SonySubjectKeys
-import com.hinnka.mycamera.preview.PortraitMaskSnapshot
 import com.hinnka.mycamera.preview.PreviewEyeFocusProcessor
 import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.processor.CaptureProcessingQueue
@@ -79,12 +88,10 @@ import com.hinnka.mycamera.processor.RawStackFrame
 import com.hinnka.mycamera.raw.ColorSpace
 import com.hinnka.mycamera.raw.DcpProfileParser
 import com.hinnka.mycamera.raw.DcpInfo
-import com.hinnka.mycamera.raw.RawEnginePreviewPlan
-import com.hinnka.mycamera.raw.RawEnginePreviewResolver
+import com.hinnka.mycamera.raw.RawEnginePreviewAdjustments
 import com.hinnka.mycamera.raw.RawEnginePreviewSettings
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
-import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawOutputUpscaleMode
 import com.hinnka.mycamera.raw.HncsProfileManager
 import com.hinnka.mycamera.color.TransferCurve
@@ -101,6 +108,7 @@ import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
+import com.hinnka.mycamera.raw.SingleImageDenoiseTuning
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 import com.hinnka.mycamera.raw.RawNoiseProfileInfo
@@ -147,6 +155,7 @@ data class MultipleExposureFrame(
 private data class PendingRawStackFrame(
     val frame: RawStackFrame,
     val captureInfo: CaptureInfo,
+    val characteristics: CameraCharacteristics?,
     val captureResult: CaptureResult?,
 )
 
@@ -156,12 +165,13 @@ private data class CaptureSettingsSnapshot(
     val lutId: String,
     val frameId: String?,
     val recipe: ColorRecipeParams,
+    val photoColorRecipeEdits: String?,
     val cameraId: String,
+    val sensorSizeGroup: PhotonSensorSizeGroup?,
     val sensorOrientation: Int,
     val lensFacing: Int,
     val deviceRotation: Int,
     val blackBorderCrop: RawBlackBorderCrop,
-    val portraitMask: PortraitMaskSnapshot?,
     val multipleExposure: Boolean,
     val photoId: String = UUID.randomUUID().toString(),
     val galleryRegistration: CompletableDeferred<Unit> = CompletableDeferred(),
@@ -173,7 +183,17 @@ private data class CaptureSettingsSnapshot(
     @Volatile var captureCompleted: Boolean = false,
     @Volatile var processingFinished: Boolean = false,
     @Volatile var savedPhotoId: String? = null,
-)
+) {
+    val rawTuningSettings = preferences.rawTuningConfiguration.settingsForLens(cameraId, sensorSizeGroup)
+    val rawTuningImaging by lazy { preferences.rawTuningConfiguration.imagingForLens(cameraId, sensorSizeGroup) }
+
+    fun photoOrientationOffset(captureInfo: CaptureInfo): Int {
+        val manualOffset = preferences.cameraOrientationOffsets[cameraId] ?: 0
+        val opticallyInverted = preferences.externalLensStabilizationConfig
+            .isInvertedFor(captureInfo.opticalCameraId)
+        return (manualOffset + if (opticallyInverted) 180 else 0) % 360
+    }
+}
 
 /** The shutter preview remains visible until the matching final thumbnail has loaded. */
 class HeldPreviewFrame(val bitmap: Bitmap, val bounds: Rect)
@@ -205,11 +225,15 @@ data class MultipleExposureSessionState(
         get() = capturedCount >= 2 && !isProcessing
 }
 
-private fun resolvePreviewBaselineTarget(prefs: UserPreferences): BaselineColorCorrectionTarget? {
+private fun resolvePreviewBaselineTarget(prefs: UserPreferences, rawCaptureEnabled: Boolean): BaselineColorCorrectionTarget? {
     return BaselineColorCorrectionTarget.RAW.takeIf {
-        prefs.captureMode == CaptureMode.PHOTO && prefs.useRaw && !prefs.phantomMode
+        rawCaptureEnabled && !prefs.phantomMode
     }
 }
+
+private fun CameraState.canSwitchShootingMode(): Boolean =
+    !videoRecordingState.isRecording && !videoRecordingState.isProcessing &&
+        !isCapturing && !isCapturingLivePhoto && countdownValue == 0
 
 private data class RawSpectralFilmSettings(
     val stock: String?,
@@ -217,7 +241,13 @@ private data class RawSpectralFilmSettings(
     val tuning: SpectralFilmTuning
 )
 
-private fun resolveEffectiveRawAutoExposure(): Boolean = false
+// lilac keeps its YUV viewfinder: its ZSL ring, fixed viewfinder and GPU limits are built on it.
+private fun UserPreferences.effectiveRawPreviewStream(): RawPreviewStream =
+    if (DeviceQuirks.isLilac) RawPreviewStream.YUV else rawPreviewStream
+
+private fun resolveEffectiveRawAutoExposure(
+    userPrefs: UserPreferences? = null,
+): Boolean = false
 
 private fun rawProcessingMetadataProperties(
     userPrefs: UserPreferences?,
@@ -226,6 +256,59 @@ private fun rawProcessingMetadataProperties(
 
 private fun withZslFrames(properties: Map<String, String>, framesBeforePress: Int): Map<String, String> =
     if (framesBeforePress > 0) properties + (MediaMetadata.ZSL_FRAMES_BEFORE_PRESS to framesBeforePress.toString()) else properties
+private fun resolveCaptureSharpening(
+    isRawCapture: Boolean,
+    tuning: RawTuningSettings,
+    isUltraHighResolution: Boolean = false,
+): Float = when {
+    !isRawCapture -> 0f
+    isUltraHighResolution -> tuning.ultraHighResolutionSharpening
+    else -> tuning.rawMaxSharpening
+}.let(RawSharpeningDefaults::normalize)
+
+internal data class CaptureDenoiseStrengths(
+    val editableLuma: Float,
+    val editableChroma: Float,
+    val bakedLuma: Float?,
+    val bakedChroma: Float?,
+)
+
+/**
+ * A merge bakes its configured strengths before writing the DNG and starts with zero editable
+ * denoise. A single RAW starts with the fixed single-image strengths in the USER_ADJUSTMENT pass.
+ */
+internal fun resolveCaptureDenoiseStrengths(
+    isRawCapture: Boolean,
+    isMergedCapture: Boolean,
+    tuning: RawTuningSettings,
+    isUltraHighResolution: Boolean = false,
+): CaptureDenoiseStrengths {
+    if (!isRawCapture) return CaptureDenoiseStrengths(0f, 0f, null, null)
+    if (!isMergedCapture) {
+        return CaptureDenoiseStrengths(
+            editableLuma = SingleImageDenoiseTuning.DEFAULT_LUMA_STRENGTH,
+            editableChroma = SingleImageDenoiseTuning.DEFAULT_CHROMA_STRENGTH,
+            bakedLuma = null,
+            bakedChroma = null,
+        )
+    }
+    val configuredLuma = if (isUltraHighResolution) {
+        tuning.ultraHighResolutionNoiseReduction
+    } else {
+        tuning.rawMaxNoiseReduction
+    }
+    val configuredChroma = if (isUltraHighResolution) {
+        tuning.ultraHighResolutionChromaNoiseReduction
+    } else {
+        tuning.rawMaxChromaNoiseReduction
+    }
+    return CaptureDenoiseStrengths(
+        editableLuma = 0f,
+        editableChroma = 0f,
+        bakedLuma = RawDenoiseDefaults.normalize(configuredLuma),
+        bakedChroma = RawDenoiseDefaults.normalize(configuredChroma),
+    )
+}
 
 private data class PresetMatchSnapshot(
     val lutId: String?,
@@ -461,6 +544,7 @@ private data class PresetMatchSnapshot(
 private data class ActivePresetMatchState(
     val prefs: UserPreferences,
     val presets: List<com.hinnka.mycamera.model.CameraPreset>,
+    val isProfessionalMode: Boolean,
     val aspectRatio: String,
     val lutId: String,
     val recipe: ColorRecipeParams,
@@ -500,9 +584,8 @@ internal fun resolveLutIdForCaptureMode(
 
 private data class CameraFeatureUpdate(
     val captureMode: SettingValue<CaptureMode>? = null,
-    val lutId: SettingValue<String?>? = null,
-    val colorRecipe: SettingValue<ColorRecipeParams>? = null,
-    val effects: SettingValue<EffectParams>? = null,
+    val ultraHighResolution: Boolean? = null,
+    val preset: SettingValue<CameraPreset?>? = null,
     val aspectRatio: SettingValue<AspectRatio>? = null,
     val useRaw: SettingValue<Boolean>? = null,
     val useJpgMax: SettingValue<Boolean>? = null,
@@ -535,13 +618,40 @@ private data class CameraFeatureUpdate(
     /** 仅消费 AgX / Filmic 曲线参数。 */
     val rawEngineToneCurve: SettingValue<RawToneMappingParameters>? = null,
     val rawSpectralFilmStock: SettingValue<String?>? = null,
+    val rawSpectralFilmTuning: SpectralFilmSelection? = null,
     val rawSpectralFilmPrint: SettingValue<String?>? = null,
     val rawFotufilmDocument: SettingValue<FotufilmDocument?>? = null,
     val droMode: SettingValue<String>? = null,
     val rawBaselineLutId: SettingValue<String?>? = null,
-    val activePresetId: SettingValue<String?>? = null,
-    val useMultipleExposure: SettingValue<Boolean>? = null
+    val useMultipleExposure: SettingValue<Boolean>? = null,
 )
+
+internal data class CameraLookSelection(
+    val lutId: String,
+    val presetRecipe: ColorRecipeParams? = null,
+) {
+    companion object {
+        val None = CameraLookSelection("none")
+    }
+}
+
+data class CameraLutLook(
+    val id: String,
+    val config: LutConfig?,
+    val recipe: ColorRecipeParams,
+    val fromPreset: Boolean = false,
+) {
+    companion object {
+        val None = CameraLutLook("none", null, ColorRecipeParams.DEFAULT)
+    }
+}
+
+private fun CameraLutLook.photoColorRecipeEdits(): String? =
+    if (id == "none" && (fromPreset || !recipe.isSameAs(ColorRecipeParams.DEFAULT))) {
+        PhotoColorRecipeEdits(base = recipe).toJson()
+    } else {
+        null
+    }
 
 /**
  * 相机 ViewModel
@@ -573,7 +683,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             (1_000L + EYE_FOCUS_MAX_AF_TRIGGER_FPS - 1L) / EYE_FOCUS_MAX_AF_TRIGGER_FPS
         private const val EYE_FOCUS_REFRESH_INTERVAL_MS = 1_800L
         private const val EYE_FOCUS_RETRY_INTERVAL_MS = 1_200L
-        private const val PORTRAIT_MASK_MAX_AGE_NS = 1_000_000_000L
         private const val PORTRAIT_FACE_MAX_AGE_MS = 1_500L
         private const val PORTRAIT_DEFAULT_APERTURE = 2.0f
     }
@@ -621,12 +730,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val state: StateFlow<CameraState> = cameraController.state
     val livePhotoRecorder get() = cameraController.livePhotoRecorder
     val realtimeStabilizationCoordinator get() = cameraController.realtimeStabilizationCoordinator
+    val previewYuvChannel get() = cameraController.previewYuvChannel
+    val sharedEisRgbFrames get() = cameraController.sharedEisRgbFrames
     val isAlgorithmicStabilizationSupported: Boolean
         get() = cameraController.realtimeStabilizationCoordinator.isGyroscopeAvailable
 
     // 照片保存完成事件
     private val _imageSavedEvent = MutableSharedFlow<String?>()
     val imageSavedEvent: SharedFlow<String?> = _imageSavedEvent.asSharedFlow()
+    private val _ultraHighResolutionFailureEvent = MutableSharedFlow<Boolean>()
+    val ultraHighResolutionFailureEvent: SharedFlow<Boolean> = _ultraHighResolutionFailureEvent.asSharedFlow()
 
     // Shutter completion is independent of image delivery and the render/save queue.
     private val _captureCompletedEvent = MutableSharedFlow<MediaMetadata>()
@@ -642,107 +755,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _previewFrameRendered = MutableStateFlow(false)
     val previewFrameRendered = _previewFrameRendered.asStateFlow()
 
-    // LUT 相关状态
-    var currentLutConfig: LutConfig? by mutableStateOf(null)
-        private set
+    // 预览和拍摄使用同一个已加载快照，直到新 LUT 和配方都已就绪。
+    private val _currentLutLook = MutableStateFlow(CameraLutLook.None)
+    val currentLutLook = _currentLutLook.asStateFlow()
 
     var currentBaselineLutConfig: LutConfig? by mutableStateOf(null)
         private set
 
-    private val _currentEnginePreviewPlan = MutableStateFlow<RawEnginePreviewPlan?>(null)
-    val currentEnginePreviewPlan = _currentEnginePreviewPlan.asStateFlow()
+    private val _currentEnginePreviewSettings = MutableStateFlow<RawEnginePreviewSettings?>(null)
+    val currentEnginePreviewSettings = _currentEnginePreviewSettings.asStateFlow()
 
-    var currentLutId = MutableStateFlow("standard")
-        private set
+    private val _lutLookSelection = MutableStateFlow(CameraLookSelection("standard"))
+    internal val lutLookSelection = _lutLookSelection.asStateFlow()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val currentRecipeParams: StateFlow<ColorRecipeParams> = currentLutId.flatMapLatest { id ->
-        contentRepository.lutManager.getColorRecipeParams(id)
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.Eagerly,
-        initialValue = ColorRecipeParams.DEFAULT
-    )
-
-    val currentEffectParams: StateFlow<EffectParams> = currentRecipeParams
-        .map { it.toEffectParams() }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, EffectParams.DEFAULT)
-
-    // 合并内置预设与用户自定义预设
-    val allPresets: StateFlow<List<com.hinnka.mycamera.model.CameraPreset>> = userPreferencesRepository.userPreferences
-        .map { prefs ->
-            val deletedIds = prefs.deletedBuiltInIds.split(",").filter { it.isNotEmpty() }.toSet()
-            val builtInsById = com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS.associateBy { it.id }
-            val orderedPresets = prefs.customPresets
-                .filter { it.id !in deletedIds }
-                .map { saved ->
-                    builtInsById[saved.id]?.let { builtin ->
-                        builtin.copy(
-                            name = saved.name,
-                            lutId = saved.lutId,
-                            colorRecipe = saved.colorRecipe,
-                            effects = saved.effects,
-                            aspectRatio = saved.aspectRatio,
-                            ultraHdrGainMapEnabled = saved.ultraHdrGainMapEnabled,
-                            frameId = saved.frameId,
-                            rawDcpId = saved.rawDcpId,
-                            rawDcpIdsByLens = saved.rawDcpIdsByLens,
-                            rawHncsProfileId = saved.rawHncsProfileId,
-                            rawHncsRenderIntent = saved.rawHncsRenderIntent,
-                            rawHncsFilmCurveMode = saved.rawHncsFilmCurveMode,
-                            rawRenderingEngine = saved.rawRenderingEngine,
-                            rawMaxSharpening = saved.rawMaxSharpening,
-                            rawMaxNoiseReduction = saved.rawMaxNoiseReduction,
-                            rawMaxChromaNoiseReduction = saved.rawMaxChromaNoiseReduction,
-                            rawExposureCompensation = saved.rawExposureCompensation,
-                            rawHighlightsAdjustment = saved.rawHighlightsAdjustment,
-                            rawShadowsAdjustment = saved.rawShadowsAdjustment,
-                            rawBlackPointCorrection = saved.rawBlackPointCorrection,
-                            rawWhitePointCorrection = saved.rawWhitePointCorrection,
-                            rawOppoMasterToneMap = saved.rawOppoMasterToneMap,
-                            rawLumixPhotoStyle = saved.rawLumixPhotoStyle,
-                            rawCanonPictureStyle = saved.rawCanonPictureStyle,
-                            rawCanonExposureCompensationEv = saved.rawCanonExposureCompensationEv,
-                            rawLumixColorMatchingEnabled = saved.rawLumixColorMatchingEnabled,
-                            rawHncsColorMatchingEnabled = saved.rawHncsColorMatchingEnabled,
-                            rawCanonUseR5ColorMatrix = saved.rawCanonUseR5ColorMatrix,
-                            rawLeicaUseM9ColorMatrix = saved.rawLeicaUseM9ColorMatrix,
-                            rawAgxBlackRelativeExposure = saved.rawAgxBlackRelativeExposure,
-                            rawAgxWhiteRelativeExposure = saved.rawAgxWhiteRelativeExposure,
-                            rawAgxToe = saved.rawAgxToe,
-                            rawAgxShoulder = saved.rawAgxShoulder,
-                            rawFilmicBlackRelativeExposure = saved.rawFilmicBlackRelativeExposure,
-                            rawFilmicWhiteRelativeExposure = saved.rawFilmicWhiteRelativeExposure,
-                            rawSpectralFilmStock = saved.rawSpectralFilmStock,
-                            rawSpectralFilmPrint = saved.rawSpectralFilmPrint,
-                            rawFotufilmDocument = saved.rawFotufilmDocument,
-                            rawDROMode = saved.rawDROMode,
-                            rawBaselineLutId = saved.rawBaselineLutId
-                        )
-                    } ?: saved
-                }
-            val orderedIds = orderedPresets.map { it.id }.toSet()
-            val missingBuiltIns = com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS
-                .filter { it.id !in deletedIds && it.id !in orderedIds }
-            val visibleBuiltInIds = com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS
-                .filter { it.id !in deletedIds }
-                .map { it.id }
-                .toSet()
-            val hasCompleteSavedBuiltInOrder = visibleBuiltInIds.isNotEmpty() &&
-                visibleBuiltInIds.all { builtInId -> orderedPresets.any { it.id == builtInId } }
-
-            if (hasCompleteSavedBuiltInOrder) {
-                orderedPresets + missingBuiltIns
-            } else {
-                val overridesById = orderedPresets.associateBy { it.id }
-                val builtInsWithOverrides = com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS
-                    .filter { it.id !in deletedIds }
-                    .map { builtin -> overridesById[builtin.id] ?: builtin }
-                val customs = orderedPresets.filter { it.id !in visibleBuiltInIds }
-                builtInsWithOverrides + customs
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS)
+    val allPresets: StateFlow<List<CameraPreset>> = userPreferencesRepository.userPreferences
+        .map(UserPreferences::resolveCameraPresets)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, CameraPreset.BUILT_IN_PRESETS)
 
     private val activePresetMatchState: StateFlow<ActivePresetMatchState?> = combine(
         combine(
@@ -752,21 +780,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         ) { prefs, presets, initialized ->
             if (initialized) prefs to presets else null
         },
-        state.map { it.aspectRatio.name }.distinctUntilChanged(),
-        currentLutId.flatMapLatest { lutId ->
-            contentRepository.lutManager.getColorRecipeParams(lutId).map { recipe ->
-                lutId to recipe
-            }
-        }
-    ) { inputs, aspectRatio, (lutId, recipe) ->
+        state.map { it.aspectRatio.name to it.isProfessionalMode }.distinctUntilChanged(),
+        currentLutLook
+    ) { inputs, (aspectRatio, isProfessionalMode), look ->
         inputs?.let { (prefs, presets) ->
             ActivePresetMatchState(
                 prefs = prefs,
                 presets = presets,
+                isProfessionalMode = isProfessionalMode,
                 aspectRatio = aspectRatio,
-                lutId = lutId,
-                recipe = recipe,
-                effects = recipe.toEffectParams()
+                lutId = look.id,
+                recipe = look.recipe,
+                effects = look.recipe.toEffectParams()
             )
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -788,7 +813,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val presetId = matchState?.prefs?.activePresetId ?: return@combine false
             val preset = matchState.presets.firstOrNull { it.id == presetId }
                 ?: return@combine false
-            !matchState.toPresetMatchSnapshot().matches(preset)
+            preset.isAvailableInMode(matchState.isProfessionalMode) && !matchState.toPresetMatchSnapshot().matches(preset)
         }
     }
         .distinctUntilChanged()
@@ -796,11 +821,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     var draftPreset: com.hinnka.mycamera.model.CameraPreset? = null
 
-    private val presetApplyMutex = Mutex()
+    private val cameraLookMutex = Mutex()
     private val presetMutationMutex = Mutex()
     private var presetApplyGeneration = 0L
     private var lutLoadJob: Job? = null
-    private var lutLoadGeneration = 0L
     private var shootingModeSwitchJob: Job? = null
 
     fun prepareCurrentSettingsPresetDraft(name: String): com.hinnka.mycamera.model.CameraPreset {
@@ -818,12 +842,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         name: String,
         isBuiltIn: Boolean
     ): com.hinnka.mycamera.model.CameraPreset {
+        val look = currentLutLook.value
         return com.hinnka.mycamera.model.CameraPreset(
             id = id,
             name = name,
-            lutId = CameraPreset.normalizeLutId(currentLutId.value),
-            colorRecipe = currentRecipeParams.value.withoutIndependentEffects(),
-            effects = currentRecipeParams.value.toEffectParams(),
+            lutId = CameraPreset.normalizeLutId(look.id),
+            colorRecipe = look.recipe.withoutIndependentEffects(),
+            effects = look.recipe.toEffectParams(),
             aspectRatio = state.value.aspectRatio.name,
             ultraHdrGainMapEnabled = userPreferencesRepository.current.ultraHdrGainMapEnabled,
             frameId = currentFrameId,
@@ -864,24 +889,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    fun getMergedRecipeParams(recipe: ColorRecipeParams = currentRecipeParams.value): ColorRecipeParams {
-        return recipe
-    }
-
     fun applyPreset(preset: com.hinnka.mycamera.model.CameraPreset?) {
         val applyGeneration = ++presetApplyGeneration
         presetApplyInProgress.value = true
         viewModelScope.launch {
-            var applied = false
             try {
-                presetApplyMutex.withLock {
+                cameraLookMutex.withLock {
                     if (presetApplyGeneration != applyGeneration) {
                         return@withLock
                     }
                     val currentState = state.value
                     val includePhotoSettings = currentState.captureMode == CaptureMode.PHOTO
-                    val includeProfessionalSettings = includePhotoSettings &&
-                        userPreferencesRepository.current.useRaw && currentState.isRawSupported
+                    val includeProfessionalSettings = currentState.isProfessionalMode
+                    if (preset != null && !preset.isAvailableInMode(includeProfessionalSettings)) return@withLock
                     PLog.d(
                         TAG,
                         "Applying preset id=${preset?.id}, captureMode=${currentState.captureMode}, " +
@@ -891,16 +911,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         preset.toCameraFeatureUpdate(
                             includePhotoSettings = includePhotoSettings,
                             includeProfessionalSettings = includeProfessionalSettings
-                        ).copy(activePresetId = SettingValue(preset?.id))
+                        )
                     )
-                    applied = true
-                }
-
-                if (applied && presetApplyGeneration == applyGeneration) {
-                    activePresetMatchState.filterNotNull().first { matchState ->
-                        matchState.prefs.activePresetId == preset?.id &&
-                            (preset == null || matchState.toPresetMatchSnapshot().matches(preset))
-                    }
                 }
             } finally {
                 if (presetApplyGeneration == applyGeneration) {
@@ -925,9 +937,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
         val sharedUpdate = CameraFeatureUpdate(
-            lutId = SettingValue(CameraPreset.normalizeLutId(this?.lutId)),
-            colorRecipe = SettingValue(this?.colorRecipe ?: ColorRecipeParams.DEFAULT),
-            effects = SettingValue(this?.effects ?: EffectParams.DEFAULT),
+            preset = SettingValue(this),
             aspectRatio = ratio?.let(::SettingValue),
             frameId = SettingValue(this?.frameId)
         )
@@ -989,6 +999,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         reconfigureCameraIfNeeded: Boolean = true,
     ) {
         val prefs = userPreferencesRepository.userPreferences.first()
+        // This preference read can suspend after the user has requested a mode switch.
+        if (update.ultraHighResolution != null) {
+            val current = state.value
+            if (!current.canSwitchShootingMode() ||
+                (update.ultraHighResolution && !current.ultraHighResolutionSupported)
+            ) return
+        }
         var desiredUseRaw = prefs.useRaw
         var desiredUseJpgMax = prefs.useJpgMax
         var desiredUseRawMax = prefs.useRawMax
@@ -1037,27 +1054,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val currentState = state.value
         val targetCaptureMode = update.captureMode?.value ?: currentState.captureMode
         val captureModeWillChange = targetCaptureMode != currentState.captureMode
-        val persistLutInVideoSlot = currentState.captureMode == CaptureMode.VIDEO &&
-            prefs.separateVideoLutEnabled && update.lutId != null
+        val targetUltraHighResolution = targetCaptureMode == CaptureMode.PHOTO &&
+            (update.ultraHighResolution ?: currentState.ultraHighResolutionEnabled)
+        val ultraModeWillChange = targetUltraHighResolution != currentState.ultraHighResolutionEnabled
+        val persistLutInVideoSlot = currentState.captureMode == CaptureMode.VIDEO && prefs.separateVideoLutEnabled
         val targetAspectRatio = update.aspectRatio?.value
         val needsCameraReopen =
             targetAspectRatio != null && aspectRatioChangeRestartsCamera(targetAspectRatio) ||
                 desiredUseRaw != prefs.useRaw ||
-                desiredMultiFrameOutputScale != currentState.multiFrameOutputScale
+                desiredMultiFrameOutputScale != currentState.multiFrameOutputScale || ultraModeWillChange
 
-        update.colorRecipe?.let {
-            val recipeLutId = if (update.lutId != null) {
-                update.lutId.value ?: "none"
-            } else {
-                currentLutId.value
-            }
-            val recipeWithEffects = update.effects?.value?.applyTo(it.value) ?: it.value
-            contentRepository.lutManager.saveColorRecipeParams(recipeLutId, recipeWithEffects)
+        val preset = update.preset?.value
+        val presetLook = update.preset?.let {
+            CameraLookSelection(
+                lutId = CameraPreset.normalizeLutId(preset?.lutId) ?: "none",
+                presetRecipe = preset?.let { it.effects.applyTo(it.colorRecipe) },
+            )
         }
-
-        update.lutId?.let {
-            setLut(it.value, persist = false)
-        }
+        val presetLoadJob = presetLook?.let(::applyLut)
 
         val previewSizeBeforeRatio = cameraController.state.value.currentPreviewSize
         update.aspectRatio?.let {
@@ -1099,13 +1113,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraController.setMultiFrameOutputScale(desiredMultiFrameOutputScale)
         }
 
+        if (captureModeWillChange || ultraModeWillChange) {
+            cameraController.setCaptureMode(targetCaptureMode, targetUltraHighResolution)
+        }
         if (captureModeWillChange) {
-            cameraController.setCaptureMode(targetCaptureMode)
             if (targetCaptureMode == CaptureMode.VIDEO) {
                 // Photo mode disables the active Log profile without clearing the saved selection.
                 cameraController.setVideoLogProfile(prefs.videoLogProfile)
             }
-            resolveLutIdForMode(prefs, targetCaptureMode)?.let(::applyLut)
+            resolveLookForMode(prefs, targetCaptureMode)?.let(::applyLut)
             currentSurfaceTexture = null
             cameraController.closeCamera()
         }
@@ -1176,8 +1192,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         userPreferencesRepository.update {
             update.captureMode?.let { captureMode = it.value }
-            if (!persistLutInVideoSlot) update.lutId?.let { lutId = it.value }
-            update.effects?.let { activeEffectParams = it.value }
+            presetLook?.let { look ->
+                photoPresetRecipe = null
+                videoPresetRecipe = null
+                if (persistLutInVideoSlot) {
+                    videoLutId = look.lutId
+                    videoPresetRecipe = look.presetRecipe
+                } else {
+                    lutId = look.lutId
+                    photoPresetRecipe = look.presetRecipe
+                }
+                activePresetId = preset?.id
+            }
             update.aspectRatio?.let { aspectRatio = it.value.name }
             if (update.useRaw != null || desiredUseRaw != prefs.useRaw) useRaw = desiredUseRaw
             if (update.useJpgMax != null || desiredUseJpgMax != prefs.useJpgMax) useJpgMax = desiredUseJpgMax
@@ -1194,14 +1220,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawRenderingEngine = desiredRawRenderingEngine
             }
             rawToneMappingUpdate?.let { rawToneMappingParameters = it }
-            update.rawMaxSharpening?.let { rawMaxSharpening = it.value }
-            update.rawMaxNoiseReduction?.let { rawMaxNoiseReduction = it.value }
-            update.rawMaxChromaNoiseReduction?.let { rawMaxChromaNoiseReduction = it.value }
+            val bundledCommon = RawTuningConfiguration.bundled.settingsForLens(null)
+            update.rawMaxSharpening?.let {
+                val normalized = RawSharpeningDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxSharpening = normalized.takeUnless { it == bundledCommon.rawMaxSharpening })
+                }
+            }
+            update.rawMaxNoiseReduction?.let {
+                val normalized = RawDenoiseDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxNoiseReduction = normalized.takeUnless { it == bundledCommon.rawMaxNoiseReduction })
+                }
+            }
+            update.rawMaxChromaNoiseReduction?.let {
+                val normalized = RawDenoiseDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxChromaNoiseReduction = normalized.takeUnless { it == bundledCommon.rawMaxChromaNoiseReduction })
+                }
+            }
             update.rawExposureCompensation?.let { rawExposureCompensation = it.value }
             update.rawHighlightsAdjustment?.let { rawHighlightsAdjustment = it.value }
             update.rawShadowsAdjustment?.let { rawShadowsAdjustment = it.value }
             update.rawBlackPointCorrection?.let { rawBlackPointCorrection = it.value }
             update.rawWhitePointCorrection?.let { rawWhitePointCorrection = it.value }
+            update.rawSpectralFilmTuning?.let { selection ->
+                val previousStock = rawSpectralFilmStock ?: "kodak_portra_400"
+                if (selection.id == previousStock || selection.tuning != SpectralFilmTuning.DEFAULT) {
+                    rawSpectralFilmTuningsByStock = rawSpectralFilmTuningsByStock + (selection.id to selection.tuning)
+                }
+            }
             update.rawSpectralFilmStock?.let { rawSpectralFilmStock = it.value }
             update.rawSpectralFilmPrint?.let { rawSpectralFilmPrint = it.value }
             update.rawFotufilmDocument?.let { rawFotufilmDocument = FotufilmDocumentStorage.encode(it.value) }
@@ -1210,18 +1258,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawBaselineLutId = it.value
                 rawBaselineLutConfigured = true
             }
-            update.activePresetId?.let { activePresetId = it.value }
         }
-        if (persistLutInVideoSlot) {
-            userPreferencesRepository.update { videoLutId = update.lutId.value ?: "none" }
+        if (presetLook != null) {
+            PhotonLookContract.notifyLookChanged(getApplication<Application>())
         }
+        presetLoadJob?.join()
     }
 
     private fun resolveCaptureRawToneMappingParameters(
         userPrefs: UserPreferences?
     ): RawToneMappingParameters {
         val base = userPrefs?.rawToneMappingParameters ?: RawToneMappingParameters.DEFAULT
-        return base.withPhotonHdr(true)
+        val mode = userPrefs?.rawAdaptiveExposureMode
+            ?: com.hinnka.mycamera.raw.RawAdaptiveExposureMode.DEFAULT
+        return base.withAdaptiveExposureMode(mode)
     }
 
     fun savePreset(preset: com.hinnka.mycamera.model.CameraPreset) {
@@ -1238,11 +1288,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     currentList.add(normalizedPreset)
                 }
-                userPreferencesRepository.update { customPresets = currentList }
+                userPreferencesRepository.update {
+                    customPresets = currentList
+                    builtInPresetRevision(normalizedPreset.id)?.let { revision ->
+                        builtInPresetEditRevisions = builtInPresetEditRevisions.orEmpty() + (normalizedPreset.id to revision)
+                    }
+                }
                 normalizedPreset
             }
             applyPreset(resolvedPreset)
         }
+    }
+
+    fun unsavedCameraPreset(preset: CameraPreset): CameraPreset? {
+        val matchState = activePresetMatchState.value ?: return null
+        if (!preset.isAvailableInMode(matchState.isProfessionalMode)) return null
+        if (presetApplyInProgress.value || matchState.prefs.activePresetId != preset.id) return null
+        val snapshot = matchState.toPresetMatchSnapshot()
+        if (snapshot.matches(preset)) return null
+        if (snapshot.isProfessionalMode) {
+            return createPresetFromCurrentSettings(preset.id, preset.name, preset.isBuiltIn)
+                .copy(professionalModeOnly = preset.professionalModeOnly)
+        }
+        // Only merge fields this shooting mode actually applied from the preset.
+        return preset.copy(
+            lutId = snapshot.lutId,
+            colorRecipe = snapshot.colorRecipe.withoutIndependentEffects(),
+            effects = snapshot.effects,
+            frameId = snapshot.frameId,
+            aspectRatio = if (snapshot.captureMode == CaptureMode.PHOTO) snapshot.aspectRatio else preset.aspectRatio
+        )
     }
 
     fun resetActivePreset() {
@@ -1254,13 +1329,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun saveCurrentSettingsToActivePreset() {
         val presetId = userPreferencesRepository.current.activePresetId ?: return
         val preset = allPresets.value.firstOrNull { it.id == presetId } ?: return
-        savePreset(
-            createPresetFromCurrentSettings(
-                id = preset.id,
-                name = preset.name,
-                isBuiltIn = preset.isBuiltIn
-            )
-        )
+        savePreset(createPresetFromCurrentSettings(id = preset.id, name = preset.name, isBuiltIn = preset.isBuiltIn))
     }
 
     suspend fun exportPresetPackage(
@@ -1299,26 +1368,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun deletePreset(presetId: String) {
         viewModelScope.launch {
             presetMutationMutex.withLock {
-                val currentList = userPreferencesRepository.userPreferences
-                    .first()
-                    .customPresets
-                    .toMutableList()
-                currentList.removeAll { it.id == presetId }
-                userPreferencesRepository.update { customPresets = currentList }
-
-                // 如果删除的是内置预设，将其加入 deletedBuiltInIds
-                val isBuiltIn = com.hinnka.mycamera.model.CameraPreset.BUILT_IN_PRESETS.any { it.id == presetId }
-                if (isBuiltIn) {
-                    val currentDeleted = userPreferencesRepository.userPreferences.first().deletedBuiltInIds
-                    val deletedList = currentDeleted.split(",").filter { it.isNotEmpty() }.toMutableList()
-                    if (presetId !in deletedList) {
-                        deletedList.add(presetId)
-                        userPreferencesRepository.update { deletedBuiltInIds = deletedList.joinToString(",") }
+                userPreferencesRepository.update {
+                    customPresets = customPresets.filterNot { it.id == presetId }
+                    presetOrder = presetOrder.orEmpty() - presetId
+                    builtInPresetEditRevisions = builtInPresetEditRevisions?.minus(presetId)?.takeIf { it.isNotEmpty() }
+                    if (CameraPreset.BUILT_IN_PRESETS.any { it.id == presetId }) {
+                        val deletedIds = deletedBuiltInIds.split(',').filter { it.isNotEmpty() }.toSet()
+                        deletedBuiltInIds = (deletedIds + presetId).joinToString(",")
                     }
                 }
 
-                if (userPreferencesRepository.current.activePresetId == presetId) {
-                    userPreferencesRepository.update { activePresetId = null }
+                cameraLookMutex.withLock {
+                    if (userPreferencesRepository.latest().activePresetId == presetId) {
+                        userPreferencesRepository.update {
+                            activePresetId = null
+                            photoPresetRecipe = null
+                            videoPresetRecipe = null
+                        }
+                        resolveLookForMode(userPreferencesRepository.latest(), state.value.captureMode)?.let(::applyLut)
+                        PhotonLookContract.notifyLookChanged(getApplication<Application>())
+                    }
                 }
             }
         }
@@ -1327,26 +1396,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun resetToDefaultPresets() {
         viewModelScope.launch {
             presetMutationMutex.withLock {
-                userPreferencesRepository.update { deletedBuiltInIds = "" }
-                val currentList = userPreferencesRepository.userPreferences
-                    .first()
-                    .customPresets
-                    .toMutableList()
-                currentList.removeAll { it.isBuiltIn || it.id.startsWith("builtin_") }
-                userPreferencesRepository.update { customPresets = currentList }
+                userPreferencesRepository.update {
+                    customPresets = resolveCameraPresets().filterNot { it.isBuiltInRecord }
+                    deletedBuiltInIds = ""
+                    builtInPresetEditRevisions = null
+                    presetOrder = emptyList()
+                }
             }
         }
     }
 
-    fun savePresetOrder(presets: List<com.hinnka.mycamera.model.CameraPreset>) {
+    fun savePresetOrder(presetIds: List<String>) {
         viewModelScope.launch {
             presetMutationMutex.withLock {
-                val latestPresets = userPreferencesRepository.userPreferences.first().customPresets
-                val latestById = latestPresets.associateBy { it.id }
-                val orderedIds = presets.map { it.id }.toSet()
-                val orderedPresets = presets.map { preset -> latestById[preset.id] ?: preset }
-                val concurrentlyAddedPresets = latestPresets.filter { it.id !in orderedIds }
-                userPreferencesRepository.update { customPresets = orderedPresets + concurrentlyAddedPresets }
+                userPreferencesRepository.update {
+                    val currentIds = resolveCameraPresets().map { it.id }
+                    val currentIdSet = currentIds.toSet()
+                    val newOrder = (presetIds.filter { it in currentIdSet } + currentIds).distinct()
+                    if (newOrder != currentIds) presetOrder = newOrder
+                }
             }
         }
     }
@@ -1358,8 +1426,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             effects = effects,
             captureMode = prefs.captureMode,
             aspectRatio = aspectRatio,
-            isProfessionalMode = prefs.captureMode == CaptureMode.PHOTO &&
-                prefs.useRaw && prefs.useRawMax,
+            isProfessionalMode = isProfessionalMode,
             ultraHdrGainMapEnabled = prefs.ultraHdrGainMapEnabled,
             frameId = prefs.frameId,
             rawDcpId = prefs.rawDcpId,
@@ -1395,8 +1462,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val currentBaselineRecipeParams: StateFlow<ColorRecipeParams> =
-        userPreferencesRepository.userPreferences.flatMapLatest { prefs ->
-            val target = resolvePreviewBaselineTarget(prefs)
+        combine(
+            userPreferencesRepository.userPreferences,
+            state.map { it.isRawCaptureEnabled }.distinctUntilChanged(),
+        ) { prefs, rawCaptureEnabled -> prefs to rawCaptureEnabled }.flatMapLatest { (prefs, rawCaptureEnabled) ->
+            val target = resolvePreviewBaselineTarget(prefs, rawCaptureEnabled)
             val lutId = prefs.rawBaselineLutId.takeIf { target != null }
             if (target == null || lutId == null) {
                 flowOf(ColorRecipeParams.DEFAULT)
@@ -1422,11 +1492,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else availableLutList
         }
 
-    // LUT 预览图缓存（lutId -> 预览Bitmap）
+    // 未套引擎和滤镜的 ISP 预览帧，供滤镜与预设缩略图共用。
     var previewThumbnail by mutableStateOf<Bitmap?>(null)
 
-    // 是否正在生成预览
-    private var isGeneratingPreviews = false
+    // 新请求使先前相机/拍摄模式的异步回调失效。
+    private var thumbnailGeneration = 0L
+    var presetThumbnailInput by mutableStateOf<com.hinnka.mycamera.lut.PresetThumbnailInput?>(null)
+        private set
 
     // 边框相关状态
     var currentFrameId: String? by mutableStateOf(null)
@@ -1536,6 +1608,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var availableRawNoiseProfiles: List<RawNoiseProfileInfo> by mutableStateOf(emptyList())
         private set
+    var availableRawTuningProfiles: List<RawTuningProfileInfo> by mutableStateOf(
+        listOf(RawTuningProfileManager.BUILT_IN_DEFAULT_PROFILE),
+    )
+        private set
     val jpgMultiFrameDenoiseOutputScale: StateFlow<Float> = userPreferencesRepository.userPreferences
         .map { MultiFrameConfig.normalizeOutputScale(it.jpgMultiFrameDenoiseOutputScale) }
         .stateIn(
@@ -1577,15 +1653,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.Eagerly, com.hinnka.mycamera.data.WidgetTheme.FOLLOW_SYSTEM)
 
     // 动态获取可用的 AI 模型列表 (UI 层按需触发刷新)
-    private val _availableOpenAIModels = MutableStateFlow<List<String>>(emptyList())
-    val availableOpenAIModels = _availableOpenAIModels.asStateFlow()
-
-    private val _isFetchingAIModels = MutableStateFlow(false)
-    val isFetchingAIModels = _isFetchingAIModels.asStateFlow()
 
     /** 在 ViewModel 生命周期内订阅设置中的一个字段（含当前值），用于把设置同步到副作用组件。 */
     private fun <T> syncPreference(select: (UserPreferences) -> T, apply: (T) -> Unit) {
         viewModelScope.launch { userPreferencesRepository.flow(select).collect { apply(it) } }
+    }
+
+    private fun resolveRawPreviewLevelOverrides(prefs: UserPreferences): Map<String, RawPreviewLevelOverrides> {
+        val blackModes = prefs.rawBlackLevelModes
+        val whiteModes = prefs.rawWhiteLevelModes
+        val customBlackLevels = prefs.rawCustomBlackLevels
+        val customWhiteLevels = prefs.rawCustomWhiteLevels
+        return buildMap {
+            for (lensId in blackModes.keys + whiteModes.keys) {
+                val black = RawProcessor.resolveBlackLevelOverride(blackModes[lensId], customBlackLevels[lensId])
+                val white = RawWhiteLevelCorrection.resolveWhiteLevelOverride(whiteModes[lensId], customWhiteLevels[lensId])
+                if (black != null || white != null) put(lensId, RawPreviewLevelOverrides(black, white))
+            }
+        }
     }
 
     private val isShutterSoundEnabled: Boolean
@@ -1593,7 +1678,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val isVibrationEnabled: Boolean
         get() = userPreferencesRepository.current.vibrationEnabled
 
-    var glSurfaceView by mutableStateOf<CameraGLSurfaceView?>(null)
+    private var previewGlSurfaceView by mutableStateOf<CameraGLSurfaceView?>(null)
+    var glSurfaceView: CameraGLSurfaceView?
+        get() = previewGlSurfaceView
+        set(value) {
+            if (previewGlSurfaceView === value) return
+            previewGlSurfaceView = value
+            value?.let { view ->
+                val prefs = userPreferencesRepository.current
+                val camera = state.value
+                val meteringTuning = prefs.rawExposureTargetOverrides.applyTo(
+                    prefs.rawTuningConfiguration.imagingForLens(
+                        camera.currentCameraId,
+                        camera.getCurrentCameraInfo()?.sensorSizeGroup,
+                    ).profile.exposureMetering,
+                )
+                view.setPreviewRawChannel(cameraController.previewRawChannel)
+                view.setAdaptivePreviewMode(prefs.rawAdaptiveExposureMode, prefs.mlAeMaxHdrRatio, meteringTuning)
+            }
+        }
 
     // Where the camera screen last laid out the picture and the thumbnail's photo, in root px: the viewer and the
     // camera screen's next start use them while the camera screen is not composed.
@@ -1638,8 +1741,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private set
     private var lastEyeFocusTriggerPoint: Pair<Float, Float>? = null
     private var lastEyeFocusTriggerElapsedMs = 0L
-    @Volatile
-    private var latestPortraitMask: PortraitMaskSnapshot? = null
     // The main face, where the saved photo's blur is centred.
     private var latestPortraitFace: PortraitFace? = null
     private var latestPortraitFaceAtMs = 0L
@@ -1671,6 +1772,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     // 保存当前的 SurfaceTexture 以便切换摄像头时重用
     private var currentSurfaceTexture: SurfaceTexture? = null
+    private var cameraScreenResumed = false
+    private var cameraNeedsResume = false
     private var cameraOpenInFlight = false
     private var cameraReopenJob: Job? = null
     private var cameraErrorRecoveryJob: Job? = null
@@ -1788,19 +1891,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 handleEyeFocusTarget(target)
             }
         }
-        previewEyeFocusProcessor.onPortraitMask = { mask ->
-            latestPortraitMask = mask.copy(
-                confidence = mask.confidence.copyOf(),
-                cameraId = cameraController.getCurrentCameraId(),
-                sensorOrientationDegrees = cameraController.getSensorOrientation(),
-                isFrontFacing = cameraController.getLensFacing() ==
-                    CameraCharacteristics.LENS_FACING_FRONT,
-                previewToCaptureRotationDegrees = Math.floorMod(
-                    capturePreviewThumbnailRotation().roundToInt(),
-                    360,
-                ),
-            )
-        }
         previewEyeFocusProcessor.onPortraitFace = { face ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 // A late detection must not light the viewfinder after leaving Portrait.
@@ -1893,6 +1983,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 image.close()
             } else {
                 burstImageCount++
+                contentRepository.recordLutCapture(settings.lutId)
                 CaptureProcessingQueue.enqueue(listOf(image)) {
                     val context = getApplication<Application>()
                     if (GalleryManager.loadMetadata(context, photoId) == null) {
@@ -1942,14 +2033,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (settings == null) {
                 photo.frames.forEach { it.image.close() }
             } else {
+                // 每次完成的拍摄仅计一次，HDR / 多帧合成不按输入帧数累加。
+                contentRepository.recordLutCapture(settings.lutId)
                 val shotSettings = settings
                 shotSettings.state = photo.state
-                if (photo.state.useLivePhoto) {
-                    val first = photo.frames.first()
+                photo.livePhotoCapture?.let { capture ->
+                    val primaryFrame = photo.frames.firstOrNull { frame ->
+                        val role = frame.frameMetadata?.multiFrameCaptureRole
+                            ?: (frame.captureResult?.request?.operationTag as? MultiFrameCaptureRole)
+                        role == null || role == MultiFrameCaptureRole.BASE
+                    } ?: photo.frames.first()
                     shotSettings.livePhotoVideo = CompletableDeferred<Pair<File, Long>?>().also { deferred ->
-                        cameraController.recordLivePhotoVideo(
-                            first.image.timestamp / 1000,
-                            first.captureInfo.livePhotoVideoStartTimestampUs,
+                        livePhotoRecorder.recordVideo(
+                            capture,
+                            (photo.rawZslAnchorTimestampNs ?: primaryFrame.image.timestamp) / 1_000L,
                         ) { file, timestamp ->
                             deferred.complete(if (file.name == "error") null else file to timestamp)
                         }
@@ -2006,6 +2103,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (active) glSurfaceView?.setCastFixEnabled(cameraController.frontStillJpegActive)
         }
 
+        cameraController.onUltraHighResolutionFailure = { exhausted ->
+            viewModelScope.launch { _ultraHighResolutionFailureEvent.emit(exhausted) }
+        }
+        cameraController.onRawPreviewFallback = {
+            userPreferencesRepository.updateAsync {
+                if (rawPreviewStream == RawPreviewStream.RAW) rawPreviewStream = RawPreviewStream.YUV
+            }
+        }
         cameraController.onCameraError = { code, message, canRetry ->
             // 只记录错误日志，不在这里重试打开相机
             // 相机恢复应该由 CameraScreen 的 ON_RESUME 生命周期事件处理
@@ -2024,21 +2129,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         // 设置项 -> 相机控制器
         syncPreference({ it.mirrorFrontCamera }, cameraController::setMirrorFrontCameraEnabled)
-        syncPreference({ it.showGrid }, cameraController::setShowGrid)
+        syncPreference({ it.showGrid to it.gridStyle }) { (visible, style) ->
+            cameraController.setGridOverlay(visible, style)
+        }
         syncPreference({ it.nrLevel }) { level ->
             if (cameraController.state.value.nrLevel != level) cameraController.setNRLevel(level)
         }
         syncPreference({ it.edgeLevel }, cameraController::setEdgeLevel)
-        viewModelScope.launch {
-            userPreferencesRepository.flow { it.videoNrLevel to it.videoEdgeLevel }
-                .collect { (nr, edge) -> cameraController.setVideoImageQualitySettings(nr, edge) }
-        }
         syncPreference({ it.rawMinShutterSpeedNs }) { value ->
             if (cameraController.state.value.rawMinShutterSpeedNs != value) {
                 cameraController.setRawMinShutterSpeedNs(value)
             }
         }
         syncPreference({ it.applyUltraHDR }, cameraController::setApplyUltraHDR)
+        syncPreference({ it.rawCaptureFormat }, cameraController::setRawCaptureFormat)
+        syncPreference({ it.effectiveRawPreviewStream() }, cameraController::setRawPreviewStream)
+        syncPreference({ it.rawLensShadingCorrectionEnabled }, cameraController::setRawPreviewLensShadingCorrectionEnabled)
         syncPreference({ it.useP010 }, cameraController::setUseP010)
         syncPreference({ it.zeroShutterLag }, cameraController::setZeroShutterLag)
         syncPreference({ it.useP3ColorSpace }, cameraController::setUseP3ColorSpace)
@@ -2077,8 +2183,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val multipleExposureEnabled = it.useMultipleExposure
                 val effectiveUseRaw = it.useRaw && !multipleExposureEnabled
-                val effectiveUseJpgMax =
-                    it.useJpgMax && !effectiveUseRaw && !multipleExposureEnabled
+                val effectiveUseJpgMax = it.effectiveUseJpgMax
                 val effectiveUseRawMax =
                     it.useRawMax && effectiveUseRaw && !multipleExposureEnabled
                 val effectiveMultiFrameOutputScale = resolveMultiFrameOutputScale(
@@ -2113,9 +2218,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (currentCameraState.hdrPlusMergeMode != it.hdrPlusMergeMode) {
                     cameraController.setHdrPlusMergeMode(it.hdrPlusMergeMode)
                 }
-                if (currentCameraState.hdrPlusFrameCount != it.hdrPlusFrameCount) {
-                    cameraController.setHdrPlusFrameCount(it.hdrPlusFrameCount)
-                }
+                cameraController.setRawTuningFrameCounts(it.rawTuningConfiguration)
                 if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
                     cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
                 }
@@ -2150,6 +2253,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (cameraController.state.value.meteringMode != it.meteringMode) {
                     cameraController.setMeteringMode(it.meteringMode)
                 }
+                cameraController.setVideoPipelineSettings(it.videoPipelineSettings)
                 cameraController.setCaptureMode(it.captureMode)
                 cameraController.setVideoResolution(it.videoResolution)
                 cameraController.setVideoFps(it.videoFps)
@@ -2158,10 +2262,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoLogLutMode(it.videoLogLutMode)
                 cameraController.setVideoBitrate(it.videoBitrate)
                 cameraController.setVideoRecordingPath(it.videoRecordingPath, it.videoRecordingTreeUri)
-                cameraController.setVideoStabilizationMode(it.videoStabilizationMode)
-                cameraController.setOppoSuperStabilizationEnabled(
-                    it.oppoSuperStabilizationEnabled
-                )
                 cameraController.setVideoEnhancedStabilizationStrength(
                     it.videoEnhancedStabilizationStrength
                 )
@@ -2187,10 +2287,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        cameraController.onLivePhotoVideoCaptured = { file, timestamp ->
-            // Global listener still available for other UI needs if any
-        }
-
         // 设置快门音效和震动回调
         cameraController.onPlayShutterSound = {
             if (isShutterSoundEnabled) {
@@ -2206,12 +2302,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             contentRepository.availableLuts.combine(
                 userPreferencesRepository.userPreferences.map { it.filterOrder }
             ) { luts, order ->
-                if (order.isEmpty()) {
-                    luts
-                } else {
-                    val orderMap = order.withIndex().associate { it.value to it.index }
-                    luts.sortedBy { orderMap[it.id] ?: Int.MAX_VALUE }
-                }
+                sortLutsByUserOrder(luts, order)
             }.collect { sortedLuts ->
                 availableLutList = sortedLuts
             }
@@ -2226,6 +2317,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             contentRepository.availableRawNoiseProfiles.collect { profiles ->
                 availableRawNoiseProfiles = profiles
+            }
+        }
+
+        viewModelScope.launch {
+            contentRepository.availableRawTuningProfiles.collect { profiles ->
+                availableRawTuningProfiles = profiles
             }
         }
 
@@ -2245,74 +2342,70 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
-            userPreferencesRepository.userPreferences.collectLatest { prefs ->
+            combine(
+                userPreferencesRepository.userPreferences,
+                state.map { it.isRawCaptureEnabled }.distinctUntilChanged(),
+            ) { prefs, rawCaptureEnabled -> prefs to rawCaptureEnabled }.collectLatest { (prefs, rawCaptureEnabled) ->
                 currentBaselineLutConfig = withContext(Dispatchers.IO) {
-                    resolvePreviewBaselineLut(prefs)
+                    resolvePreviewBaselineLut(prefs, rawCaptureEnabled)
                 }
             }
         }
 
         viewModelScope.launch {
-            userPreferencesRepository.userPreferences.combine(contentRepository.availableDcps) { prefs, dcps ->
-                if (resolvePreviewBaselineTarget(prefs) == null) null else {
+            combine(
+                userPreferencesRepository.userPreferences,
+                state.map { camera ->
+                    camera.currentCameraId to camera.getCurrentCameraInfo()?.sensorSizeGroup
+                }.distinctUntilChanged(),
+            ) { prefs, (cameraId, sensorGroup) ->
+                val meteringTuning = prefs.rawExposureTargetOverrides.applyTo(
+                    prefs.rawTuningConfiguration.imagingForLens(cameraId, sensorGroup).profile.exposureMetering,
+                )
+                Triple(prefs.rawAdaptiveExposureMode, prefs.mlAeMaxHdrRatio, meteringTuning)
+            }
+                .distinctUntilChanged()
+                .collect { (mode, maxHdrRatio, meteringTuning) ->
+                    cameraController.setRawAdaptiveMeteringEnabled(mode.generatesProfileGainTableMap)
+                    glSurfaceView?.setAdaptivePreviewMode(mode, maxHdrRatio, meteringTuning)
+                }
+        }
+
+        viewModelScope.launch {
+            combine(
+                userPreferencesRepository.userPreferences,
+                contentRepository.availableDcps,
+                state.map { camera ->
+                    val isLinearRawCapture = camera.isRawMaxEnabled &&
+                        camera.hdrPlusMergeMode.outputMode == MgcSpatialOutputMode.RGB
+                    Triple(camera.currentCameraId, isLinearRawCapture, camera.isRawCaptureEnabled)
+                }.distinctUntilChanged(),
+            ) { prefs, dcps, (lensId, isLinearRawCapture, rawCaptureEnabled) ->
+                if (resolvePreviewBaselineTarget(prefs, rawCaptureEnabled) == null) null else {
                     val film = resolveRawSpectralFilmSettings(prefs)
+                    val engine = resolveCaptureRawRenderingEngine(prefs)
+                    val dcpId = prefs.rawDcpIdForLens(lensId)
                     RawEnginePreviewSettings(
-                        engine = prefs.rawRenderingEngine,
-                        dcp = dcps.firstOrNull { it.id == prefs.rawDcpId }
-                            ?.takeIf { prefs.rawRenderingEngine == RawRenderingEngine.AdobeCurve },
+                        engine = engine,
+                        dcp = dcps.firstOrNull { it.id == dcpId }
+                            ?.takeIf { engine == RawRenderingEngine.AdobeCurve },
                         exposureEv = prefs.rawExposureCompensation,
-                        tone = prefs.rawToneMappingParameters,
+                        tone = resolveCaptureRawToneMappingParameters(prefs),
                         hncsFilmCurve = prefs.rawHncsFilmCurveMode,
                         filmStock = requireNotNull(film.stock), filmPrint = requireNotNull(film.print), filmTuning = film.tuning,
                         fotufilmDocument = resolveRawFotufilmDocument(prefs)
-                            ?.takeIf { prefs.rawRenderingEngine == RawRenderingEngine.Fotufilm },
+                            ?.takeIf { engine == RawRenderingEngine.Fotufilm },
+                        adjustments = RawEnginePreviewAdjustments(
+                            highlights = prefs.rawHighlightsAdjustment,
+                            shadows = prefs.rawShadowsAdjustment,
+                            blacks = prefs.rawBlackPointCorrection,
+                            whites = prefs.rawWhitePointCorrection,
+                        ),
+                        isLinearRawCapture = isLinearRawCapture,
                     )
                 }
-            }.distinctUntilChanged().collectLatest { selection ->
-                _currentEnginePreviewPlan.value = null
-                cameraController.setEnginePreviewMetadataEnabled(false)
-                if (selection == null) return@collectLatest
-                try {
-                    val resolver = withContext(Dispatchers.IO) {
-                        RawEnginePreviewResolver(getApplication(), selection)
-                    }
-                    if (!resolver.needsCameraMetadata) {
-                        _currentEnginePreviewPlan.value = withContext(Dispatchers.Default) { resolver.resolve(null) }
-                        PLog.d(TAG, "Engine preview ${selection.engine}: scene-linear sRGB -> ${selection.engine.workingColorSpace} -> sRGB")
-                    } else {
-                        cameraController.setEnginePreviewMetadataEnabled(true)
-                        var lastFailure: String? = null
-                        var loggedDomain = false
-                        // StateFlow conflates frames while resolving; collectLatest could starve
-                        // CCT table generation if new AWB values arrive faster than it finishes.
-                        cameraController.enginePreviewSource
-                            .map { if (selection.engine.isLumix) it else it?.copy(iso = 100) }
-                            .distinctUntilChanged().collect { source ->
-                                val result = withContext(Dispatchers.Default) { runCatching { resolver.resolve(source) } }
-                                val plan = result.getOrNull()
-                                if (source?.cameraId == cameraController.enginePreviewSource.value?.cameraId) {
-                                    _currentEnginePreviewPlan.value = plan
-                                } else {
-                                    _currentEnginePreviewPlan.value = null
-                                }
-                                result.exceptionOrNull()?.let { error ->
-                                    if (lastFailure != error.message) PLog.e(TAG, "Engine preview ${selection.engine} rejected", error)
-                                    lastFailure = error.message
-                                }
-                                if (plan != null) {
-                                    lastFailure = null
-                                    if (!loggedDomain) PLog.d(TAG, "Engine preview ${plan.engine}: restore=${plan.restoration}, output=sRGB")
-                                    loggedDomain = true
-                                }
-                            }
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    PLog.e(TAG, "Unable to prepare ${selection.engine} preview", error)
-                } finally {
-                    cameraController.setEnginePreviewMetadataEnabled(false)
-                }
+            }.distinctUntilChanged().collect { selection ->
+                _currentEnginePreviewSettings.value = selection
             }
         }
 
@@ -2320,6 +2413,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val prefs = userPreferencesRepository.userPreferences.firstOrNull()
             if (prefs != null) {
+                cameraController.setRawCaptureFormat(prefs.rawCaptureFormat)
+                cameraController.setRawPreviewStream(prefs.effectiveRawPreviewStream())
+                cameraController.setRawPreviewLensShadingCorrectionEnabled(prefs.rawLensShadingCorrectionEnabled)
                 cameraController.setCaptureSettingsRetention(
                     prefs.retainCaptureSettings,
                     prefs.customCaptureSettings,
@@ -2331,6 +2427,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 } catch (e: IllegalArgumentException) {
                     // 如果保存的值无效，使用默认值
                 }
+                cameraController.setVideoPipelineSettings(prefs.videoPipelineSettings)
                 cameraController.setCaptureMode(prefs.captureMode)
                 cameraController.setVideoResolution(prefs.videoResolution)
                 cameraController.setVideoFps(prefs.videoFps)
@@ -2340,7 +2437,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoBitrate(prefs.videoBitrate)
                 cameraController.setVideoAudioInputId(userPreferencesRepository.latest().videoAudioInputId)
                 cameraController.setVideoRecordingPath(prefs.videoRecordingPath, prefs.videoRecordingTreeUri)
-                cameraController.setVideoStabilizationMode(prefs.videoStabilizationMode)
                 cameraController.setVideoEnhancedStabilizationStrength(
                     prefs.videoEnhancedStabilizationStrength
                 )
@@ -2359,25 +2455,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setMeteringMode(prefs.meteringMode)
 
                 // 根据启动时的拍摄模式应用照片 LUT 或独立的视频 LUT。
-                resolveLutIdForMode(prefs, prefs.captureMode)?.let {
-                    setLut(it, persist = false)
-                }
+                resolveLookForMode(prefs, prefs.captureMode)?.let(::applyLut)
 
                 // 应用保存的边框配置
                 if (prefs.frameId != null) {
                     currentFrameId = prefs.frameId
                 }
 
-                // 应用保存的网格线设置
-                cameraController.setShowGrid(userPreferencesRepository.latest().showGrid)
-                cameraController.setGridStyle(prefs.gridStyle)
-
                 cameraController.setUseMultipleExposure(prefs.useMultipleExposure)
                 cameraController.setRawCfaCorrectionModes(prefs.rawCfaCorrectionModes)
+                cameraController.setRawPreviewLevelOverrides(resolveRawPreviewLevelOverrides(prefs))
                 cameraController.setMultiFrameOutputScale(
                     resolveMultiFrameOutputScale(
-                        useJpgMax = prefs.useJpgMax && !prefs.useRaw &&
-                            !prefs.useMultipleExposure,
+                        useJpgMax = prefs.effectiveUseJpgMax,
                         useRawMax = prefs.useRawMax && prefs.useRaw &&
                             !prefs.useMultipleExposure,
                         rawMaxOutputScale = prefs.rawMaxOutputScale,
@@ -2388,7 +2478,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     prefs.jpgMultiFrameDenoiseFrameCount
                 )
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
-                cameraController.setHdrPlusFrameCount(prefs.hdrPlusFrameCount)
+                cameraController.setRawTuningFrameCounts(prefs.rawTuningConfiguration)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
@@ -2401,9 +2491,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 // 如果没有任何偏好设置，使用配置文件中的默认 LUT（第一个）
                 val defaultLut = availableLutList.firstOrNull { it.isDefault }
-                defaultLut?.let { setLut(it.id, persist = false) }
+                defaultLut?.let { applyLut(CameraLookSelection(it.id)) }
             }
 
+            syncPreference(::resolveRawPreviewLevelOverrides, cameraController::setRawPreviewLevelOverrides)
             _isInitialized.value = true
             StartupTrace.mark("CameraViewModel.isInitialized set to true")
         }
@@ -2412,14 +2503,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             state.collect { currentState ->
                 if (currentState.captureMode == CaptureMode.VIDEO) {
-                    validateAndCancelNonMatchingVideoLut(currentState.videoConfig.logProfile, currentLutConfig)
+                    validateAndCancelNonMatchingVideoLut(currentState.videoConfig.logProfile)
                 }
                 glSurfaceView?.let { view ->
                     view.setVideoLogProfile(currentState.videoConfig.logProfile)
-                    view.setMeteringPoint(currentState.meteringReferencePoint?.let { point ->
-                        android.graphics.PointF(point.first, point.second)
-                    })
-                    view.setMeteringMode(currentState.effectiveMeteringMode)
                     view.setAutoFocus(currentState.isAutoFocus)
                 }
             }
@@ -2546,16 +2633,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun setRawSpectralFilmSelection(selection: SpectralFilmSelection?) {
         viewModelScope.launch {
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val previousStock = prefs.rawSpectralFilmStock
             applyCameraFeatureUpdate(
-                CameraFeatureUpdate(rawSpectralFilmStock = SettingValue(selection?.id))
+                CameraFeatureUpdate(
+                    rawSpectralFilmStock = SettingValue(selection?.id),
+                    rawSpectralFilmTuning = selection?.normalized(),
+                )
             )
-            if (selection != null && selection.id == previousStock) {
-                userPreferencesRepository.update {
-                    rawSpectralFilmTuningsByStock = rawSpectralFilmTuningsByStock + (selection.id to selection.tuning)
-                }
-            }
         }
     }
 
@@ -2678,11 +2761,137 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun selectRawTuningProfile(profileId: String, onComplete: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val currentPrefs = userPreferencesRepository.latest()
+            val availableIds = availableRawTuningProfiles.mapTo(mutableSetOf()) { it.id }
+            val effectiveCurrentId = currentPrefs.rawTuningProfileId
+                .takeIf { it in availableIds }
+                ?: RawTuningProfileManager.DEFAULT_PROFILE_ID
+            if (profileId == effectiveCurrentId) {
+                onComplete(true)
+                return@launch
+            }
+            val loadedConfig = withContext(Dispatchers.IO) {
+                if (profileId == RawTuningProfileManager.DEFAULT_PROFILE_ID) {
+                    RawTuningConfiguration.reloadBundled(getApplication<Application>().applicationContext)
+                    RawTuningConfiguration.empty
+                } else {
+                    contentRepository.rawTuningProfileManager.loadConfiguration(profileId)
+                }
+            }
+            if (loadedConfig == null) {
+                onComplete(false)
+                return@launch
+            }
+            userPreferencesRepository.update {
+                rawTuningProfileId = profileId
+                rawTuningConfiguration = loadedConfig
+            }
+            onComplete(true)
+        }
+    }
+
+    fun importRawTuningProfiles(
+        uris: List<Uri>,
+        onComplete: (importedProfiles: List<RawTuningProfileInfo>, failedCount: Int, hasMissingNoiseProfiles: Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val results = withContext(Dispatchers.IO) {
+                val availableNoiseIds = contentRepository.rawNoiseProfileManager
+                    .getAvailableProfiles()
+                    .mapTo(mutableSetOf()) { it.id }
+                uris.mapNotNull { uri ->
+                    runCatching {
+                        contentRepository.rawTuningProfileManager.importProfile(uri, availableNoiseIds)
+                    }.onFailure { error ->
+                        PLog.w(TAG, "RAW tuning import failed for $uri", error)
+                    }.getOrNull()
+                }
+            }
+            if (results.isNotEmpty()) {
+                val latest = results.last()
+                userPreferencesRepository.update {
+                    rawTuningProfileId = latest.profile.id
+                    rawTuningConfiguration = latest.configuration
+                }
+                contentRepository.refreshRawTuningProfiles()
+            }
+            onComplete(
+                results.map { it.profile },
+                uris.size - results.size,
+                results.any { it.hasMissingNoiseProfiles },
+            )
+        }
+    }
+
+    fun renameRawTuningProfile(profileId: String, newName: String, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val success = withContext(Dispatchers.IO) {
+                contentRepository.rawTuningProfileManager.renameProfile(profileId, newName)
+            }
+            if (success) {
+                contentRepository.refreshRawTuningProfiles()
+            }
+            onComplete(success)
+        }
+    }
+
+    fun deleteRawTuningProfile(profileId: String, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val success = withContext(Dispatchers.IO) {
+                contentRepository.rawTuningProfileManager.deleteProfile(profileId)
+            }
+            if (success) {
+                userPreferencesRepository.update {
+                    if (rawTuningProfileId == profileId) {
+                        RawTuningConfiguration.reloadBundled(getApplication<Application>().applicationContext)
+                        rawTuningProfileId = RawTuningProfileManager.DEFAULT_PROFILE_ID
+                        rawTuningConfiguration = RawTuningConfiguration.empty
+                    }
+                }
+                contentRepository.refreshRawTuningProfiles()
+            }
+            onComplete(success)
+        }
+    }
+
+    fun exportRawTuningProfile(profileId: String, outputUri: Uri, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val success = withContext(Dispatchers.IO) {
+                runCatching {
+                    val prefs = userPreferencesRepository.latest()
+                    val document = checkNotNull(
+                        contentRepository.rawTuningProfileManager.buildExportJson(
+                            profileId = profileId,
+                            activeProfileId = prefs.rawTuningProfileId,
+                            activeConfiguration = prefs.rawTuningConfiguration,
+                        )
+                    ) { "RAW tuning profile unavailable for export: $profileId" }
+                    checkNotNull(
+                        getApplication<Application>().contentResolver.openOutputStream(outputUri, "wt")
+                    ).bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(document)
+                    }
+                    true
+                }.onFailure { error ->
+                    PLog.w(TAG, "RAW tuning export failed for $profileId", error)
+                }.getOrDefault(false)
+            }
+            onComplete(success)
+        }
+    }
+
     /**
      * 打开相机（Camera2 接口）
      */
     fun openCamera(surfaceTexture: SurfaceTexture) {
         PLog.d(TAG, "openCamera")
+        if (!cameraScreenResumed) {
+            currentSurfaceTexture = surfaceTexture
+            PLog.d(TAG, "Deferring camera open while camera screen is paused")
+            return
+        }
         if (currentSurfaceTexture === surfaceTexture && (state.value.isPreviewActive || cameraOpenInFlight)) {
             PLog.d(
                 TAG,
@@ -2698,12 +2907,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         surfaceTexture: SurfaceTexture,
         preserveVideoRecording: Boolean = false,
     ) {
+        if (!cameraScreenResumed) return
         cameraReopenJob?.cancel()
         cameraOpenInFlight = true
         cameraReopenJob = viewModelScope.launch {
             isInitialized.first { it }
-            if (currentSurfaceTexture !== surfaceTexture) return@launch
+            if (!cameraScreenResumed || currentSurfaceTexture !== surfaceTexture) return@launch
             syncVendorCaptureSettingsToController()
+            cameraNeedsResume = false
             cameraController.openCamera(
                 surfaceTexture = surfaceTexture,
                 preserveVideoRecording = preserveVideoRecording,
@@ -2939,14 +3150,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * 检查相机状态并在必要时恢复
      */
+    fun pauseCameraScreen() {
+        cameraScreenResumed = false
+        cameraNeedsResume = true
+        cameraReopenJob?.cancel()
+        cameraOpenInFlight = false
+        // Keep the texture identity for a retained GL surface, but release the Camera2 device.
+        // A texture replacement on resume will supersede it through openCamera().
+        PLog.i(TAG, "Camera screen paused: releasing Camera2 device")
+        cameraController.closeCamera()
+    }
+
     fun checkAndRecoverCamera() {
+        cameraScreenResumed = true
         if (!state.value.isPreviewActive) {
             resetExposureCompensationForCameraRestart()
         }
 
         // 如果有保存的 SurfaceTexture，重新打开相机
         currentSurfaceTexture?.let { texture ->
-            if (!state.value.isPreviewActive && !cameraOpenInFlight) {
+            if ((cameraNeedsResume || !state.value.isPreviewActive) && !cameraOpenInFlight) {
+                PLog.i(TAG, "Camera screen resumed: reopening Camera2 device")
                 requestCameraOpen(texture)
             } else {
                 PLog.d(
@@ -2966,37 +3190,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun restorePreviewLutAfterResume() {
-        val lutId = currentLutId.value
-        val loadGeneration = lutLoadGeneration
-        PLog.d(TAG, "restorePreviewLutAfterResume: lutId=$lutId")
-        viewModelScope.launch {
-            val candidateLut = withContext(Dispatchers.IO) {
-                contentRepository.lutManager.loadLut(lutId)
-            }
-            if (currentLutId.value != lutId || lutLoadGeneration != loadGeneration) {
-                return@launch
-            }
-            val profile = state.value.videoConfig.logProfile
-            val loadedLut = candidateLut?.takeIf {
-                state.value.captureMode != CaptureMode.VIDEO || profile.matchesLut(it.curve, it.colorSpace)
-            }
-            if (candidateLut != null && loadedLut == null) applyLut("none")
-            currentLutConfig = loadedLut
-            cameraController.setLutEnabled(loadedLut != null)
-            cameraController.setLogLutActive(loadedLut?.curve?.isLog == true)
-            glSurfaceView?.let { view ->
-                val currentState = state.value
-                view.setEnginePreview(currentEnginePreviewPlan.value)
-                view.setBaselineLut(currentBaselineLutConfig)
-                view.setBaselineLutEnabled(currentBaselineLutConfig != null)
-                view.setBaselineParams(currentBaselineRecipeParams.value)
-                view.setLut(loadedLut)
-                view.setLutEnabled(loadedLut != null)
-                view.setParams(currentRecipeParams.value)
-                view.setColorRecipeEnabled(!currentRecipeParams.value.isDefault())
-                view.setVideoLogProfile(currentState.videoConfig.logProfile)
-                view.restoreRenderStateAfterResume()
-            }
+        updateLut(reload = true)
+        val look = currentLutLook.value
+        glSurfaceView?.let { view ->
+            view.setEnginePreview(currentEnginePreviewSettings.value)
+            view.setBaselineLut(currentBaselineLutConfig)
+            view.setBaselineLutEnabled(currentBaselineLutConfig != null)
+            view.setBaselineParams(currentBaselineRecipeParams.value)
+            view.setCreativeLook(look.config, look.recipe)
+            view.setVideoLogProfile(state.value.videoConfig.logProfile)
+            view.restoreRenderStateAfterResume()
         }
     }
 
@@ -3028,7 +3231,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val userPrefs: UserPreferences? = settings.preferences
-        val orientationOffset = userPrefs?.cameraOrientationOffsets?.get(currentCameraId) ?: 0
+        val orientationOffset = settings.photoOrientationOffset(captureInfo)
         val rotation = (baseRotation + orientationOffset) % 360
         val shouldMirror = lensFacing == CameraCharacteristics.LENS_FACING_FRONT &&
             settings.preferences.mirrorFrontCamera
@@ -3043,7 +3246,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             target = baselineTarget,
             userPrefs = userPrefs,
         )
-        val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure()
+        val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure(userPrefs)
 
         val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
 
@@ -3051,6 +3254,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             lutId = lutIdToSave,
             frameId = frameIdToSave,
             colorRecipeParams = settings.recipe,
+            photoColorRecipeEdits = settings.photoColorRecipeEdits,
             baselineTarget = baselineMetadata?.first,
             baselineLutId = baselineMetadata?.second,
             baselineColorRecipeParams = baselineMetadata?.third,
@@ -3082,12 +3286,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawBlackBorderCrop = settings.blackBorderCrop,
             rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
             rawToneMappingParameters = rawToneMappingParameters,
-            rawOutputUpscaleMode = userPrefs?.rawOutputUpscaleMode ?: RawOutputUpscaleMode.DEFAULT,
+            rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
             spectralFilmStock = spectralFilmSettings.stock,
             spectralFilmPrint = spectralFilmSettings.print,
-            spectralFilmCDensityGain = spectralFilmSettings.tuning.cDensityGain,
-            spectralFilmMDensityGain = spectralFilmSettings.tuning.mDensityGain,
-            spectralFilmYDensityGain = spectralFilmSettings.tuning.yDensityGain,
+            spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
             fotufilmDocument = resolveRawFotufilmDocument(userPrefs)?.toJson(),
             width = width,
             height = height,
@@ -3142,9 +3344,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
     }
 
-    private fun resolvePreviewBaselineLut(userPrefs: UserPreferences): LutConfig? {
+    private fun resolvePreviewBaselineLut(userPrefs: UserPreferences, rawCaptureEnabled: Boolean): LutConfig? {
         val baselineLutId = userPrefs.rawBaselineLutId
-            .takeIf { resolvePreviewBaselineTarget(userPrefs) != null }
+            .takeIf { resolvePreviewBaselineTarget(userPrefs, rawCaptureEnabled) != null }
         return baselineLutId?.let { contentRepository.lutManager.loadLut(it) }
     }
 
@@ -3401,12 +3603,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.stopVideoRecording()
             } else {
                 val currentState = state.value
+                val look = currentLutLook.value
                 val orientationOffset = userPreferences.value.cameraOrientationOffsets[
                     currentState.currentCameraId
                 ] ?: 0
                 cameraController.startVideoRecording(
-                    creativeLutConfig = currentLutConfig.takeIf { currentState.lutEnabled },
-                    creativeRecipeParams = getMergedRecipeParams(),
+                    creativeLutConfig = look.config.takeIf { currentState.lutEnabled },
+                    creativeRecipeParams = look.recipe,
                     orientationOffsetDegrees = orientationOffset
                 )
             }
@@ -3440,7 +3643,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val timerSeconds = state.value.timerSeconds
 
         // 检查 VIP 权限
-        val currentLut = getLutInfo(currentLutId.value)
+        val currentLut = getLutInfo(currentLutLook.value.id)
         if (currentLut?.isVip == true && !isPurchased.value) {
             showPaymentDialog = true
             return
@@ -3637,20 +3840,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showBasicsGuide = false
     }
 
-    private fun snapshotCaptureSettings() = CaptureSettingsSnapshot(
-        state = snapshotCaptureState(),
-        preferences = userPreferencesRepository.current,
-        lutId = currentLutId.value,
-        frameId = currentFrameId,
-        recipe = getMergedRecipeParams(),
-        cameraId = cameraController.getCurrentCameraId(),
-        sensorOrientation = cameraController.getSensorOrientation(),
-        lensFacing = cameraController.getLensFacing(),
-        deviceRotation = OrientationObserver.captureRotationDegrees.toInt(),
-        blackBorderCrop = currentRawBlackBorderCrop(),
-        portraitMask = capturePortraitMaskSnapshot(),
-        multipleExposure = multipleExposureState.enabled,
-    )
+    private fun snapshotCaptureSettings(): CaptureSettingsSnapshot {
+        val look = currentLutLook.value
+        val captureState = snapshotCaptureState()
+        return CaptureSettingsSnapshot(
+            state = captureState,
+            preferences = userPreferencesRepository.current,
+            lutId = look.id,
+            frameId = currentFrameId,
+            recipe = look.recipe,
+            photoColorRecipeEdits = look.photoColorRecipeEdits(),
+            cameraId = captureState.currentCameraId,
+            sensorSizeGroup = captureState.getCurrentCameraInfo()?.sensorSizeGroup,
+            sensorOrientation = cameraController.getSensorOrientation(),
+            lensFacing = cameraController.getLensFacing(),
+            deviceRotation = OrientationObserver.captureRotationDegrees.toInt(),
+            blackBorderCrop = currentRawBlackBorderCrop(),
+            multipleExposure = multipleExposureState.enabled && !captureState.ultraHighResolutionEnabled,
+        )
+    }
 
     /** True while the screen lights the face for a front camera shot. */
     var screenFlashLit by mutableStateOf(false)
@@ -3691,7 +3899,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun submitPhotoCaptureNow() {
         val settings = snapshotCaptureSettings()
-        cameraController.capture { id ->
+        cameraController.capture(settings.cameraId, settings.preferences.rawTuningConfiguration) { id ->
             // Only Pro: a RAW capture beside a render got renders killed; Photo mode stacking never did.
             if (settings.state.useRaw && settings.state.isRawSupported) RenderQueue.holdForProShot(getApplication())
             settings.captureId = id
@@ -3703,7 +3911,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraJpegShots[id] = settings
             }
             capturePhotoThumbnails(settings)
-            if (settings.state.useLivePhoto) {
+            if (settings.state.isLivePhotoEnabled) {
                 cameraController.setCapturingLivePhoto(true)
                 livePhotoIndicatorJob?.cancel()
                 livePhotoIndicatorJob = viewModelScope.launch {
@@ -3857,12 +4065,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val burstPlanningStartedAtMs = SystemClock.elapsedRealtime()
             val chronologicalFrames = photo.frames.map {
                 PendingRawStackFrame(
-                    rawStackFrame(it.image, it.captureResult, it.frameMetadata, it.gyroWindow),
-                    it.captureInfo,
-                    it.captureResult,
+                    frame = rawStackFrame(it.image, it.captureResult, it.frameMetadata, it.characteristics, it.gyroWindow),
+                    captureInfo = it.captureInfo,
+                    characteristics = it.characteristics,
+                    captureResult = it.captureResult,
                 )
             }.sortedBy { it.frame.sensorTimestampNs }
-            val rawMaxMode = photo.state.hdrPlusMergeMode
+            val rawMaxMode = if (captureInfo.isUltraHighResolutionRaw) MgcRawMaxMode.SABRE else photo.state.hdrPlusMergeMode
             val rawMaxHdrFusionEnabled = photo.state.isHdrPlusBracketExposureEnabled
             val exposurePlan = RawmaxExposurePlanner.plan(
                 exposureProducts = chronologicalFrames.map { it.frame.exposureProduct },
@@ -3957,23 +4166,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 orderedNormalFrames
             }
             val framesToProcess = processingFrames.map { it.frame }
-            val referenceCaptureInfo = orderedNormalFrames.firstOrNull()?.captureInfo
+            val rawZslAnchor = photo.rawZslAnchorTimestampNs?.takeIf { isRawStack }?.let { timestampNs ->
+                orderedNormalFrames.firstOrNull { it.frame.image.timestamp == timestampNs }
+            }
+            val firstNormalFrame = orderedNormalFrames.firstOrNull()
+            val referenceCaptureInfo = rawZslAnchor?.captureInfo ?: firstNormalFrame?.captureInfo
                 ?: captureInfo
-            val referenceCaptureResult = orderedNormalFrames.firstOrNull()?.captureResult
-                ?: captureResult
+            val referenceMetadataFrame = rawZslAnchor?.takeIf { it.captureResult != null }
+                ?: firstNormalFrame?.takeIf { it.captureResult != null }
             processStacking(
                 frames = framesToProcess,
                 captureInfo = referenceCaptureInfo,
-                characteristics = characteristics,
-                captureResult = referenceCaptureResult,
+                characteristics = if (isRawStack) {
+                    referenceMetadataFrame?.characteristics ?: characteristics
+                } else {
+                    characteristics
+                },
+                captureResult = referenceMetadataFrame?.captureResult ?: captureResult,
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                 rawMaxMode = rawMaxMode,
-                capturePortraitMask = settings.portraitMask,
                 zslFramesBeforePress = photo.zslFramesBeforePress,
                 settings = settings,
             )
         } else {
-            saveImage(first.image, captureInfo, characteristics, captureResult, settings.portraitMask, settings)
+            saveImage(first.image, captureInfo, characteristics, captureResult, settings)
         }
     }
 
@@ -3990,25 +4206,54 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraController.setLocation(null, null)
         }
 
+        val look = currentLutLook.value
+        val captureState = state.value
+        if (currentState.videoRecordingState.isPaused) {
+            val glView = glSurfaceView ?: return
+            val frameId = currentFrameId
+            val mirror = cameraController.getLensFacing() == CameraCharacteristics.LENS_FACING_FRONT &&
+                userPreferencesRepository.current.mirrorFrontCamera
+            glView.captureRenderedPreviewFrame { bitmap ->
+                contentRepository.recordLutCapture(look.id)
+                viewModelScope.launch {
+                    saveVideoSnapshot(bitmap, look, frameId, mirror, captureState)
+                }.invokeOnCompletion { bitmap.recycle() }
+            }
+        } else {
+            val accepted = cameraController.captureVideoFrame { snapshot ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    val transform = Matrix().apply {
+                        setScale(1f, -1f)
+                        postRotate(snapshot.orientationDegrees.toFloat())
+                    }
+                    val source = snapshot.bitmap
+                    val bitmap = Bitmap.createBitmap(source, 0, 0, source.width, source.height, transform, false)
+                    if (bitmap !== source) source.recycle()
+                    try {
+                        saveVideoSnapshot(bitmap, CameraLutLook.None, null, snapshot.isMirrored, captureState)
+                    } finally {
+                        if (bitmap !== source) bitmap.recycle()
+                    }
+                }.invokeOnCompletion {
+                    if (!snapshot.bitmap.isRecycled) snapshot.bitmap.recycle()
+                }
+            }
+            if (!accepted) return
+        }
+
         if (isShutterSoundEnabled) {
             shutterSoundPlayer.play()
         }
         if (isVibrationEnabled) {
             vibrationHelper.vibrate()
         }
-
-        glSurfaceView?.capturePreviewFrame { bitmap ->
-            viewModelScope.launch {
-                saveVideoSnapshot(bitmap)
-            }
-        } ?: PLog.w(TAG, "captureVideoFrame skipped: glSurfaceView unavailable")
     }
 
     /**
      * 开始连拍
      */
     fun startContinuousCapture() {
-        if (state.value.useRaw && state.value.isRawSupported) return
+        if (state.value.isRawCaptureEnabled) return
         val settings = snapshotCaptureSettings()
         cameraController.startBurstCapture {
             burstImageCount = 0
@@ -4025,7 +4270,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      * 停止连拍
      */
     fun stopContinuousCapture() {
-        if (state.value.useRaw && state.value.isRawSupported) return
+        if (state.value.isRawCaptureEnabled) return
         cameraController.stopBurstCapture()
         shutterSoundPlayer.stopBurst()
         viewModelScope.launch {
@@ -4115,6 +4360,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun setShutterSpeed(value: Long) {
         updateUserCaptureSettings { setShutterSpeed(value) }
+    }
+
+    fun setPhysicalAperture(value: Float) {
+        cameraController.setPhysicalAperture(value)
+    }
+
+    fun setPhysicalApertureAuto(enabled: Boolean) {
+        cameraController.setPhysicalApertureAuto(enabled)
     }
 
     /**
@@ -4265,32 +4518,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Applies the three-way shooting mode selection as one ordered operation.
-     *
-     * RAW is updated before leaving video mode so the public camera state never passes through
-     * the other photo mode (VIDEO -> PROFESSIONAL -> PHOTO, for example). The capture-mode
-     * change then owns the single camera restart required by the operation.
+     * Applies the base capture mode and its RAW output together before reopening the camera.
      */
-    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?) {
-        if (state.value.videoRecordingState.isRecording ||
-            state.value.videoRecordingState.isProcessing
-        ) {
-            return
-        }
-
+    fun setShootingMode(mode: CaptureMode, useRaw: Boolean?, ultraHighResolution: Boolean = false) {
+        val current = state.value
+        if (!current.canSwitchShootingMode()) return
+        if (ultraHighResolution && (mode != CaptureMode.PHOTO || !current.ultraHighResolutionSupported)) return
         shootingModeSwitchJob?.cancel()
-        val rawNeedsUpdate = useRaw != null &&
-            (state.value.useRaw != useRaw || userPreferencesRepository.current.useRaw != useRaw)
-        if (state.value.captureMode == mode && !rawNeedsUpdate) return
+        val standardRaw = useRaw.takeUnless { ultraHighResolution }
+        val rawNeedsUpdate = standardRaw != null &&
+            (current.useRaw != standardRaw || userPreferencesRepository.current.useRaw != standardRaw)
+        if (current.captureMode == mode && current.ultraHighResolutionEnabled == ultraHighResolution && !rawNeedsUpdate) return
         heldPreviewFrame = null
 
         shootingModeSwitchJob = viewModelScope.launch {
-            applyCameraFeatureUpdate(
-                CameraFeatureUpdate(
-                    captureMode = SettingValue(mode),
-                    useRaw = useRaw?.let(::SettingValue),
+            cameraLookMutex.withLock {
+                applyCameraFeatureUpdate(
+                    CameraFeatureUpdate(
+                        captureMode = SettingValue(mode),
+                        ultraHighResolution = ultraHighResolution,
+                        useRaw = standardRaw?.let(::SettingValue),
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -4333,6 +4583,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoStabilizationMode(mode: com.hinnka.mycamera.video.VideoStabilizationMode) {
+        if (state.value.videoRecordingState.isRecording || state.value.videoRecordingState.isProcessing) return
         val previousConfig = state.value.videoConfig
         cameraController.setVideoStabilizationMode(mode)
         val resolvedConfig = state.value.videoConfig
@@ -4344,11 +4595,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             reopenCamera()
         }
         viewModelScope.launch {
-            userPreferencesRepository.update {
-                videoStabilizationMode = resolvedConfig.stabilizationMode
-                videoResolution = resolvedConfig.resolution
-                videoFps = resolvedConfig.fps
-            }
+            userPreferencesRepository.update { videoStabilizationMode = mode }
         }
     }
 
@@ -4382,7 +4629,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setOppoSuperStabilizationEnabled(enabled: Boolean) {
-        cameraController.setOppoSuperStabilizationEnabled(enabled)
+        if (state.value.videoRecordingState.isRecording || state.value.videoRecordingState.isProcessing) return
         viewModelScope.launch {
             userPreferencesRepository.update { oppoSuperStabilizationEnabled = enabled }
         }
@@ -4416,7 +4663,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             userPreferencesRepository.update { videoLogProfile = logProfile }
         }
-        validateAndCancelNonMatchingVideoLut(logProfile, currentLutConfig)
+        validateAndCancelNonMatchingVideoLut(logProfile)
     }
 
     fun setVideoLogLutMode(mode: VideoLogLutMode) {
@@ -4429,12 +4676,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      * 验证并取消选择非匹配的视频 LUT
      * 如果当前处于视频模式且启用了 Log，若当前选中的 LUT 与 Log 格式不匹配，则取消该 LUT
      */
-    private fun validateAndCancelNonMatchingVideoLut(logProfile: VideoLogProfile, lutConfig: LutConfig?) {
-        if (logProfile != VideoLogProfile.OFF && lutConfig != null) {
-            if (!logProfile.matchesLut(lutConfig.curve, lutConfig.colorSpace)) {
-                PLog.d(TAG, "Cancelling selected LUT [${lutConfig.title}] because it does not match video log profile [${logProfile.name}] colorSpace/curve")
-                setLut(null, persist = false)
-            }
+    private fun validateAndCancelNonMatchingVideoLut(logProfile: VideoLogProfile) {
+        val look = currentLutLook.value
+        val lutConfig = look.config ?: return
+        if (logProfile != VideoLogProfile.OFF && !logProfile.matchesLut(lutConfig.curve, lutConfig.colorSpace)) {
+            PLog.d(TAG, "Cancelling active LUT [${lutConfig.title}] because it does not match video log profile [${logProfile.name}] colorSpace/curve")
+            if (look.id == lutLookSelection.value.lutId) applyLut(CameraLookSelection.None)
+            else publishLutLook(CameraLutLook.None)
         }
     }
 
@@ -4753,151 +5001,72 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * 设置当前 LUT
      */
-    fun setLut(lutId: String?, persist: Boolean = true) {
-        val normalizedLutId = lutId ?: "none"
-        val profile = state.value.videoConfig.logProfile
-        if (state.value.captureMode == CaptureMode.VIDEO && profile.isEnabled && normalizedLutId != "none") {
-            val info = availableLutList.firstOrNull { it.id == normalizedLutId }
-            if (info != null && !profile.matchesLut(info.inputCurve, info.inputColorSpace)) {
-                if (!persist) applyLut("none")
-                return
-            }
-        }
-        applyLut(normalizedLutId)
+    fun setLut(lutId: String?) {
+        selectLut(lutId, videoSlot = null)
+    }
 
-        if (persist) {
-            val useVideoSlot = state.value.captureMode == CaptureMode.VIDEO &&
-                userPreferences.value.separateVideoLutEnabled
-            viewModelScope.launch {
-                if (useVideoSlot) {
-                    userPreferencesRepository.update { videoLutId = normalizedLutId }
-                } else {
-                    userPreferencesRepository.update { this.lutId = normalizedLutId }
-                    PhotonLookContract.notifyLookChanged(getApplication<Application>())
-                }
-            }
-        }
+    private fun canSelectLut(lutId: String): Boolean {
+        val cameraState = state.value
+        val profile = cameraState.videoConfig.logProfile
+        if (cameraState.captureMode != CaptureMode.VIDEO || !profile.isEnabled || lutId == "none") return true
+        val info = contentRepository.lutManager.getLutInfo(lutId) ?: return true
+        return profile.matchesLut(info.inputCurve, info.inputColorSpace)
     }
 
     private var lutIntensitySaveJob: Job? = null
 
     fun updateLutIntensity(intensity: Float) {
-        val lutId = currentLutId.value
-        if (lutId == "none") return
-        val current = currentRecipeParams.value
-        val updated = current.copy(lutIntensity = RecipeParam.LUT_INTENSITY.clamp(intensity))
+        val look = currentLutLook.value
+        val selection = lutLookSelection.value
+        if (selection.presetRecipe != null || look.fromPreset || look.id == "none" || look.id != selection.lutId) return
+        val updated = look.recipe.copy(lutIntensity = RecipeParam.LUT_INTENSITY.clamp(intensity))
         lutIntensitySaveJob?.cancel()
         lutIntensitySaveJob = viewModelScope.launch {
             delay(200)
-            contentRepository.lutManager.saveColorRecipeParams(lutId, updated)
+            contentRepository.lutManager.saveColorRecipeParams(look.id, updated)
         }
     }
 
     fun setPhotoLut(lutId: String?) {
-        val normalizedLutId = lutId ?: "none"
-        val shouldApply = state.value.captureMode != CaptureMode.VIDEO ||
-            !userPreferences.value.separateVideoLutEnabled
-        if (shouldApply) {
-            applyLut(normalizedLutId)
-        }
-        viewModelScope.launch {
-            userPreferencesRepository.update { this.lutId = normalizedLutId }
-            PhotonLookContract.notifyLookChanged(getApplication<Application>())
-        }
+        selectLut(lutId, videoSlot = false)
     }
 
     fun setVideoLut(lutId: String?) {
-        val normalizedLutId = lutId ?: "none"
-        if (state.value.captureMode == CaptureMode.VIDEO &&
-            userPreferences.value.separateVideoLutEnabled
-        ) {
-            applyLut(normalizedLutId)
-        }
+        selectLut(lutId, videoSlot = true)
+    }
+
+    private fun selectLut(lutId: String?, videoSlot: Boolean?) {
+        val selection = CameraLookSelection(CameraPreset.normalizeLutId(lutId) ?: "none")
         viewModelScope.launch {
-            userPreferencesRepository.update { videoLutId = normalizedLutId }
+            cameraLookMutex.withLock {
+                val prefs = userPreferencesRepository.latest()
+                val activeVideoSlot = state.value.captureMode == CaptureMode.VIDEO && prefs.separateVideoLutEnabled
+                val useVideoSlot = videoSlot ?: activeVideoSlot
+                if (useVideoSlot == activeVideoSlot) {
+                    if (videoSlot == null && !canSelectLut(selection.lutId)) return@withLock
+                    applyLut(selection)
+                }
+                userPreferencesRepository.update {
+                    if (useVideoSlot) videoLutId = selection.lutId else this.lutId = selection.lutId
+                }
+                if (!useVideoSlot) PhotonLookContract.notifyLookChanged(getApplication<Application>())
+            }
         }
     }
 
     fun setSeparateVideoLutEnabled(enabled: Boolean) {
-        if (userPreferences.value.separateVideoLutEnabled == enabled) return
         viewModelScope.launch {
-            val currentPreferences = userPreferencesRepository.userPreferences.first()
-            val initialVideoLutId = currentPreferences.videoLutId
-                ?: currentPreferences.lutId
-                ?: currentLutId.value
-            userPreferencesRepository.update {
-                separateVideoLutEnabled = enabled
-                if (enabled && videoLutId == null && initialVideoLutId != null) videoLutId = initialVideoLutId
-            }
-            if (state.value.captureMode == CaptureMode.VIDEO) {
-                val updatedPreferences = currentPreferences.edited {
+            cameraLookMutex.withLock {
+                val prefs = userPreferencesRepository.latest()
+                if (prefs.separateVideoLutEnabled == enabled) return@withLock
+                val initialVideoLutId = prefs.lutId ?: lutLookSelection.value.lutId
+                userPreferencesRepository.update {
                     separateVideoLutEnabled = enabled
-                    videoLutId = currentPreferences.videoLutId ?: initialVideoLutId
-                }
-                resolveLutIdForMode(updatedPreferences, CaptureMode.VIDEO)?.let {
-                    applyLut(it)
-                }
-            }
-        }
-    }
-
-    private fun resolveLutIdForMode(preferences: UserPreferences, mode: CaptureMode): String? {
-        return resolveLutIdForCaptureMode(
-            photoLutId = preferences.lutId,
-            videoLutId = preferences.videoLutId,
-            separateVideoLutEnabled = preferences.separateVideoLutEnabled,
-            captureMode = mode,
-            defaultLutId = availableLutList.firstOrNull { it.isDefault }?.id,
-        )
-    }
-
-    private fun applyLut(normalizedLutId: String) {
-        val loadGeneration = ++lutLoadGeneration
-        lutLoadJob?.cancel()
-        val profile = state.value.videoConfig.logProfile
-        if (state.value.captureMode == CaptureMode.VIDEO && profile.isEnabled &&
-            !profile.matchesLut(currentLutConfig?.curve, currentLutConfig?.colorSpace)) {
-            currentLutConfig = null
-            cameraController.setLogLutActive(false)
-        }
-        currentLutId.value = normalizedLutId
-        if (normalizedLutId == "none") {
-            currentLutConfig = null
-            // LUT 已禁用，通知相机控制器
-            cameraController.setLogLutActive(false)
-            cameraController.setLutEnabled(false)
-        } else {
-            val hadActiveLut = currentLutConfig != null
-            if (!hadActiveLut) {
-                // 首次启动时先保持”未启用”状态，避免 Live Photo 在 LUT 文件尚未加载完成前录入原始画面。
-                cameraController.setLutEnabled(false)
-            }
-            lutLoadJob = viewModelScope.launch {
-                val loadedLut = withContext(Dispatchers.IO) {
-                    contentRepository.lutManager.loadLut(normalizedLutId)
-                }
-                if (lutLoadGeneration != loadGeneration || currentLutId.value != normalizedLutId) {
-                    return@launch
+                    if (enabled && videoLutId == null) videoLutId = initialVideoLutId
                 }
                 if (state.value.captureMode == CaptureMode.VIDEO) {
-                    val logProfile = state.value.videoConfig.logProfile
-                    if (logProfile != VideoLogProfile.OFF && loadedLut != null) {
-                        if (!logProfile.matchesLut(loadedLut.curve, loadedLut.colorSpace)) {
-                            PLog.d(TAG, "Deselecting newly selected LUT [${loadedLut.title}] because it does not match video log profile [${logProfile.name}] colorSpace/curve")
-                            setLut(null, persist = false)
-                            return@launch
-                        }
-                    }
+                    resolveLookForMode(userPreferencesRepository.latest(), CaptureMode.VIDEO)?.let(::applyLut)
                 }
-                currentLutConfig = loadedLut
-                cameraController.setLogLutActive(loadedLut?.curve?.isLog == true)
-                cameraController.setLutEnabled(loadedLut != null)
-                if (lutLoadGeneration == loadGeneration) {
-                    lutLoadJob = null
-                }
-            }
-            if (hadActiveLut) {
-                cameraController.setLutEnabled(true)
             }
         }
     }
@@ -4905,6 +5074,70 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     // The sideways swipe on the picture steps through the favourites; with fewer than two, through every look.
     private val swipeLutList: List<LutInfo>
         get() = selectableLutList.let { all -> all.filter { it.isFavorite }.takeIf { it.size >= 2 } ?: all }
+    private fun resolveLookForMode(preferences: UserPreferences, mode: CaptureMode): CameraLookSelection? {
+        val lutManager = contentRepository.lutManager
+        val photoLutId = preferences.lutId?.takeIf { it == "none" || lutManager.getLutInfo(it) != null }
+        val videoLutId = preferences.videoLutId?.takeIf { it == "none" || lutManager.getLutInfo(it) != null }
+        val lutId = resolveLutIdForCaptureMode(
+            photoLutId = photoLutId,
+            videoLutId = videoLutId,
+            separateVideoLutEnabled = preferences.separateVideoLutEnabled,
+            captureMode = mode,
+            defaultLutId = lutManager.getAvailableLuts().firstOrNull { it.isDefault }?.id,
+        ) ?: return null
+        val presetRecipe = if (mode == CaptureMode.VIDEO && preferences.separateVideoLutEnabled && videoLutId != null) {
+            preferences.videoPresetRecipe
+        } else if (photoLutId != null) {
+            preferences.photoPresetRecipe
+        } else {
+            null
+        }
+        return CameraLookSelection(lutId, presetRecipe)
+    }
+
+    private fun applyLut(request: CameraLookSelection): Job? {
+        lutLoadJob?.cancel()
+        val selection = request.takeIf { canSelectLut(it.lutId) } ?: CameraLookSelection.None
+        val lutId = selection.lutId
+        val presetRecipe = selection.presetRecipe
+        _lutLookSelection.value = selection
+
+        val currentState = state.value
+        if (currentState.captureMode == CaptureMode.VIDEO && lutId != "none") {
+            validateAndCancelNonMatchingVideoLut(currentState.videoConfig.logProfile)
+            if (lutLookSelection.value.lutId != lutId) return null
+        }
+        val loadJob = viewModelScope.launch {
+            val loadedLut = lutId.takeUnless { it == "none" }?.let { id ->
+                withContext(Dispatchers.IO) { contentRepository.lutManager.loadLut(id) }
+            }
+            fun publishRecipe(recipe: ColorRecipeParams) {
+                val activeState = state.value
+                val profile = activeState.videoConfig.logProfile
+                if (activeState.captureMode == CaptureMode.VIDEO && profile.isEnabled && loadedLut != null &&
+                    !profile.matchesLut(loadedLut.curve, loadedLut.colorSpace)
+                ) {
+                    PLog.d(TAG, "Deselecting newly selected LUT [${loadedLut.title}] because it does not match video log profile [${profile.name}] colorSpace/curve")
+                    applyLut(CameraLookSelection.None)
+                    return
+                }
+                publishLutLook(CameraLutLook(lutId, loadedLut, recipe, presetRecipe != null))
+            }
+            if (presetRecipe != null) {
+                publishRecipe(presetRecipe)
+            } else {
+                contentRepository.lutManager.getColorRecipeParams(lutId).collect(::publishRecipe)
+            }
+        }.also { lutLoadJob = it }
+        // Only a preset load completes. The global recipe is observed until the selection changes.
+        return loadJob.takeIf { presetRecipe != null }
+    }
+
+    private fun publishLutLook(look: CameraLutLook) {
+        _currentLutLook.value = look
+        cameraController.setLogLutActive(look.config?.curve?.isLog == true)
+        cameraController.setLutEnabled(look.config != null)
+    }
 
     /**
      * 预览下一个滤镜（不切换）
@@ -4912,7 +5145,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun peekNextLut(): LutInfo? {
         val luts = swipeLutList
         if (luts.isEmpty()) return null
-        val currentIndex = luts.indexOfFirst { it.id == currentLutId.value }
+        val currentIndex = luts.indexOfFirst { it.id == lutLookSelection.value.lutId }
         val nextIndex = if (currentIndex == -1 || currentIndex == luts.size - 1) 0 else currentIndex + 1
         return luts[nextIndex]
     }
@@ -4923,7 +5156,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun peekPreviousLut(): LutInfo? {
         val luts = swipeLutList
         if (luts.isEmpty()) return null
-        val currentIndex = luts.indexOfFirst { it.id == currentLutId.value }
+        val currentIndex = luts.indexOfFirst { it.id == lutLookSelection.value.lutId }
         val prevIndex = if (currentIndex <= 0) luts.size - 1 else currentIndex - 1
         return luts[prevIndex]
     }
@@ -4948,12 +5181,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         return previousLut
     }
 
-    fun updateLut() {
+    fun updateLut(reload: Boolean = false) {
         viewModelScope.launch {
-            val preferences = userPreferencesRepository.userPreferences.first()
-            val newLutId = resolveLutIdForMode(preferences, state.value.captureMode) ?: return@launch
-            if (currentLutId.value != newLutId) {
-                setLut(newLutId, persist = false)
+            cameraLookMutex.withLock {
+                val preferences = userPreferencesRepository.userPreferences.first()
+                val look = resolveLookForMode(preferences, state.value.captureMode) ?: return@withLock
+                if (reload || lutLookSelection.value != look) {
+                    applyLut(look)
+                }
             }
         }
     }
@@ -4968,45 +5203,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             locationManager.startUpdates()
         } else {
             locationManager.stopUpdates()
-        }
-    }
-
-    fun setUseBuiltInAiService(use: Boolean) {
-        if (use && !isPurchased.value) {
-            showPaymentDialog = true
-            return
-        }
-        userPreferencesRepository.updateAsync { useBuiltInAiService = use }
-    }
-
-    /**
-     * 查询可用的 AI 模型列表
-     */
-    fun fetchAvailableAIModels() {
-        if (_isFetchingAIModels.value) return
-
-        viewModelScope.launch {
-            _isFetchingAIModels.value = true
-
-            try {
-                val context = getApplication<Application>()
-                val client = OpenAIApiClient()
-                client.initialize(context)
-                val result = client.getAvailableModels()
-                result.onSuccess { models ->
-                    _availableOpenAIModels.value = models
-                    // 如果当前选择的模型为空且有可用模型，自动选择第一个
-                    if (userPreferencesRepository.current.openAIModel.isNullOrBlank() && models.isNotEmpty()) {
-                        userPreferencesRepository.updateAsync { openAIModel = models.first() }
-                    }
-                }.onFailure { e ->
-                    PLog.e(TAG, "Failed to fetch AI models", e)
-                }
-            } catch (e: Exception) {
-                PLog.e(TAG, "Error initializing OpenAIApiClient for model fetch", e)
-            } finally {
-                _isFetchingAIModels.value = false
-            }
         }
     }
 
@@ -5062,30 +5258,48 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * 从相机捕获预览帧并生成所有 LUT 的预览图
      */
+    fun clearLookThumbnails() {
+        ++thumbnailGeneration
+        previewThumbnail = null
+        presetThumbnailInput = null
+    }
+
     fun generateThumbnail(onGenerated: ((Bitmap?) -> Unit)? = null) {
-        val isGeneralPreviewRequest = onGenerated == null
-        if (isGeneralPreviewRequest && isGeneratingPreviews) {
-            PLog.d(TAG, "Already generating previews, skipping")
+        clearLookThumbnails()
+        val generation = thumbnailGeneration
+        val glView = glSurfaceView
+        if (glView == null) {
+            onGenerated?.invoke(null)
             return
         }
-
-        if (isGeneralPreviewRequest) isGeneratingPreviews = true
-
-        val glView = glSurfaceView
-        if (glView != null) {
-            val thumbnailRotation = capturePreviewThumbnailRotation()
-            glView.captureOriginalPreviewFrame { bitmap ->
-                val thumbnail = bitmap?.let {
-                    rotatePreviewBitmapForCapture(it, thumbnailRotation)
+        val cameraState = state.value
+        val prefs = userPreferencesRepository.current
+        val professional = cameraState.isRawCaptureEnabled && !prefs.phantomMode
+        val lensId = cameraState.currentCameraId
+        val thumbnailRotation = capturePreviewThumbnailRotation()
+        cameraController.captureEnginePreviewSource { cameraSource ->
+            glView.captureOriginalPreviewFrame { bitmap, raw ->
+                viewModelScope.launch {
+                    if (generation != thumbnailGeneration) {
+                        bitmap.recycle()
+                        onGenerated?.invoke(null)
+                        return@launch
+                    }
+                    val thumbnail = rotatePreviewBitmapForCapture(bitmap, thumbnailRotation)
+                    previewThumbnail = thumbnail
+                    presetThumbnailInput = com.hinnka.mycamera.lut.PresetThumbnailInput(
+                        bitmap = thumbnail,
+                        professional = professional,
+                        camera = cameraSource,
+                        lensId = lensId,
+                        filmTunings = prefs.rawSpectralFilmTuningsByStock.toMap(),
+                        tone = prefs.rawToneMappingParameters,
+                        raw = raw,
+                        displayRotation = thumbnailRotation,
+                    )
+                    onGenerated?.invoke(thumbnail)
                 }
-                previewThumbnail = thumbnail
-                onGenerated?.invoke(thumbnail)
-                if (isGeneralPreviewRequest) isGeneratingPreviews = false
             }
-        } else {
-            previewThumbnail = null
-            onGenerated?.invoke(null)
-            if (isGeneralPreviewRequest) isGeneratingPreviews = false
         }
     }
 
@@ -5123,15 +5337,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         return rotated
     }
 
-    suspend fun applyLut(bitmap: Bitmap): Bitmap = withContext(Dispatchers.IO) {
-        currentLutConfig?.let { lut ->
-            val params = getMergedRecipeParams(contentRepository.lutManager.loadColorRecipeParams(currentLutId.value))
-            contentRepository.imageProcessor.applyLut(
-                bitmap = bitmap,
-                lutConfig = lut,
-                colorRecipeParams = params
-            )
-        } ?: bitmap
+    suspend fun applyCaptureLook(bitmap: Bitmap, metadata: MediaMetadata): Bitmap = withContext(Dispatchers.IO) {
+        val lut = metadata.lutId?.let(contentRepository.lutManager::loadLut) ?: return@withContext bitmap
+        contentRepository.imageProcessor.applyLut(
+            bitmap = bitmap,
+            lutConfig = lut,
+            colorRecipeParams = metadata.colorRecipeParams
+        )
     }
 
     /** The display preview already includes its look; only composite the captured photo's frame. */
@@ -5167,11 +5379,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun handleEyeFocusInputUpdate(frame: EyeFocusPreviewFrame) {
         val cameraState = state.value
-        val acceptsPortraitMask = cameraState.captureMode == CaptureMode.PHOTO &&
-            cameraState.useRaw &&
-            cameraState.isRawSupported &&
-            cameraState.isPreviewActive &&
-            !cameraState.isCapturing
         val acceptsPortraitFace = cameraState.isPortraitMode &&
             cameraState.isPreviewActive &&
             !cameraState.isCapturing
@@ -5187,7 +5394,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraState.isPreviewActive && !cameraState.isCapturing &&
                 (it == "tap" || it == "half" || now - lastFaceCheckMs >= faceCheckIntervalMs(it))
         }
-        if (!acceptsEyeFocus && !acceptsPortraitMask && !acceptsPortraitFace && faceCheck == null) {
+        if (!acceptsEyeFocus && !acceptsPortraitFace && faceCheck == null) {
             frame.bitmap.recycle()
             val waiting = cameraController.faceCheckReason.value
             if (waiting == null) {
@@ -5213,7 +5420,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             !previewEyeFocusProcessor.processFrame(
                 frame = frame,
                 detectEyeTarget = acceptsEyeFocus,
-                createFaceMask = acceptsPortraitMask,
+                createFaceMask = false,
                 trackPortraitFace = acceptsPortraitFace,
                 uprightRotationDegrees = previewFaceUprightRotation(),
                 reportFaces = faceCheck != null,
@@ -5238,7 +5445,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        cameraController.updateEyeFocusTarget(target.x, target.y)
+        cameraController.updateEyeFocusTarget(target.x, target.y, target.viewportAspectRatio)
         if (!cameraState.supportsPointAutoFocus) {
             return
         }
@@ -5262,6 +5469,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 normX = target.x,
                 normY = target.y,
                 source = FocusPointSource.EYE,
+                previewViewAspectRatio = target.viewportAspectRatio,
             )
         }
     }
@@ -5277,18 +5485,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (cancelCameraFocus) {
             cameraController.cancelEyeFocus(reason)
         }
-    }
-
-    private fun capturePortraitMaskSnapshot(): PortraitMaskSnapshot? {
-        val mask = latestPortraitMask ?: return null
-        val ageNanos = SystemClock.elapsedRealtimeNanos() - mask.sampleElapsedRealtimeNanos
-        if (ageNanos !in 0L..PORTRAIT_MASK_MAX_AGE_NS) return null
-        if (mask.cameraId != cameraController.getCurrentCameraId()) return null
-        if (mask.sensorOrientationDegrees != cameraController.getSensorOrientation()) return null
-        val isFrontFacing = cameraController.getLensFacing() ==
-            CameraCharacteristics.LENS_FACING_FRONT
-        if (mask.isFrontFacing != isFrontFacing) return null
-        return mask.copy(confidence = mask.confidence.copyOf())
     }
 
     fun setFrame(frameId: String?) {
@@ -5404,7 +5600,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             count,
             bracketExposureEnabled = cameraController.state.value.hdrPlusBracketExposureEnabled,
         )
-        cameraController.setHdrPlusFrameCount(normalizedCount)
         viewModelScope.launch {
             userPreferencesRepository.update { hdrPlusFrameCount = normalizedCount }
         }
@@ -5436,38 +5631,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setRawMaxOutputScale(scale: Float) {
-        viewModelScope.launch {
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val normalizedScale = prefs.rawOutputUpscaleMode.resolveOutputScale(scale)
-            userPreferencesRepository.update { rawMaxOutputScale = normalizedScale }
-            cameraController.setMultiFrameOutputScale(
-                resolveMultiFrameOutputScale(
-                    useJpgMax = prefs.useJpgMax && !prefs.useRaw &&
-                        !prefs.useMultipleExposure,
-                    useRawMax = prefs.useRawMax && prefs.useRaw &&
-                        !prefs.useMultipleExposure,
-                    rawMaxOutputScale = normalizedScale,
-                    jpgMultiFrameDenoiseOutputScale = prefs.jpgMultiFrameDenoiseOutputScale,
-                )
-            )
-        }
+        userPreferencesRepository.updateAsync { rawMaxOutputScale = scale }
     }
 
     fun setRawOutputUpscaleMode(mode: RawOutputUpscaleMode) {
-        viewModelScope.launch {
-            userPreferencesRepository.update { rawOutputUpscaleMode = mode }
-            val prefs = userPreferencesRepository.userPreferences.first()
-            cameraController.setMultiFrameOutputScale(
-                resolveMultiFrameOutputScale(
-                    useJpgMax = prefs.useJpgMax && !prefs.useRaw &&
-                        !prefs.useMultipleExposure,
-                    useRawMax = prefs.useRawMax && prefs.useRaw &&
-                        !prefs.useMultipleExposure,
-                    rawMaxOutputScale = prefs.rawMaxOutputScale,
-                    jpgMultiFrameDenoiseOutputScale = prefs.jpgMultiFrameDenoiseOutputScale,
-                )
-            )
-        }
+        userPreferencesRepository.updateAsync { rawOutputUpscaleMode = mode }
     }
 
     private fun shouldEnableLivePhoto(prefs: UserPreferences): Boolean {
@@ -5537,10 +5705,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setGridStyle(style: GridStyle) {
-        cameraController.setGridStyle(style)
-        viewModelScope.launch {
-            userPreferencesRepository.update { gridStyle = style }
-        }
+        userPreferencesRepository.updateAsync { gridStyle = style }
     }
 
     /**
@@ -5557,6 +5722,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 CameraFeatureUpdate(useRaw = SettingValue(useRaw))
             )
         }
+    }
+
+    fun setRawPreviewStream(stream: RawPreviewStream) {
+        userPreferencesRepository.updateAsync { rawPreviewStream = stream }
+    }
+
+    fun setRawCaptureFormat(format: RawCaptureFormat) {
+        userPreferencesRepository.updateAsync { rawCaptureFormat = format }
     }
 
     // ==================== 新增设置项方法 ====================
@@ -6020,7 +6193,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             val normalizedBaseCameraId = baseCameraId.trim()
-            if (normalizedBaseCameraId.isEmpty() || iszZoomRatio < 1f) return@launch
+            if (normalizedBaseCameraId.isEmpty() || !iszZoomRatio.isFinite() || iszZoomRatio < 1f) return@launch
 
             val baseCamera = state.value.availableCameras.firstOrNull {
                 it.cameraId == normalizedBaseCameraId && !it.isVirtualIszLens
@@ -6035,14 +6208,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ),
                 vendorCaptureProfileId = settings.toVirtualLensProfileId()
             )
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val updatedConfigs = (prefs.iszLensConfigs
-                .filterNot { it.virtualCameraId == config.virtualCameraId } + config)
-                .distinctBy { it.virtualCameraId }
             userPreferencesRepository.update {
-                iszLensConfigs = updatedConfigs
-                vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(config.virtualCameraId, settings)
-                putRawDngMetadataCorrections(config.virtualCameraId, rawDngMetadataCorrections)
+                val assigned = config.withAssignedCameraId(iszLensConfigs, iszLensIdAliases)
+                iszLensConfigs = iszLensConfigs.filterNot { it.legacyCameraId == assigned.legacyCameraId } + assigned
+                iszLensIdAliases = iszLensIdAliases + (assigned.legacyCameraId to assigned.virtualCameraId)
+                vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(assigned.virtualCameraId, settings)
+                putRawDngMetadataCorrections(assigned.virtualCameraId, rawDngMetadataCorrections)
             }
             cameraController.refreshCameraList()
         }
@@ -6050,11 +6221,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun removeIszLensConfig(config: IszLensConfig) {
         viewModelScope.launch {
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val updatedConfigs = prefs.iszLensConfigs
-                .filterNot { it.virtualCameraId == config.virtualCameraId }
             userPreferencesRepository.update {
-                iszLensConfigs = updatedConfigs
+                iszLensConfigs = iszLensConfigs.filterNot { it.virtualCameraId == config.virtualCameraId }
                 vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(config.virtualCameraId, VendorCaptureSettings.Empty)
                 removeRawDngMetadataCorrections(config.virtualCameraId)
             }
@@ -6138,6 +6306,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun isFrameOpticallyInverted(timestampNs: Long): Boolean =
+        cameraController.isFrameOpticallyInverted(timestampNs)
+
     /**
      * 保存图片
      */
@@ -6146,7 +6317,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         captureInfo: CaptureInfo,
         characteristics: CameraCharacteristics?,
         captureResult: CaptureResult?,
-        capturePortraitMask: PortraitMaskSnapshot?,
         settings: CaptureSettingsSnapshot,
     ) {
         try {
@@ -6162,12 +6332,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val isRawCapture = isRawCaptureFormat(image.format)
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawCapture,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawCapture,
                 isMergedCapture = false,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
             val chromaNoiseReductionValue = denoiseStrengths.editableChroma
@@ -6190,7 +6362,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             // 获取用户配置的摄像头方向偏移
-            val orientationOffset = userPrefs?.cameraOrientationOffsets?.get(currentCameraId) ?: 0
+            val orientationOffset = settings.photoOrientationOffset(captureInfo)
 
             // 应用方向偏移
             val rotation = (baseRotation + orientationOffset) % 360
@@ -6210,16 +6382,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 userPrefs = userPrefs,
             )
             val baselineMetadata = resolveBaselineMetadata(baselineTarget, userPrefs)
-            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure()
+            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure(userPrefs)
             val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
             val captureExposureBias = settings.state.exposureBias
             val captureExposureCompensationEv = captureInfo.exposureCompensation ?: 0f
+            val resolvedCharacteristics = characteristics ?: run {
+                PLog.e(TAG, "Failed to save image: camera characteristics unavailable")
+                return
+            }
+            val cfaCorrectionMode = captureInfo.ultraHighResolutionCfaMode
+                ?: userPrefs?.rawCfaCorrectionModes?.get(currentCameraId)
+                ?: RawCfaCorrection.MODE_DEFAULT
 
             // 创建统一的 PhotoMetadata，包含编辑配置和拍摄信息
             val metadata = MediaMetadata(
                 lutId = lutIdToSave,
                 frameId = frameIdToSave,
                 colorRecipeParams = settings.recipe,
+                photoColorRecipeEdits = settings.photoColorRecipeEdits,
                 baselineTarget = baselineMetadata?.first,
                 baselineLutId = baselineMetadata?.second,
                 baselineColorRecipeParams = baselineMetadata?.third,
@@ -6251,17 +6431,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawWhiteLevelMode = userPrefs?.rawWhiteLevelModes?.get(currentCameraId)
                     ?: RawWhiteLevelCorrection.MODE_DEFAULT,
                 rawCustomWhiteLevel = userPrefs?.rawCustomWhiteLevels?.get(currentCameraId) ?: 0f,
-                rawCfaCorrectionMode = userPrefs?.rawCfaCorrectionModes?.get(currentCameraId) ?: RawCfaCorrection.MODE_DEFAULT,
+                rawCfaCorrectionMode = cfaCorrectionMode,
                 cameraId = currentCameraId,
                 rawBlackBorderCrop = settings.blackBorderCrop,
                 rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
                 rawToneMappingParameters = rawToneMappingParameters,
-                rawOutputUpscaleMode = userPrefs?.rawOutputUpscaleMode ?: RawOutputUpscaleMode.DEFAULT,
+                rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
                 spectralFilmStock = spectralFilmSettings.stock,
                 spectralFilmPrint = spectralFilmSettings.print,
-                spectralFilmCDensityGain = spectralFilmSettings.tuning.cDensityGain,
-                spectralFilmMDensityGain = spectralFilmSettings.tuning.mDensityGain,
-                spectralFilmYDensityGain = spectralFilmSettings.tuning.yDensityGain,
+                spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
                 fotufilmDocument = resolveRawFotufilmDocument(userPrefs)?.toJson(),
                 width = image.width,
                 height = image.height,
@@ -6290,18 +6468,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
 
             val livePhotoVideoDeferred = settings.livePhotoVideo
-
-            val resolvedCharacteristics = characteristics ?: run {
-                PLog.e(TAG, "Failed to save image: camera characteristics unavailable")
-                return
-            }
             val photoId =
                 GalleryManager.preparePhoto(
                     context,
                     metadata,
                     captureResult,
                     settings.displayThumbnail,
-                    settings.state.useLivePhoto,
+                    settings.state.isLivePhotoEnabled,
                     1.0f,
                     includeCropRegionInOutputSize = shouldIncludeCropRegionInOutputSize(image.format),
                     photoId = settings.photoId,
@@ -6333,9 +6506,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     exposureBias = captureExposureBias,
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
-                    capturePortraitMask = capturePortraitMask,
+                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                    rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
+                    imagingTuningJson = if (isRawCapture) settings.rawTuningImaging.json else null,
                 )
             }
+            if (isRawCapture && GalleryManager.getPhotoFile(context, photoId).length() == 0L) return
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")
             markCapturedThumbnailSaved(settings, photoId)
             _imageSavedEvent.emit(photoId)
@@ -6346,54 +6522,47 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun saveVideoSnapshot(bitmap: Bitmap) {
-        savePreviewBitmapCapture(
-            bitmap = bitmap,
-            metadataCaptureMode = "video_snapshot",
-            ratio = mapVideoAspectRatioToPhotoAspectRatio(state.value.videoConfig.aspectRatio)
-        )
-    }
-
-    private suspend fun savePreviewBitmapCapture(
+    private suspend fun saveVideoSnapshot(
         bitmap: Bitmap,
-        metadataCaptureMode: String,
-        ratio: AspectRatio?
+        look: CameraLutLook,
+        frameId: String?,
+        shouldMirror: Boolean,
+        captureState: CameraState,
     ) {
         try {
             val context = getApplication<Application>()
-            val currentState = state.value
             val shouldAutoSave = userPreferencesRepository.latest().autoSaveAfterCapture && captureForCaller == null
             val sharpeningValue = 0f
             val noiseReductionValue = 0f
             val chromaNoiseReductionValue = 0f
             val photoQualityValue = userPreferencesRepository.latest().photoQuality
             val userPrefs = userPreferencesRepository.userPreferences.firstOrNull()
-            val shouldMirror = cameraController.getLensFacing() == CameraCharacteristics.LENS_FACING_FRONT &&
-                    userPreferencesRepository.latest().mirrorFrontCamera
-            val currentCameraId = cameraController.getCurrentCameraId()
-            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure()
+            val currentCameraId = captureState.currentCameraId
+            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure(userPrefs)
             val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
             val captureInfo = cameraController.rebuildCaptureInfo(
                 result = null,
                 imageWidth = bitmap.width,
                 imageHeight = bitmap.height,
-                latitude = currentState.latitude,
-                longitude = currentState.longitude
+                latitude = captureState.latitude,
+                longitude = captureState.longitude,
+                captureState = captureState,
             )
-            val computationalAperture = if (currentState.isVirtualApertureEnabled) {
-                currentState.virtualAperture
+            val computationalAperture = if (captureState.isVirtualApertureEnabled) {
+                captureState.virtualAperture
             } else {
                 null
             }
 
             val metadata = MediaMetadata(
-                lutId = currentLutId.value,
-                frameId = currentFrameId,
-                colorRecipeParams = getMergedRecipeParams(),
+                lutId = look.id,
+                frameId = frameId,
+                colorRecipeParams = look.recipe,
+                photoColorRecipeEdits = look.photoColorRecipeEdits(),
                 sharpening = sharpeningValue,
                 noiseReduction = noiseReductionValue,
                 chromaNoiseReduction = chromaNoiseReductionValue,
-                captureNoiseReductionLevel = currentState.nrLevel,
+                captureNoiseReductionLevel = captureState.nrLevel,
                 rawDcpId = userPrefs?.rawDcpIdForLens(currentCameraId),
                 rawHncsProfileId = userPrefs?.rawHncsProfileId,
                 rawHncsRenderIntent = userPrefs?.rawHncsRenderIntent
@@ -6420,13 +6589,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawToneMappingParameters = resolveCaptureRawToneMappingParameters(userPrefs),
                 spectralFilmStock = spectralFilmSettings.stock,
                 spectralFilmPrint = spectralFilmSettings.print,
-                spectralFilmCDensityGain = spectralFilmSettings.tuning.cDensityGain,
-                spectralFilmMDensityGain = spectralFilmSettings.tuning.mDensityGain,
-                spectralFilmYDensityGain = spectralFilmSettings.tuning.yDensityGain,
+                spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
                 fotufilmDocument = resolveRawFotufilmDocument(userPrefs)?.toJson(),
                 width = bitmap.width,
                 height = bitmap.height,
-                ratio = ratio,
                 rotation = 0,
                 deviceModel = DeviceUtil.model,
                 brand = captureInfo.make,
@@ -6439,15 +6605,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 focalLength = captureInfo.formatFocalLength(),
                 focalLength35mm = captureInfo.formatFocalLength35mm(),
                 aperture = captureInfo.formatAperture(),
-                exposureBias = currentState.exposureBias,
+                exposureBias = captureState.exposureBias,
                 droMode = userPreferencesRepository.current.droMode,
                 isMirrored = shouldMirror,
                 colorSpace = captureInfo.colorSpace,
                 computationalAperture = computationalAperture,
-                computationalBokehStyle = portraitBokehStyle(currentState, userPreferencesRepository.current),
-                focusPointX = currentState.focusPoint?.first,
-                focusPointY = currentState.focusPoint?.second,
-                captureMode = metadataCaptureMode
+                computationalBokehStyle = portraitBokehStyle(captureState, userPreferencesRepository.current),
+                focusPointX = captureState.focusPoint?.first,
+                focusPointY = captureState.focusPoint?.second,
+                captureMode = "video_snapshot"
             )
 
             val photoId = GalleryManager.preparePhoto(
@@ -6457,10 +6623,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 bitmap,
                 false,
                 1.0f,
-                includeCropRegionInOutputSize = false
+                outputDimensionsFinal = true
             )
             if (photoId == null) {
-                PLog.e(TAG, "Failed to prepare preview bitmap capture: $metadataCaptureMode")
+                PLog.e(TAG, "Failed to prepare video snapshot")
                 return
             }
 
@@ -6477,17 +6643,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     photoQualityValue
                 )
             }
-            PLog.d(TAG, "Preview bitmap capture saved: $photoId, mode=$metadataCaptureMode")
+            PLog.d(TAG, "Video snapshot saved: $photoId, ${bitmap.width}x${bitmap.height}")
             _imageSavedEvent.emit(photoId)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            PLog.e(TAG, "Failed to save preview bitmap capture: $metadataCaptureMode", e)
-        }
-    }
-
-    private fun mapVideoAspectRatioToPhotoAspectRatio(aspectRatio: VideoAspectRatio): AspectRatio? {
-        return when (aspectRatio) {
-            VideoAspectRatio.RATIO_16_9 -> AspectRatio.RATIO_16_9
-            else -> null
+            PLog.e(TAG, "Failed to save video snapshot", e)
         }
     }
 
@@ -6520,6 +6681,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         image: SafeImage,
         captureResult: CaptureResult?,
         metadata: CapturedFrameMetadata?,
+        characteristics: CameraCharacteristics?,
         gyroWindow: GyroExposureWindow? = metadata?.gyroWindow,
     ): RawStackFrame {
         return RawStackFrame(
@@ -6537,13 +6699,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             exposureProduct = metadata?.exposureProduct
                 ?: captureResult?.let(::captureExposureProduct)
                 ?: 1.0,
-            desiredExposureProduct = metadata?.desiredExposureProduct
-                ?: captureResult?.let { result ->
-                    RawExposureMath.productOrNull(
-                        result.request.get(android.hardware.camera2.CaptureRequest.SENSOR_EXPOSURE_TIME),
-                        result.request.get(android.hardware.camera2.CaptureRequest.SENSOR_SENSITIVITY),
-                    )
-                },
+            desiredExposureProduct = if (metadata != null) {
+                metadata.desiredExposureProduct
+            } else {
+                captureResult?.let { RawExposureMath.requestedProductOrNull(it.request) }
+            },
             focusDistanceDiopters = metadata?.focusDistanceDiopters
                 ?: captureResult?.get(CaptureResult.LENS_FOCUS_DISTANCE)
                 ?: Float.NaN,
@@ -6561,12 +6721,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     ?.copyOf(4),
             role = when (
                 metadata?.multiFrameCaptureRole
-                    ?: (captureResult?.request?.tag as? MultiFrameCaptureRole)
+                    ?: (captureResult?.request?.operationTag as? MultiFrameCaptureRole)
             ) {
                 MultiFrameCaptureRole.SHORT -> RawBurstFrameRole.HIGHLIGHT_SHORT
                 MultiFrameCaptureRole.LONG -> RawBurstFrameRole.SHADOW_LONG
                 else -> RawBurstFrameRole.NORMAL
             },
+            fromRawZsl = metadata?.fromRawZsl == true,
+            captureResult = captureResult,
+            captureCharacteristics = characteristics,
         )
     }
 
@@ -6577,7 +6740,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         captureResult: CaptureResult?,
         rawMaxHdrFusionEnabled: Boolean,
         rawMaxMode: MgcRawMaxMode,
-        capturePortraitMask: PortraitMaskSnapshot?,
         zslFramesBeforePress: Int,
         settings: CaptureSettingsSnapshot,
     ) {
@@ -6595,12 +6757,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val userPrefs: UserPreferences? = settings.preferences
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawStack,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawStack,
                 isMergedCapture = true,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
             val chromaNoiseReductionValue = denoiseStrengths.editableChroma
@@ -6624,7 +6788,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     settings.preferences.mirrorFrontCamera
 
             // 获取用户配置的摄像头方向偏移
-            val orientationOffset = userPrefs?.cameraOrientationOffsets?.get(currentCameraId) ?: 0
+            val orientationOffset = settings.photoOrientationOffset(captureInfo)
 
             // 应用方向偏移
             val rotation = (baseRotation + orientationOffset) % 360
@@ -6639,11 +6803,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 MgcMergeMethod.SPATIAL_BAYER
             }
+            val rawUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode
             val superResScale = when {
+                captureInfo.isUltraHighResolutionRaw -> 1f
                 isRawStack && settings.preferences.useRawMax && rawSpatialOutputMode == MgcSpatialOutputMode.RGB ->
-                    settings.state.multiFrameOutputScale
-                    ?.let(MultiFrameConfig::normalizeOutputScale)
-                    ?: MultiFrameConfig.MIN_OUTPUT_SCALE
+                    settings.rawTuningSettings.rawMaxOutputScale
                 isRawStack -> 1f
                 else -> MultiFrameConfig.normalizeOutputScale(
                     userPrefs?.jpgMultiFrameDenoiseOutputScale
@@ -6655,8 +6819,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 PLog.i(
                     TAG,
                     "RAWmax mergeMode=${rawMaxMode.name} output layout=${rawSpatialOutputMode.name} " +
-                        "outputScale=$superResScale " +
-                        "superResolution=${rawSpatialOutputMode == MgcSpatialOutputMode.RGB}",
+                        "upscaleMode=${rawUpscaleMode.name} outputScale=$superResScale " +
+                        "superResolution=$useSuperRes",
                 )
             }
 
@@ -6672,16 +6836,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 userPrefs = userPrefs,
             )
             val baselineMetadata = resolveBaselineMetadata(baselineTarget, userPrefs)
-            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure()
+            val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure(userPrefs)
             val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
             val captureExposureBias = settings.state.exposureBias
             val captureExposureCompensationEv = captureInfo.exposureCompensation ?: 0f
+            val cfaCorrectionMode = captureInfo.ultraHighResolutionCfaMode
+                ?: userPrefs?.rawCfaCorrectionModes?.get(currentCameraId)
+                ?: RawCfaCorrection.MODE_DEFAULT
 
             // 创建统一的 PhotoMetadata，包含编辑配置和拍摄信息
             val metadata = MediaMetadata(
                 lutId = lutIdToSave,
                 frameId = frameIdToSave,
                 colorRecipeParams = settings.recipe,
+                photoColorRecipeEdits = settings.photoColorRecipeEdits,
                 baselineTarget = baselineMetadata?.first,
                 baselineLutId = baselineMetadata?.second,
                 baselineColorRecipeParams = baselineMetadata?.third,
@@ -6716,17 +6884,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawWhiteLevelMode = userPrefs?.rawWhiteLevelModes?.get(currentCameraId)
                     ?: RawWhiteLevelCorrection.MODE_DEFAULT,
                 rawCustomWhiteLevel = userPrefs?.rawCustomWhiteLevels?.get(currentCameraId) ?: 0f,
-                rawCfaCorrectionMode = userPrefs?.rawCfaCorrectionModes?.get(currentCameraId) ?: RawCfaCorrection.MODE_DEFAULT,
+                rawCfaCorrectionMode = cfaCorrectionMode,
                 cameraId = currentCameraId,
                 rawBlackBorderCrop = settings.blackBorderCrop,
                 rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
                 rawToneMappingParameters = rawToneMappingParameters,
-                rawOutputUpscaleMode = userPrefs?.rawOutputUpscaleMode ?: RawOutputUpscaleMode.DEFAULT,
+                rawOutputUpscaleMode = rawUpscaleMode,
                 spectralFilmStock = spectralFilmSettings.stock,
                 spectralFilmPrint = spectralFilmSettings.print,
-                spectralFilmCDensityGain = spectralFilmSettings.tuning.cDensityGain,
-                spectralFilmMDensityGain = spectralFilmSettings.tuning.mDensityGain,
-                spectralFilmYDensityGain = spectralFilmSettings.tuning.yDensityGain,
+                spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
                 fotufilmDocument = resolveRawFotufilmDocument(userPrefs)?.toJson(),
                 width = MultiFrameConfig.scaledRawOutputDimension(images[0].width, superResScale),
                 height = MultiFrameConfig.scaledRawOutputDimension(images[0].height, superResScale),
@@ -6758,13 +6924,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val livePhotoVideoDeferred = settings.livePhotoVideo
 
-            characteristics ?: return
             val photoId = GalleryManager.preparePhoto(
                 context,
                 metadata,
                 captureResult,
                 settings.displayThumbnail,
-                settings.state.useLivePhoto,
+                settings.state.isLivePhotoEnabled,
                 superResScale,
                 includeCropRegionInOutputSize = images.firstOrNull()?.let {
                     shouldIncludeCropRegionInOutputSize(it.format)
@@ -6803,17 +6968,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
                     capturePreviewThumbnail = settings.originalThumbnail,
-                    capturePortraitMask = capturePortraitMask,
                     rawStackFrames = frames,
                     rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                     rawMaxSpatialOutputMode = rawSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
                     brightenGain = settings.state.nightBrightenGain,
+                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                    rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
+                    imagingTuning = settings.rawTuningImaging.profile,
+                    imagingTuningJson = settings.rawTuningImaging.json,
                 )
             }
             // A failed RAW merge returns without writing an image; it must not count as saved.
             if (isRawStack && !withContext(Dispatchers.IO) { GalleryManager.hasSavedImage(context, photoId) }) {
                 PLog.e(TAG, "Failed to save burst image")
+                if (captureInfo.isUltraHighResolutionRaw) {
+                    PLog.e(TAG, "Ultra-high-resolution RAW burst did not publish a JPEG: $photoId")
+                    GalleryManager.deletePhotoOnly(context, photoId)
+                    _ultraHighResolutionFailureEvent.emit(false)
+                }
                 return
             }
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")
@@ -6988,12 +7161,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val isRawCapture = isRawCaptureFormat(image.format)
         val sharpeningValue = resolveCaptureSharpening(
             isRawCapture = isRawCapture,
-            userPrefs = userPrefs,
+            tuning = settings.rawTuningSettings,
         )
         val denoiseStrengths = resolveCaptureDenoiseStrengths(
             isRawCapture = isRawCapture,
             isMergedCapture = true,
-            userPrefs = userPrefs,
+            tuning = settings.rawTuningSettings,
         )
         val noiseReductionValue = denoiseStrengths.editableLuma
         val chromaNoiseReductionValue = denoiseStrengths.editableChroma
@@ -7012,7 +7185,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // 获取用户配置的摄像头方向偏移
-        val orientationOffset = userPrefs?.cameraOrientationOffsets?.get(currentCameraId) ?: 0
+        val orientationOffset = settings.photoOrientationOffset(captureInfo)
 
         // 应用方向偏移
         val rotation = (baseRotation + orientationOffset) % 360
@@ -7032,7 +7205,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             userPrefs = userPrefs,
         )
         val baselineMetadata = resolveBaselineMetadata(baselineTarget, userPrefs)
-        val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure()
+        val effectiveRawAutoExposure = resolveEffectiveRawAutoExposure(userPrefs)
         val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
 
         // 创建统一的 PhotoMetadata，包含编辑配置和拍摄信息
@@ -7040,6 +7213,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             lutId = lutIdToSave,
             frameId = frameIdToSave,
             colorRecipeParams = settings.recipe,
+            photoColorRecipeEdits = settings.photoColorRecipeEdits,
             baselineTarget = baselineMetadata?.first,
             baselineLutId = baselineMetadata?.second,
             baselineColorRecipeParams = baselineMetadata?.third,
@@ -7073,12 +7247,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             rawBlackBorderCrop = settings.blackBorderCrop,
             rawRenderingEngine = resolveCaptureRawRenderingEngine(userPrefs),
             rawToneMappingParameters = rawToneMappingParameters,
-            rawOutputUpscaleMode = userPrefs?.rawOutputUpscaleMode ?: RawOutputUpscaleMode.DEFAULT,
+            rawOutputUpscaleMode = settings.rawTuningSettings.rawOutputUpscaleMode,
             spectralFilmStock = spectralFilmSettings.stock,
             spectralFilmPrint = spectralFilmSettings.print,
-            spectralFilmCDensityGain = spectralFilmSettings.tuning.cDensityGain,
-            spectralFilmMDensityGain = spectralFilmSettings.tuning.mDensityGain,
-            spectralFilmYDensityGain = spectralFilmSettings.tuning.yDensityGain,
+            spectralFilmParameters = spectralFilmSettings.tuning.encodeParameters(),
             fotufilmDocument = resolveRawFotufilmDocument(userPrefs)?.toJson(),
             width = image.width,
             height = image.height,
@@ -7232,6 +7404,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.onEnhancedStabilizationUnavailable = null
         cameraController.onVideoStoppedForHeat = null
         videoHeatJob?.cancel()
+        cameraController.onRawPreviewFallback = null
         cameraReopenJob?.cancel()
         cameraErrorRecoveryJob?.cancel()
         previewEyeFocusProcessor.close()

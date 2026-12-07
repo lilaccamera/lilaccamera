@@ -9,7 +9,8 @@ data class RawToneMappingParameters(
     val filmicWhiteRelativeExposure: Float = FILMIC_WHITE_RELATIVE_EXPOSURE_DEFAULT,
     val useProfileToneMap: Boolean = true,
     val useOppoMasterToneMap: Boolean = false,
-    val usePhotonHdr: Boolean = PHOTON_HDR_DEFAULT,
+    val usePhotonHdr: Boolean = RawAdaptiveExposureMode.DEFAULT.usesPhotonHdr,
+    val useQualcommAdrc: Boolean = RawAdaptiveExposureMode.DEFAULT.usesQualcommAdrc,
     val lumixPhotoStyle: LumixPhotoStyle = LumixPhotoStyle.Standard,
     val canonPictureStyle: CanonPictureStyle = CanonPictureStyle.Standard,
     val canonExposureCompensationEv: Float = CANON_EXPOSURE_COMPENSATION_DEFAULT,
@@ -19,7 +20,11 @@ data class RawToneMappingParameters(
     val canonUseR5ColorMatrix: Boolean = false,
     /** Use M9 sensor calibration directly instead of the capture device calibration. */
     val leicaUseM9ColorMatrix: Boolean = false,
+    val useGoogleLtm: Boolean = false,
 ) {
+    val adaptiveExposureMode: RawAdaptiveExposureMode
+        get() = RawAdaptiveExposureMode.resolve(usePhotonHdr, useQualcommAdrc, useGoogleLtm)
+
     /** Explicit engine adjustment, applied once after PGTM with the shared render exposure. */
     fun engineExposureCompensationEv(engine: RawRenderingEngine): Float =
         if (engine.isCanon) normalizeCanonExposureCompensation(canonExposureCompensationEv) else 0f
@@ -76,7 +81,9 @@ data class RawToneMappingParameters(
             agxToe = agxToe.coerceIn(AGX_TOE_MIN, AGX_TOE_MAX),
             agxShoulder = agxShoulder.coerceIn(AGX_SHOULDER_MIN, AGX_SHOULDER_MAX),
             filmicBlackRelativeExposure = minOf(blackFilmic, whiteFilmic - MIN_DYNAMIC_RANGE_EV),
-            filmicWhiteRelativeExposure = maxOf(whiteFilmic, blackFilmic + MIN_DYNAMIC_RANGE_EV)
+            filmicWhiteRelativeExposure = maxOf(whiteFilmic, blackFilmic + MIN_DYNAMIC_RANGE_EV),
+            usePhotonHdr = adaptiveExposureMode.usesPhotonHdr,
+            useQualcommAdrc = adaptiveExposureMode.usesQualcommAdrc,
         )
     }
 
@@ -87,7 +94,27 @@ data class RawToneMappingParameters(
     }
 
     fun withPhotonHdr(enabled: Boolean): RawToneMappingParameters {
-        return copy(usePhotonHdr = enabled).normalized()
+        return copy(
+            usePhotonHdr = enabled,
+            useQualcommAdrc = if (enabled) false else useQualcommAdrc,
+            useGoogleLtm = if (enabled) false else useGoogleLtm,
+        ).normalized()
+    }
+
+    fun withQualcommAdrc(enabled: Boolean): RawToneMappingParameters {
+        return copy(
+            useQualcommAdrc = enabled,
+            usePhotonHdr = if (enabled) false else usePhotonHdr,
+            useGoogleLtm = if (enabled) false else useGoogleLtm,
+        ).normalized()
+    }
+
+    fun withAdaptiveExposureMode(mode: RawAdaptiveExposureMode): RawToneMappingParameters {
+        return copy(
+            usePhotonHdr = mode.usesPhotonHdr,
+            useQualcommAdrc = mode.usesQualcommAdrc,
+            useGoogleLtm = mode.usesGoogleLtm,
+        ).normalized()
     }
 
     fun withProfileToneMapMode(mode: RawProfileToneMapMode): RawToneMappingParameters {
@@ -106,7 +133,6 @@ data class RawToneMappingParameters(
             if (value.isFinite()) value.coerceIn(CANON_EXPOSURE_COMPENSATION_MIN, CANON_EXPOSURE_COMPENSATION_MAX)
             else CANON_EXPOSURE_COMPENSATION_DEFAULT
 
-        const val PHOTON_HDR_DEFAULT = true
         const val MIN_DYNAMIC_RANGE_EV = 0.2f
 
         const val AGX_BLACK_RELATIVE_EXPOSURE_MIN = -20f

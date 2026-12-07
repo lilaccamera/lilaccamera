@@ -3,7 +3,6 @@ package com.hinnka.mycamera.raw
 import android.opengl.GLES30
 import android.opengl.GLES31
 import android.util.Half
-import com.hinnka.mycamera.processor.PhotonCoreImagingTuning
 import com.hinnka.mycamera.utils.LargeDirectBuffer
 import com.hinnka.mycamera.utils.PLog
 import java.nio.ByteBuffer
@@ -435,12 +434,11 @@ internal class DemosaicNoisePropagationCalibrator(
     ): DemosaicNoiseTransfer? {
         val rgbNoise = MgcFullResolutionDenoise.resolveUserAdjustmentCameraRgbNoise(metadata)
             ?: return null
-        val spectrumSeed = PhotonCoreImagingTuning.denoise.noiseSpectrumSeed
         val propagationMetadata = metadata.copy(
             frameCount = 1,
             mgcDenoiseReadNoise = rgbNoise.read,
             mgcDenoiseShotNoise = rgbNoise.shot,
-            mgcDenoiseCorrelation = FloatArray(SPECTRUM_BINS) { spectrumSeed },
+            mgcDenoiseCorrelation = FloatArray(SPECTRUM_BINS) { SingleImageDenoiseTuning.NOISE_SPECTRUM_SEED },
             mgcSpatialStrengthMap = null,
         )
         return measure(propagationMetadata, calculationWb4)?.also { transfer ->
@@ -863,7 +861,7 @@ internal class DemosaicNoisePropagationCalibrator(
     }
 
     private fun pipelineLabel(cfaPattern: Int): String =
-        if (RawMetadata.isQuadBayer(cfaPattern)) "QUAD_BAYER" else "STANDARD_BAYER_VGN"
+        if (RawMetadata.isQuadBayer(cfaPattern)) "QUAD_BAYER_SABRE" else "STANDARD_BAYER_VGN"
 
     private fun elapsedMs(startNs: Long): Long =
         (System.nanoTime() - startNs) / 1_000_000L

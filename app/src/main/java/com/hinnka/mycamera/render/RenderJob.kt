@@ -7,7 +7,6 @@ import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.preview.PortraitMaskSnapshot
 import com.hinnka.mycamera.raw.RawCaptureExposureInputs
-import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawSceneExposureDeviceLimits
 import com.hinnka.mycamera.utils.PLog
 import java.io.File
@@ -33,7 +32,6 @@ data class RenderJob(
     val photoQuality: Int,
     val shouldAutoSave: Boolean,
     val rawNoiseProfileId: String,
-    val rawColorCalibrationMode: RawColorCalibrationMode,
     // RawCaptureExposureInputs, without the viewfinder frame
     val viewfinderMirroredHorizontally: Boolean,
     val viewfinderPreviewToCaptureRotationDegrees: Int,
@@ -105,7 +103,7 @@ data class RenderJob(
     @Suppress("SENSELESS_COMPARISON")
     private fun isValid(expectedPhotoId: String): Boolean =
         version == VERSION && photoId == expectedPhotoId && state != null &&
-            rawNoiseProfileId != null && rawColorCalibrationMode != null &&
+            rawNoiseProfileId != null &&
             aspectRatio != null && AspectRatio.valueOfOrNull(aspectRatio) != null &&
             runCatching { portraitMask?.toSnapshot() }.isSuccess
 

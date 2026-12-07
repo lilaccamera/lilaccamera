@@ -1,64 +1,50 @@
 package com.hinnka.mycamera.processor
 
+import com.hinnka.mycamera.raw.SingleImageDenoiseTuning
 import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PhotonCoreImagingTuningTest {
     @Test
-    fun domainControlsKeepIndependentFixedLayouts() {
-        val tuning = PhotonDenoiseTuning(
-            lumaStrengthScale = PhotonPyramidScales(1f, 2f, 3f, 4f, 5f),
-            detailReconstructionScale = PhotonPyramidScales(6f, 7f, 8f, 9f, 10f),
-            outlierRejectionScale = PhotonPyramidScales(2f, 3f, 4f, 5f, 6f),
-            chromaStrengthScale = PhotonPyramidScales(5f, 4f, 3f, 2f, 1f),
-        )
-
+    fun singleImageControlsUseFixedFiveLevelScales() {
         assertArrayEquals(
-            floatArrayOf(1f, 2f, 3f, 4f, 5f),
-            tuning.lumaStrengthScale.toFloatArray(),
+            FloatArray(5) { 0.3125f },
+            SingleImageDenoiseTuning.lumaStrengthScale.toFloatArray(),
             0f,
         )
         assertArrayEquals(
-            floatArrayOf(6f, 7f, 8f, 9f, 10f),
-            tuning.detailReconstructionScale.toFloatArray(),
+            FloatArray(5) { 0.125f },
+            SingleImageDenoiseTuning.lumaReconstructionBlendScale.toFloatArray(),
+            0f,
+        )
+        assertArrayEquals(
+            FloatArray(5) { 0.8125f },
+            SingleImageDenoiseTuning.lumaOutlierDistanceScale.toFloatArray(),
+            0f,
+        )
+        assertArrayEquals(
+            FloatArray(5) { 0.125f },
+            SingleImageDenoiseTuning.chromaStrengthScale.toFloatArray(),
             0f,
         )
     }
 
     @Test
     fun normalizationKeepsControlsInsideOperationalRanges() {
-        val fusion = PhotonFusionTuning(
-            mergeGradientThreshold = -2f,
+        val noise = PhotonNoiseModelTuning(
             missingReferenceSignal = 2f,
-            noiseCorrelationScale = Float.NaN,
+            sabreCorrelationSpectrumScale = Float.NaN,
         ).normalized()
-        val denoise = PhotonDenoiseTuning(
-            lumaStrengthScale = PhotonPyramidScales(-1f, 100f, 1f, 1f, 1f),
-            sabreLumaNodes = PhotonSabreLumaTuningNodes(snr5 = PhotonPyramidOverrides(-1f)),
-        ).normalized()
+        val scales = PhotonPyramidScales(-1f, 100f, 1f, 1f, 1f).normalized()
 
-        assertEquals(-2f, requireNotNull(fusion.mergeGradientThreshold), 0f)
-        assertEquals(1f, fusion.missingReferenceSignal, 0f)
-        assertEquals(1f, fusion.noiseCorrelationScale, 0f)
+        assertEquals(1f, noise.missingReferenceSignal, 0f)
+        assertEquals(1f, noise.sabreCorrelationSpectrumScale, 0f)
         assertArrayEquals(
             floatArrayOf(0f, 16f, 1f, 1f, 1f),
-            denoise.lumaStrengthScale.toFloatArray(),
+            scales.toFloatArray(),
             0f,
         )
-        assertEquals(-1f, requireNotNull(PhotonCoreImagingTuning.fusion.mergeGradientThreshold), 0f)
-        assertEquals(0f, requireNotNull(denoise.sabreLumaNodes.snr5.level1), 0f)
-        val defaults = PhotonCoreImagingTuning.denoise
-        assertEquals(PhotonPyramidScales.IDENTITY, defaults.lumaStrengthScale)
-        assertEquals(PhotonPyramidScales.IDENTITY, defaults.chromaStrengthScale)
-        assertEquals(PhotonPyramidScales.IDENTITY, defaults.detailReconstructionScale)
-        assertEquals(PhotonPyramidScales.IDENTITY, defaults.outlierRejectionScale)
-        assertEquals(PhotonSabreLumaTuningNodes.DEFAULT, defaults.sabreLumaNodes)
-        assertEquals(1f, defaults.frequencyResponse.responseOffset, 0f)
-        assertEquals(1f, defaults.noiseSpectrumSeed, 0f)
-        assertNull(denoise.sabreLumaRevertNodes.snr5.level1)
-        assertNull(denoise.sabreLumaOutlierNodes.snr20.level2)
     }
 
     @Test

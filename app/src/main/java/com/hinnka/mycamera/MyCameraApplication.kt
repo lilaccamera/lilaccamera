@@ -9,8 +9,6 @@ import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.phantom.PhantomService
 import com.hinnka.mycamera.phantom.PhantomShortcutActivity
-import com.hinnka.mycamera.raw.RawColorCalibrationPolicy
-import com.hinnka.mycamera.raw.RawSceneExposureEstimator
 import com.hinnka.mycamera.screencapture.PhantomPipPreviewCoordinator
 import com.hinnka.mycamera.update.AppUpdateManager
 import com.hinnka.mycamera.utils.BuglyHelper
@@ -40,15 +38,10 @@ class MyCameraApplication : Application() {
         }
         if (RenderProcess.isCurrent) {
             // The render needs only the LUT, DCP and noise profile lists. Everything below writes shared
-            // state (gallery recovery) or serves the UI. RawColorCalibrationPolicy.mode comes from the
-            // render job, set by the render service before it renders.
+            // state (gallery recovery) or serves the UI.
             ContentRepository.getInstance(this).initialize()
             PLog.i(TAG, "Render process: skipped app startup work")
             return
-        }
-        applicationScope.launch(Dispatchers.Default) {
-            StartupGate.await()
-            RawSceneExposureEstimator.warmUp(this@MyCameraApplication)
         }
         StartupTrace.measure("BuglyHelper.init") {
             BuglyHelper.init(this)
@@ -64,12 +57,6 @@ class MyCameraApplication : Application() {
 //        AppUpdateManager.startSilentUpdate(this)
 
         val userPreferencesRepository = contentRepository.userPreferencesRepository
-        applicationScope.launch {
-            // Capture, DNG writing and DNG reading all read the policy's mode directly.
-            userPreferencesRepository.userPreferences.map { it.rawColorCalibrationMode }
-                .distinctUntilChanged()
-                .collect { RawColorCalibrationPolicy.mode = it }
-        }
         applicationScope.launch {
             StartupTrace.measure("Application.first userPreferences load") {
                 userPreferencesRepository.userPreferences.first()

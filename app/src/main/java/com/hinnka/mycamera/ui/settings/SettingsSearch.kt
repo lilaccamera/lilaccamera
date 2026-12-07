@@ -154,10 +154,6 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
             row(g, s, R.string.settings_raw_min_shutter_speed)
         }
         R.string.settings_professional_group_image_quality.let { s ->
-            row(g, s, R.string.settings_raw_color_calibration_mode, listOf(
-                R.string.settings_raw_color_calibration_mode_auto, R.string.settings_raw_color_calibration_mode_dng_default,
-                R.string.settings_raw_color_calibration_mode_built_in,
-            ))
             row(g, s, R.string.settings_raw_digital_zoom_resampling)
             row(g, s, R.string.settings_raw_output_upscale_mode,
                 listOf(R.string.settings_raw_output_upscale_mode_lanczos, R.string.settings_raw_output_upscale_mode_raisr))
@@ -248,12 +244,7 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
             row(g, s, R.string.settings_filter_management)
             row(g, s, R.string.settings_frame_management)
             row(g, s, R.string.settings_preset_management)
-        }
-        R.string.ai_service.let { s ->
             row(g, s, R.string.settings_show_lut_creator)
-            row(g, s, R.string.settings_openai_api_key)
-            row(g, s, R.string.settings_openai_base_url)
-            row(g, s, R.string.settings_ai_model)
         }
         R.string.settings_group_backup.let { s ->
             row(g, s, R.string.settings_backup_settings)

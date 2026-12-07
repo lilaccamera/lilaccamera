@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.raw
 
+import com.hinnka.mycamera.processor.photonSharpenContrastKnots
+
 /**
  * GLES implementation of MGC 9.6.080 V24 `gcam::SharpenTo16Bit` (libgcastartup.so entry
  * 0x4B77000) together with the former CPU adapters around it. The algorithm notes live in
@@ -69,10 +71,11 @@ internal object GlesMgcSharpenShaders {
     val kernel = """
         uniform highp sampler2D uLevel1;
         uniform highp sampler2D uLevel2;
-        // Per band, segments 0..3: start knot, response at the knot and slope.
-        uniform float uKnots[12];
-        uniform float uValues[12];
-        uniform float uSlopes[12];
+        // One component per frequency band. The V25 breakpoints move with SNR.
+        uniform highp vec3 uSharpenInput[${photonSharpenContrastKnots.size}];
+        uniform highp vec3 uSharpenDelta[${photonSharpenContrastKnots.size}];
+        uniform highp vec3 uSharpenSlope[${photonSharpenContrastKnots.lastIndex}];
+        uniform int uLimitSharpenHalo;
         uniform float uLowerScale;
         uniform float uUpperScale;
 
@@ -88,15 +91,25 @@ internal object GlesMgcSharpenShaders {
                 + 0.5 * level2Column(p);
         }
 
-        // Odd, piecewise linear response through the curve points; the last segment extrapolates.
+        // Odd, piecewise linear correction. The response has unit slope beyond the last knot.
         float bandResponse(int band, float d) {
             float magnitude = abs(d);
-            int first = band * 4;
-            int segment = magnitude >= uKnots[first + 3] ? 3
-                : magnitude >= uKnots[first + 2] ? 2
-                : magnitude >= uKnots[first + 1] ? 1 : 0;
-            int index = first + segment;
-            return sign(d) * (uValues[index] + uSlopes[index] * (magnitude - uKnots[index]));
+            int lower = 0;
+            int upper = ${photonSharpenContrastKnots.lastIndex};
+            if (magnitude >= uSharpenInput[upper][band]) {
+                return d + sign(d) * uSharpenDelta[upper][band];
+            }
+            while (upper - lower > 1) {
+                int middle = (upper + lower) / 2;
+                if (magnitude < uSharpenInput[middle][band]) {
+                    upper = middle;
+                } else {
+                    lower = middle;
+                }
+            }
+            float correction = uSharpenDelta[lower][band]
+                + uSharpenSlope[lower][band] * (magnitude - uSharpenInput[lower][band]);
+            return d + sign(d) * correction;
         }
 
         float sharpenedLuma(ivec2 p) {
@@ -106,16 +119,18 @@ internal object GlesMgcSharpenShaders {
             float y3 = level3(p);
             float sharp = y3 + bandResponse(0, y0 - y1) + bandResponse(1, y1 - y2)
                 + bandResponse(2, y2 - y3);
-            float lowest = y0;
-            float highest = y0;
-            for (int j = -2; j <= 2; ++j) {
-                for (int i = -2; i <= 2; ++i) {
-                    float neighbour = luma(p + ivec2(i, j));
-                    lowest = min(lowest, neighbour);
-                    highest = max(highest, neighbour);
+            if (uLimitSharpenHalo != 0) {
+                float lowest = y0;
+                float highest = y0;
+                for (int j = -2; j <= 2; ++j) {
+                    for (int i = -2; i <= 2; ++i) {
+                        float neighbour = luma(p + ivec2(i, j));
+                        lowest = min(lowest, neighbour);
+                        highest = max(highest, neighbour);
+                    }
                 }
+                sharp = max(lowest * uLowerScale, min(highest * uUpperScale, sharp));
             }
-            sharp = max(lowest * uLowerScale, min(highest * uUpperScale, sharp));
             return clamp(sharp, 0.0, 1.0);
         }
     """.trimIndent()

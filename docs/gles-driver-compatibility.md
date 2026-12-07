@@ -12,6 +12,7 @@
 | GLSL `#version` 位置 | 已确认，Mali | 动态与多行字符串源码必须让 `#version` 从第一个字节开始，前面不得有换行 |
 | Graphics GLSL ES 版本 | 已确认 | 同一 program 的 vertex/fragment `#version` 必须一致 |
 | SSBO binding | 跨驱动约束 | 查询上限；不同 program 复用低编号槽位 |
+| 间接 compute 调度参数 | 已在 ANGLE Vulkan 复现 | 调度参数与该次 dispatch 写入的 SSBO 使用独立 buffer |
 | PBO 热路径回读 | 已确认存在驱动差异 | 优先 compute 打包到 SSBO，超限或编译失败时回退 framebuffer readback |
 | Float PBO 上传 RGBA16F | 已确认，Adreno | 优先 SSBO → write-only image；目标使用 immutable RGBA16F，保留 pixel unpack 回退 |
 | `readonly` SSBO 实参 | 已确认，Mali | SSBO 元素先复制到局部变量，再传给用户函数 |
@@ -31,6 +32,14 @@
 | IMG/PowerVR `imageSize` | 研究线索，项目未复现 | 只做对照验证，复现前不建立全局兼容分支 |
 
 ## 全局基线
+
+### 间接 compute 调度参数
+
+在 ANGLE Vulkan 的 NVIDIA 和 SwiftShader 后端，`glDispatchComputeIndirect` 的参数与
+着色器写入的候选分数共用 buffer 会触发 `!usesBufferForWrite(*buffer)` 断言。两段使用
+不同字节范围且已有 command 和 SSBO barrier，仍可复现。拆开参数和分数能通过 Bayer
+样本回放，但两套后端在一张 Linear RAW DNG 的首次间接调度仍触发同一断言。RAW AE
+现在按候选表大小直接调度，着色器只评估 GPU 选出的索引范围。
 
 ### 全分辨率坐标的整数转浮点精度
 
@@ -63,6 +72,8 @@ PMA110 / Adreno 840 / GLES 3.2 V@0842.44 上，直方图的整数统计与 CPU �
 `GlesSpatialGlobalAlignment(cpuCompatibleMean = true)` 的兼容模式在无十票峰值时，
 以整数长除法生成 Float 有效位并执行 ties-to-even 舍入；此分支的票数与整数和都可被
 Float 精确表示。实机验证需同时比较均值纹理和最终候选输出，不能只比较直方图票数。
+
+用曝光比检查下界时，先比较原始短、长曝光增益。两者相等时直接返回 `1.0`，避免除法舍入使合法曝光比落到下界以下。
 
 ### LK 正则项与浮点表达式重排
 
@@ -212,6 +223,12 @@ draw：之后 sampler 已被赋到真实 unit，稳态帧干净，因此容易�
   检查首个 draw 的 GL error，只看稳态帧会漏掉。
 
 ## SSBO 与 image format
+
+### Compute image uniform 数量
+
+ANGLE SwiftShader 的 GLES 3.1 context 仅提供 4 个 compute image uniform。VGN `PASS_1`
+使用 5 个时链接失败。将只读的 `RGBA16F` 中值纹理改由 `highp sampler2D` 进行整点 `texelFetch`，
+其余 4 张纹理保留 image 访问。图像写入到该 sampler 的交接仍需包含 `GL_TEXTURE_FETCH_BARRIER_BIT`。
 
 ### 线性浮点纹理的 sampler 精度
 
@@ -413,6 +430,15 @@ Render-target helper 必须记录前一次 attachment 数量。数量减少时�
 上述设备同尺寸 SSBO image 上传包含 GPU 完成约 3–4ms；对照覆盖完整 U12 灰阶及
 Q14/白平衡得到的浮点值，全部目标纹理值与原 PBO 路径一致。37×19 探针强制分段，
 覆盖尾段、上传后直接 sampler 消费和 framebuffer readback，未在 sampler 前插入 CPU wait。
+
+### 三维半精度纹理上传
+
+桌面 SwiftShader 4.0 上，`glTexSubImage3D` 用 `GL_FLOAT` 上传到 `R16F`，随后采样得到 0，
+期间 `glGetError` 返回 `GL_NO_ERROR`。同一纹理用预先打包的 `GL_HALF_FLOAT` 上传后，
+在 SwiftShader 和 ANGLE D3D11 的实际 draw 和回读中均得到正常值。
+
+- `R16F` 三维纹理从 CPU 上传紧密排列的 half 数据。每行含奇数个 texel 时，上传前设置
+  `GL_UNPACK_ALIGNMENT = 2`，上传后恢复 4。验证覆盖线性采样和 framebuffer 回读。
 
 ### GPU -> GPU 交接
 

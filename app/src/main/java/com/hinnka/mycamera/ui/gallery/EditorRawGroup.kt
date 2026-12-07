@@ -39,7 +39,6 @@ import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 import com.hinnka.mycamera.raw.RawWhiteLevelCorrection
 import com.hinnka.mycamera.raw.SpectralFilmSelection
-import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.SpectralFilmUiInfo
 import com.hinnka.mycamera.ui.components.RawEmbeddedDngProfileOption
 import com.hinnka.mycamera.ui.components.rawColorEngineDescription
@@ -438,9 +437,6 @@ private fun rawEngineItems(
     val hncsCurve by viewModel.editRawHncsFilmCurveMode.collectAsState()
     val spectralFilm by viewModel.editRawSpectralFilmStock.collectAsState()
     val print by viewModel.editRawSpectralFilmPrint.collectAsState()
-    val cDensity by viewModel.editRawSpectralFilmCDensityGain.collectAsState()
-    val mDensity by viewModel.editRawSpectralFilmMDensityGain.collectAsState()
-    val yDensity by viewModel.editRawSpectralFilmYDensityGain.collectAsState()
 
     fun saveTone(t: RawToneMappingParameters) = viewModel.saveRawToneMappingParameters(photo, t, done)
 
@@ -660,29 +656,6 @@ private fun rawEngineItems(
                             }
                         },
                 )
-                val densitySteps = steps(SpectralFilmTuning.MIN_DENSITY_GAIN, SpectralFilmTuning.MAX_DENSITY_GAIN, 0.05f)
-                fun percent(v: Float) = "${(v * 100f).roundToInt()}%"
-                listOf(
-                    Triple("densityC", R.string.editor_cyan, Triple(cDensity, 2, viewModel.editRawSpectralFilmCDensityGain)),
-                    Triple("densityM", R.string.editor_magenta, Triple(mDensity, 3, viewModel.editRawSpectralFilmMDensityGain)),
-                    Triple("densityY", R.string.editor_yellow, Triple(yDensity, 4, viewModel.editRawSpectralFilmYDensityGain)),
-                ).forEach { (key, name, rest) ->
-                    val (value, openIndex, flow) = rest
-                    val open = openFilm?.getOrNull(openIndex) as? Float ?: 1f
-                    items += RawItem(
-                        key, stringResource(name), percent(value), AppIcons.DropletLine, value != open,
-                        stringResource(R.string.editor_explain_density),
-                        reset = {
-                            flow.value = open
-                            commit()
-                        },
-                        ruler = RawRuler(
-                            steps = if (open in densitySteps) densitySteps else (densitySteps + open).sorted(),
-                            value = value, start = open, label = { "${(it * 100f).roundToInt()}" },
-                            onChange = { flow.value = it }, labelEvery = 4,
-                        ),
-                    )
-                }
             }
         }
         // Fotufilm: the film here, its sections as groups.

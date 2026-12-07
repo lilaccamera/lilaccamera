@@ -1,47 +1,33 @@
 package com.hinnka.mycamera.raw
 
-import com.hinnka.mycamera.processor.PhotonPyramidScales
-import com.hinnka.mycamera.processor.PhotonPyramidOverrides
-import com.hinnka.mycamera.processor.PhotonDenoiseTuning
-import com.hinnka.mycamera.processor.PhotonSabreLumaTuningNodes
+import com.hinnka.mycamera.processor.PhotonDenoisePoint
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MgcFullResolutionDenoiseTest {
-    // Historical fixture for native interpolation; deliberately independent of runtime defaults.
-    private val agcP0Fixture = run {
-        // Audited p0 A/B controls: A fills levels 1–4, B fills level 5.
-        val strengthScale = PhotonPyramidScales(2.5f, 2.5f, 2.5f, 2.5f, 1.25f)
-        val revertScale = PhotonPyramidScales.uniform(2f)
-        val outlierScale = PhotonPyramidScales.uniform(0.75f)
-        val strengthNodes = PhotonSabreLumaTuningNodes(
-            snr5 = PhotonPyramidOverrides(0.60f, 0.45f, 0.30f, 0.15f, 0.15f),
-            snr20 = PhotonPyramidOverrides(0.35f, 0.20f, 0.10f, 0.50f, 0f),
-            snr40 = PhotonPyramidOverrides(0.65f, 0.35f, 0.35f, 0.20f, 0.05f),
-        )
-        val revertNodes = PhotonSabreLumaTuningNodes(
-            // The protobuf's fifth layer has no revert field. AGC's L5A is outlier.
-            snr5 = PhotonPyramidOverrides(-1f, -1f, -1f, 0f, null),
-            snr20 = PhotonPyramidOverrides(-1f, -1f, 0f, -1f, null),
-            snr40 = PhotonPyramidOverrides(0f, 0f, 0f, 0f, null),
-        )
-        val outlierNodes = PhotonSabreLumaTuningNodes(
-            snr5 = PhotonPyramidOverrides(0.05f, 0f, 0f, 0.05f, 0f),
-            snr20 = PhotonPyramidOverrides(0.05f, -1f, 0f, 0f, -1f),
-            snr40 = PhotonPyramidOverrides(0f, 0.05f, 0f, 0f, 0f),
-        )
-
-        PhotonDenoiseTuning(
-            lumaStrengthScale = strengthScale,
-            detailReconstructionScale = revertScale,
-            outlierRejectionScale = outlierScale,
-            sabreLumaNodes = strengthNodes,
-            sabreLumaRevertNodes = revertNodes,
-            sabreLumaOutlierNodes = outlierNodes,
-        ).normalized()
-    }
+    // Historical fixture for the native interpolation. RAWmax now uses a different table.
+    private fun p0Points() = listOf(
+        PhotonDenoisePoint(
+            5f,
+            listOf(0.60f, 0.45f, 0.30f, 0.15f, 0.15f),
+            listOf(-1f, -1f, -1f, 0f, 0f),
+            listOf(0.05f, 0f, 0f, 0.05f, 0f),
+        ),
+        PhotonDenoisePoint(
+            20f,
+            listOf(0.35f, 0.20f, 0.10f, 0.50f, 0f),
+            listOf(-1f, -1f, 0f, -1f, 0f),
+            listOf(0.05f, -1f, 0f, 0f, -1f),
+        ),
+        PhotonDenoisePoint(
+            40f,
+            listOf(0.65f, 0.35f, 0.35f, 0.20f, 0.05f),
+            List(5) { 0f },
+            listOf(0f, 0.05f, 0f, 0f, 0f),
+        ),
+    )
 
     @Test
     fun p0NodeLookupAndInterpolationMatchOriginalArm64Bits() {
@@ -81,8 +67,9 @@ class MgcFullResolutionDenoiseTest {
             floatArrayOf(0.0375f, -0.75f, 0f, 0f, -0.75f),
             floatArrayOf(0f, 0.0375f, 0f, 0f, 0f),
         )
-        p0Points().forEachIndexed { index, point ->
-            val actual = scaleP0(point.tuning)
+        val points = p0Points()
+        points.forEachIndexed { index, point ->
+            val actual = scaleP0(MgcFullResolutionDenoise.interpolateTuning(point.snr, points))
             assertArrayEquals(expectedStrength[index], actual.strength, 1e-7f)
             assertArrayEquals(expectedRevert[index], actual.revertFactor, 0f)
             assertArrayEquals(expectedOutlier[index], actual.outlierDistance, 1e-7f)
@@ -104,35 +91,17 @@ class MgcFullResolutionDenoiseTest {
         assertArrayEquals(at(5f).strength, at(0f).strength, 0f)
         assertArrayEquals(at(40f).strength, at(60f).strength, 0f)
         // Interpolating cannot modify the stored nodes for the next frame.
-        assertArrayEquals(floatArrayOf(-1f, -1f, -1f, 0f, 0f), points[0].tuning.revertFactor, 0f)
+        assertArrayEquals(floatArrayOf(-1f, -1f, -1f, 0f, 0f), points[0].revertFactor.toFloatArray(), 0f)
     }
 
-    private fun p0Points(): List<MgcFullResolutionDenoise.TuningPoint> {
-        val defaults = agcP0Fixture
-        return listOf(5f, 20f, 40f).map { snr ->
-            MgcFullResolutionDenoise.TuningPoint(
-                snr,
-                MgcFullResolutionDenoise.applySabreLumaNodeOverrides(
-                    tuning = MgcFullResolutionDenoise.Tuning(FloatArray(5) { 9f }, FloatArray(5), FloatArray(5) { 9f }),
-                    snr = snr,
-                    nodes = defaults.sabreLumaNodes,
-                    revertNodes = defaults.sabreLumaRevertNodes,
-                    outlierNodes = defaults.sabreLumaOutlierNodes,
-                ),
-            )
-        }
-    }
-
-    private fun scaleP0(tuning: MgcFullResolutionDenoise.Tuning): MgcFullResolutionDenoise.Tuning {
-        val defaults = agcP0Fixture
-        return MgcFullResolutionDenoise.applyCoreDenoiseScales(
+    private fun scaleP0(tuning: MgcFullResolutionDenoise.Tuning): MgcFullResolutionDenoise.Tuning =
+        MgcFullResolutionDenoise.applyCoreDenoiseScales(
             tuning = tuning,
             globalStrengthScale = 1f,
-            strengthLevelScales = defaults.lumaStrengthScale.toFloatArray(),
-            revertLevelScales = defaults.detailReconstructionScale.toFloatArray(),
-            outlierLevelScales = defaults.outlierRejectionScale.toFloatArray(),
+            strengthLevelScales = floatArrayOf(2.5f, 2.5f, 2.5f, 2.5f, 1.25f),
+            revertLevelScales = FloatArray(5) { 2f },
+            outlierLevelScales = FloatArray(5) { 0.75f },
         )
-    }
 
     @Test
     fun userAdjustmentNoiseModelMapsCamera2CfaPhasesToCanonicalRgb() {
@@ -167,20 +136,16 @@ class MgcFullResolutionDenoiseTest {
     }
 
     @Test
-    fun lumaStrengthScalesChangeOnlyFiveLevelStrengthFields() {
+    fun captureStrengthScalesOnlyStrengthFields() {
         val original = MgcFullResolutionDenoise.Tuning(
             strength = floatArrayOf(1f, 2f, 3f, 4f, 5f),
             revertFactor = floatArrayOf(6f, 7f, 8f, 9f, 10f),
             outlierDistance = floatArrayOf(11f, 12f, 13f, 14f, 15f),
         )
 
-        val patched = MgcFullResolutionDenoise.applyLumaStrengthScales(
-            tuning = original,
-            globalScale = 0.5f,
-            levelScales = floatArrayOf(2f, 2f, 2f, 2f, 3f),
-        )
+        val patched = MgcFullResolutionDenoise.applyStrengthScale(original, 0.5f)
 
-        assertArrayEquals(floatArrayOf(1f, 2f, 3f, 4f, 7.5f), patched.strength, 0f)
+        assertArrayEquals(floatArrayOf(0.5f, 1f, 1.5f, 2f, 2.5f), patched.strength, 0f)
         assertArrayEquals(original.revertFactor, patched.revertFactor, 0f)
         assertArrayEquals(original.outlierDistance, patched.outlierDistance, 0f)
     }
@@ -204,51 +169,6 @@ class MgcFullResolutionDenoiseTest {
         assertArrayEquals(floatArrayOf(1f, 2f, 3f, 4f, 7.5f), patched.strength, 0f)
         assertArrayEquals(floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 3f), patched.revertFactor, 0f)
         assertArrayEquals(floatArrayOf(12f, 16f, 20f, 24f, 35f), patched.outlierDistance, 0f)
-    }
-
-    @Test
-    fun sabreLumaOverridesReplaceTuningNodeBeforeInterpolation() {
-        val original = MgcFullResolutionDenoise.Tuning(
-            strength = floatArrayOf(1f, 2f, 3f, 4f, 5f),
-            revertFactor = FloatArray(5) { 6f },
-            outlierDistance = FloatArray(5) { 7f },
-        )
-        val nodes = PhotonSabreLumaTuningNodes(
-            snr5 = PhotonPyramidOverrides(0.8f, null, 0.5f, null, 0.7f),
-        )
-
-        val patched = MgcFullResolutionDenoise.applySabreLumaNodeOverrides(
-            tuning = original,
-            snr = PhotonSabreLumaTuningNodes.SNR_5,
-            nodes = nodes,
-        )
-
-        assertArrayEquals(floatArrayOf(0.8f, 2f, 0.5f, 4f, 0.7f), patched.strength, 0f)
-        assertArrayEquals(original.revertFactor, patched.revertFactor, 0f)
-        assertArrayEquals(original.outlierDistance, patched.outlierDistance, 0f)
-    }
-
-    @Test
-    fun fusionCorrelationControlScalesSpectrumNotNoiseCoefficients() {
-        val identity = MgcFullResolutionDenoise.applyFusionCorrelationScale(
-            correlation = null,
-            scale = 0.5f,
-            enabled = true,
-        )
-        assertArrayEquals(FloatArray(128) { 0.5f }, requireNotNull(identity), 0f)
-
-        val untouched = FloatArray(128) { 2f }
-        assertArrayEquals(
-            untouched,
-            requireNotNull(
-                MgcFullResolutionDenoise.applyFusionCorrelationScale(
-                    correlation = untouched,
-                    scale = 0.5f,
-                    enabled = false,
-                ),
-            ),
-            0f,
-        )
     }
 
     private fun metadata(

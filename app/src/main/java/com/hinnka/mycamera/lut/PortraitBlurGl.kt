@@ -2,6 +2,7 @@ package com.hinnka.mycamera.lut
 
 import android.opengl.GLES30
 import com.hinnka.mycamera.preview.PortraitFace
+import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.processor.LensBlurParams
 import com.hinnka.mycamera.utils.PLog
 
@@ -39,9 +40,11 @@ internal class PortraitBlurGl(private val logTag: String) {
     private var apertureSpread = 1f
 
     fun setAperture(aperture: Float) {
-        val params = LensBlurParams.forAperture(aperture)
+        // Shape style does not matter for the viewfinder; only the amount does.
+        val params = LensBlurParams.forAperture(aperture, BokehStyle.DEFAULT)
         apertureAmount = params.blurAmount
-        apertureSpread = params.radiusGain.coerceAtMost(MAX_APERTURE_SPREAD)
+        // Apertures wider than full amount spread the blur further, as the saved photo's renderer once did.
+        apertureSpread = (FULL_AMOUNT_F_NUMBER / aperture).coerceIn(1f, MAX_APERTURE_SPREAD)
     }
 
     // One eased face per slot; a slot is free while its presence is 0.
@@ -365,6 +368,7 @@ internal class PortraitBlurGl(private val logTag: String) {
         const val FADE = 0.18f
         // Wider spacing of the nine blur taps would break the blur into separate copies.
         const val MAX_APERTURE_SPREAD = 2f
+        private const val FULL_AMOUNT_F_NUMBER = 1.2f
         const val FADE_OUT_FLOOR = 0.01f
         // The blur reaches full strength this far outside the sharp shapes, in their radii.
         const val FEATHER = 0.3f

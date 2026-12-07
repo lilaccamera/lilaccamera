@@ -1,9 +1,12 @@
 package com.hinnka.mycamera.camera
 
 import android.graphics.Rect
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
 import android.util.Range
 import android.util.Size
 import com.hinnka.mycamera.processor.MgcRawMaxMode
+import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.video.CaptureMode
@@ -201,7 +204,8 @@ data class CameraInfo(
     val baseCameraId: String? = null, // 虚拟镜头对应的真实物理镜头 ID
     val iszZoomRatio: Float = 1f, // ISZ 虚拟倍率
     val rawBlackBorderCrop: RawBlackBorderCrop = RawBlackBorderCrop(), // RAW 原始分辨率黑边裁切像素
-    val minimumFocusDistance: Float = 0f // 最小对焦距离 (diopters, 0 = infinity only)
+    val minimumFocusDistance: Float = 0f, // 最小对焦距离 (diopters, 0 = infinity only)
+    val sensorSizeGroup: PhotonSensorSizeGroup? = null, // 传感器物理尺寸分组 (small / medium / large)
 ) {
     fun getOpenCameraId(): String {
         if (!isVirtualIszLens) return logicalCameraId ?: cameraId
@@ -277,6 +281,11 @@ data class WhiteBalanceGains(
     val blue: Float
 )
 
+data class ManualWhiteBalanceMatrix(
+    val gains: RggbChannelVector,
+    val transform: ColorSpaceTransform,
+)
+
 /**
  * 相机状态数据类
  */
@@ -301,17 +310,21 @@ data class CameraState(
 
     val awbMode: Int = 1, // 自动白平衡模式
     val awbTemperature: Int = 5000, // 色温 (K)
+    val manualWhiteBalanceMatrix: ManualWhiteBalanceMatrix? = null,
     val actualAwbTemperature: Int? = null, // 相机当前实际/估算色温 (K)
     val actualAwbTint: Int? = null,
     val actualAwbGains: WhiteBalanceGains? = null,
     val canAdjustWhiteBalance: Boolean = false,
     val supportsCctWhiteBalance: Boolean = false,
-    val awbTemperatureMin: Int = 2000,
-    val awbTemperatureMax: Int = 8000,
+    val awbTemperatureMin: Int = CameraWhiteBalanceCalibration.MIN_TEMPERATURE,
+    val awbTemperatureMax: Int = CameraWhiteBalanceCalibration.MAX_TEMPERATURE,
 
     // 测光模式
     val meteringMode: MeteringMode = MeteringMode.SYSTEM_DEFAULT,
 
+    val physicalAperture: Float? = null,
+    val requestedPhysicalAperture: Float? = null,
+    val availableApertures: List<Float> = emptyList(),
     val isVirtualApertureEnabled: Boolean = false,
     /** Portrait on the mode dial: Photo with a face-aware viewfinder and a background blur after the shot. */
     val isPortraitMode: Boolean = false,
@@ -325,7 +338,6 @@ data class CameraState(
     val nightSteadying: Boolean = false,
     /** The plan of the Night shot under way; kept until the next press. */
     val nightShotPlan: NightCapturePlan? = null,
-    val physicalAperture: Float = 2.0f, // 物理光圈值
     val virtualAperture: Float = 2.0f,  // 虚拟光圈值 (f-number)
     // 对焦
     val isAutoFocus: Boolean = true,
@@ -337,7 +349,10 @@ data class CameraState(
     val focusPoint: Pair<Float, Float>? = null, // normalized coordinates (0-1)
     // 非空表示用户拖出了独立测光点；为空时测光遵循所选模式和对焦点。
     val meteringPoint: Pair<Float, Float>? = null,
+    val eyeMeteringPoint: Pair<Float, Float>? = null,
     val supportsPointMetering: Boolean = false,
+    val supportsManualSensorExposure: Boolean = false,
+    val rawAdaptiveMeteringEnabled: Boolean = false,
     val focusPointSource: FocusPointSource = FocusPointSource.MANUAL,
     val isFocusLocked: Boolean = false,
     val isFocusing: Boolean = false,
@@ -393,10 +408,15 @@ data class CameraState(
     val isRawSupported: Boolean = false,
     /** False on cameras that cannot take manual ISO or shutter (no MANUAL_SENSOR, e.g. the XZ1 Compact front camera). */
     val isManualSensorSupported: Boolean = true,
+    val ultraHighResolutionSupported: Boolean = false,
+    val ultraHighResolutionEnabled: Boolean = false,
+    val ultraHighResolutionFrameCount: Int = MultiFrameConfig.DEFAULT_ULTRA_HIGH_RESOLUTION_FRAME_COUNT,
+    val ultraHighResolutionFrameCountsByCameraId: Map<String, Int> = emptyMap(),
     val rawCfaCorrectionModes: Map<String, String> = emptyMap(),
     val multiFrameOutputScale: Float? = null,
     val jpgMultiFrameDenoiseFrameCount: Int = MultiFrameConfig.DEFAULT_DENOISE_FRAME_COUNT,
     val hdrPlusFrameCount: Int = MultiFrameConfig.DEFAULT_HDR_PLUS_FRAME_COUNT,
+    val hdrPlusFrameCountsByCameraId: Map<String, Int> = emptyMap(),
     val hdrPlusMergeMode: MgcRawMaxMode = MgcRawMaxMode.DEFAULT,
     val useJpgMaxHdrComposition: Boolean = false,
     val zeroShutterLag: Boolean = true,
@@ -442,8 +462,40 @@ data class CameraState(
     val effectiveMeteringMode: MeteringMode
         get() = if (meteringPoint != null) MeteringMode.SPOT else meteringMode
 
+    val canSetMeteringPoint: Boolean
+        get() = supportsPointMetering ||
+            (isRawCaptureEnabled && rawAdaptiveMeteringEnabled) ||
+            (supportsManualSensorExposure && !isAutoExposure && (isIsoAuto || isShutterSpeedAuto))
+
+    val isRawCaptureEnabled: Boolean
+        get() = captureMode == CaptureMode.PHOTO && (ultraHighResolutionEnabled || (useRaw && isRawSupported))
+
+    val isProfessionalMode: Boolean
+        get() = isRawCaptureEnabled
+
+    val isLivePhotoEnabled: Boolean
+        get() = captureMode == CaptureMode.PHOTO && useLivePhoto && !ultraHighResolutionEnabled
+
+    val isPhotoPreviewStabilizationEnabled: Boolean
+        get() = photoPreviewStabilizationEnabled && !ultraHighResolutionEnabled
+
+    val isApertureAdjustable: Boolean
+        get() = availableApertures.size > 1
+
+    val isApertureAuto: Boolean
+        get() = requestedPhysicalAperture == null
+
     val meteringReferencePoint: Pair<Float, Float>?
         get() = meteringPoint ?: focusPoint?.takeIf { focusPointSource == FocusPointSource.MANUAL }
+
+    val previewMeteringUsesEye: Boolean
+        get() = eyeMeteringPoint != null
+
+    val previewMeteringPoint: Pair<Float, Float>?
+        get() = eyeMeteringPoint ?: meteringReferencePoint
+
+    val previewMeteringMode: MeteringMode
+        get() = if (previewMeteringUsesEye) meteringMode else effectiveMeteringMode
 
     companion object {
         const val MAX_PHOTO_PREVIEW_SHUTTER_SPEED_NS = 1_000_000_000L / 15
@@ -454,7 +506,7 @@ data class CameraState(
      * 是否全自动曝光
      */
     val isAutoExposure: Boolean
-        get() = isIsoAuto && isShutterSpeedAuto
+        get() = isIsoAuto && isShutterSpeedAuto && isApertureAuto
 
     /** Night stacks every shot, whether or not Photo mode's multi-frame setting is on. */
     private val nightStacks: Boolean
@@ -473,30 +525,47 @@ data class CameraState(
         get() = if (nightStacks) !nightFast else frontAccurateColour
 
     val isMultiFrameEnabled: Boolean
-        get() = (multiFrameOutputScale != null || nightStacks) &&
-            (!useRaw || (isRawSupported && isRawMultiFrameSupported && normalizedHdrPlusFrameCount > 1))
+        get() = if (ultraHighResolutionEnabled) {
+            normalizedUltraHighResolutionFrameCount > 1
+        } else {
+            (multiFrameOutputScale != null || nightStacks) &&
+                (!useRaw || (isRawSupported && isRawMultiFrameSupported && normalizedHdrPlusFrameCount > 1))
+        }
+
+    private val currentSensorSizeKey: String?
+        get() = getCurrentCameraInfo()?.sensorSizeGroup?.key
 
     // A single RAW frame uses the ordinary capture and development path.
     // Resolve the configured count without depending on the multi-frame enablement above.
     private val normalizedHdrPlusFrameCount: Int
         get() = MultiFrameConfig.normalizeHdrPlusFrameCount(
-            hdrPlusFrameCount,
+            hdrPlusFrameCountsByCameraId[currentCameraId]
+                ?: currentSensorSizeKey?.let(hdrPlusFrameCountsByCameraId::get)
+                ?: hdrPlusFrameCount,
             bracketExposureEnabled = hdrPlusMergeMode.supportsBracketExposure &&
                 hdrPlusBracketExposureEnabled,
         )
 
-    // The RAW stacker only supports the standard 2x2 Bayer lattice. Resolve this
-    // from the current lens so lens switches retain the user's multi-frame settings.
+    // Expanded CFA is enabled for the dedicated Ultra HD fusion session, which
+    // provides a consistent native CFA and a bounded, same-exposure burst.
     val isRawMultiFrameSupported: Boolean
-        get() = RawCfaCorrection.patternFromMode(rawCfaCorrectionModes[currentCameraId])
-            ?.let { !RawMetadata.isQuadBayer(it) } ?: true
+        get() = ultraHighResolutionEnabled ||
+            RawCfaCorrection.patternFromMode(rawCfaCorrectionModes[currentCameraId])
+                ?.let { !RawMetadata.isQuadBayer(it) } != false
+
+    private val normalizedUltraHighResolutionFrameCount: Int
+        get() = MultiFrameConfig.normalizeUltraHighResolutionFrameCount(
+            ultraHighResolutionFrameCountsByCameraId[currentCameraId]
+                ?: currentSensorSizeKey?.let(ultraHighResolutionFrameCountsByCameraId::get)
+                ?: ultraHighResolutionFrameCount,
+        )
 
     /** Whether capture itself needs a Camera2 multi-request sequence. */
     val requiresMultiFrameCaptureSequence: Boolean
         get() = isMultiFrameEnabled && activeMultiFrameCount > 1
 
     val isJpgMaxEnabled: Boolean
-        get() = isMultiFrameEnabled && !useRaw
+        get() = isMultiFrameEnabled && !useRaw && !ultraHighResolutionEnabled
 
     val isJpgMaxHdrEnabled: Boolean
         get() = isJpgMaxEnabled && useJpgMaxHdrComposition && !nightStacks && !bracketBlockedBySize &&
@@ -507,14 +576,15 @@ data class CameraState(
         get() = photoResolutionCapMp == 0 && photoResolutionAdjustable && getCurrentCameraInfo()?.lensType != LensType.FRONT
 
     val isRawMaxEnabled: Boolean
-        get() = isMultiFrameEnabled && useRaw
+        get() = isMultiFrameEnabled && (useRaw || ultraHighResolutionEnabled)
 
     val isHdrPlusBracketExposureEnabled: Boolean
-        get() = isRawMaxEnabled && hdrPlusMergeMode.supportsBracketExposure &&
+        get() = !ultraHighResolutionEnabled && isRawMaxEnabled && hdrPlusMergeMode.supportsBracketExposure &&
             hdrPlusBracketExposureEnabled
 
     val activeMultiFrameCount: Int
         get() = when {
+            ultraHighResolutionEnabled -> normalizedUltraHighResolutionFrameCount
             isJpgMaxEnabled && nightStacks -> MultiFrameConfig.normalizeDenoiseFrameCount(
                 nightShotPlan?.frames ?: nightFrames
             )

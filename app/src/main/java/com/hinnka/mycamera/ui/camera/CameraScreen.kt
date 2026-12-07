@@ -317,9 +317,11 @@ fun CameraScreen(
     val portraitBokehStyle by preferenceValue { BokehStyle.fromPersistedName(it.portraitBokehStyle) }
     val eyeFocusEnabled by preferenceValue { it.eyeFocusEnabled }
     val keepScreenOn by preferenceValue { it.keepScreenOn }
-    val currentLutId by viewModel.currentLutId.collectAsState()
+    val lookSelection by viewModel.lutLookSelection.collectAsState()
+    val currentLutId = lookSelection.lutId
+    val currentLutLook by viewModel.currentLutLook.collectAsState()
     val lutSwipeState = rememberLutSwipeState()
-    val currentRecipeParams by viewModel.currentRecipeParams.collectAsState()
+    val currentRecipeParams = currentLutLook.recipe
     val activePresetId by preferenceValue { it.activePresetId }
     val activePresetModified by viewModel.isActivePresetModified.collectAsState()
     val customPresets by preferenceValue { it.customPresets }
@@ -350,6 +352,7 @@ fun CameraScreen(
     val rawDcpId by preferenceValue { it.rawDcpId }
     val rawDcpIdsByLens by preferenceValue { it.rawDcpIdsByLens }
     val rawHncsFilmCurveMode by preferenceValue { it.rawHncsFilmCurveMode }
+    val rawExposureCompensation by preferenceValue { it.rawExposureCompensation }
     val rawColorEngine by preferenceValue { it.rawRenderingEngine }
     val rawToneMappingParameters by preferenceValue { it.rawToneMappingParameters }
     val rawSpectralFilmStock by preferenceValue { it.rawSpectralFilmStock }
@@ -685,7 +688,7 @@ fun CameraScreen(
                         processedBitmap = if (animationStyle == DevelopAnimationStyle.INSTANT_PRINT) {
                             viewModel.renderCaptureAnimationFrame(bitmap, metadata)
                         } else {
-                            viewModel.applyLut(bitmap)
+                            viewModel.applyCaptureLook(bitmap, metadata)
                         }
                         processedBitmap.copyForCaptureAnimation()?.let {
                             captureAnimationSnapshot = CaptureAnimationSnapshot(
@@ -1728,116 +1731,122 @@ fun CameraScreen(
                     // 相机准备完成后再创建 Surface，首次只打开最终选中的镜头。
                     val surfaceBounds = previewSurfaceBounds.takeIf { state.captureMode == CaptureMode.PHOTO }
                     if (isCameraPrepared && (surfaceBounds != null || state.captureMode != CaptureMode.PHOTO)) {
-                        CameraPreviewGL(
-                            aspectRatio = previewAspectRatio,
-                            previewSize = previewSize,
-                            captureSize = state.currentCaptureSize,
-                            captureMode = state.captureMode,
-                            sensorOrientation = state.getCurrentCameraInfo()?.sensorOrientation
-                                ?: 0,
-                            lensFacing = if (state.getCurrentCameraInfo()?.lensFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT) 0 else 1,
-                            calibrationOffset = calibrationOffset,
-                            baselineLut = viewModel.currentBaselineLutConfig,
-                            currentLut = viewModel.currentLutConfig,
-                            enginePreviewPlan = viewModel.currentEnginePreviewPlan,
-                            baselineColorRecipeParams = currentBaselineRecipeParams,
-                            colorRecipeParams = previewRecipeParamsOverride ?: currentRecipeParams,
-                            focusPoint = state.focusPoint,
-                            meteringPoint = state.meteringPoint,
-                            // Only Spot metering's circle can be pulled off the focus frame.
-                            canMoveMeteringPoint = state.supportsPointMetering && state.meteringMode == MeteringMode.SPOT &&
-                                !state.isCapturing && activePanel == ActivePanel.NONE,
-                            meteringCircleMode = if (state.supportsPointMetering) state.meteringMode else MeteringMode.SYSTEM_DEFAULT,
-                            onMeteringPointMove = viewModel::moveMeteringPoint,
-                            onFocusPointMove = viewModel::moveFocusPoint,
-                            onMeteringPointMerge = viewModel::mergeMeteringPoint,
-                            focusPointSource = state.focusPointSource,
-                            isFocusLocked = state.isFocusLocked,
-                            isFocusing = state.isFocusing,
-                            focusSuccess = state.focusSuccess,
-                            fixedFocus = !state.supportsPointAutoFocus,
-                            focusHeld = state.shutterKeyHeld,
-                            onFocusIdle = viewModel::unlockFocus,
-                            subjectOverlay = subjectOverlay,
-                            smileScore = smileScore?.score,
-                            smileThreshold = viewModel.smileThreshold,
-                            meteringMode = state.effectiveMeteringMode,
-                            onSurfaceTextureReady = { surfaceTexture ->
-                                if (previewSurfaceTexture == null) com.hinnka.mycamera.utils.PLog.i(com.hinnka.mycamera.viewmodel.THUMB_MOTION, "preview surface attached")
-                                previewSurfaceTexture = surfaceTexture
-                            },
-                            onSurfaceDestroyed = { surfaceTexture ->
-                                if (previewSurfaceTexture === surfaceTexture) {
-                                    previewSurfaceTexture = null
-                                }
-                                viewModel.closeCamera(surfaceTexture)
-                            },
-                            onTap = { x, y, w, h ->
-                                // Quick settings, the everyday row and an open ruler close and the tap still focuses;
-                                // the manual values stay (only a swipe down hides them). Other panels only close.
-                                lowLightOffer.dismiss()
-                                everydayRowShown = false
-                                showParameterRuler = false
-                                scrubRulerShown = false
-                                if (activePanel == ActivePanel.SETTINGS) activePanel = ActivePanel.NONE
-                                if (activePanel != ActivePanel.NONE) {
-                                    activePanel = ActivePanel.NONE
+                        // Its own method: the screen body has outgrown one dex method's registers.
+                        SeparateComposition {
+                            CameraPreviewGL(
+                                aspectRatio = previewAspectRatio,
+                                previewSize = previewSize,
+                                captureSize = state.currentCaptureSize,
+                                captureMode = state.captureMode,
+                                sensorOrientation = state.getCurrentCameraInfo()?.sensorOrientation
+                                    ?: 0,
+                                lensFacing = if (state.getCurrentCameraInfo()?.lensFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT) 0 else 1,
+                                calibrationOffset = calibrationOffset,
+                                frameOpticalInversionResolver = viewModel::isFrameOpticallyInverted,
+                                baselineLut = viewModel.currentBaselineLutConfig,
+                                currentLut = currentLutLook.config,
+                                enginePreviewSettings = viewModel.currentEnginePreviewSettings,
+                                baselineColorRecipeParams = currentBaselineRecipeParams,
+                                colorRecipeParams = previewRecipeParamsOverride ?: currentRecipeParams,
+                                focusPoint = state.focusPoint,
+                                meteringPoint = state.meteringPoint,
+                                // Only Spot metering's circle can be pulled off the focus frame.
+                                canMoveMeteringPoint = state.supportsPointMetering && state.meteringMode == MeteringMode.SPOT &&
+                                    !state.isCapturing && activePanel == ActivePanel.NONE,
+                                meteringCircleMode = if (state.supportsPointMetering) state.meteringMode else MeteringMode.SYSTEM_DEFAULT,
+                                onMeteringPointMove = viewModel::moveMeteringPoint,
+                                onFocusPointMove = viewModel::moveFocusPoint,
+                                onMeteringPointMerge = viewModel::mergeMeteringPoint,
+                                focusPointSource = state.focusPointSource,
+                                isFocusLocked = state.isFocusLocked,
+                                isFocusing = state.isFocusing,
+                                focusSuccess = state.focusSuccess,
+                                fixedFocus = !state.supportsPointAutoFocus,
+                                focusHeld = state.shutterKeyHeld,
+                                onFocusIdle = viewModel::unlockFocus,
+                                subjectOverlay = subjectOverlay,
+                                smileScore = smileScore?.score,
+                                smileThreshold = viewModel.smileThreshold,
+                                previewMeteringPoint = state.previewMeteringPoint,
+                                previewMeteringMode = state.previewMeteringMode,
+                                previewMeteringUsesEye = state.previewMeteringUsesEye,
+                                onSurfaceTextureReady = { surfaceTexture ->
+                                    if (previewSurfaceTexture == null) com.hinnka.mycamera.utils.PLog.i(com.hinnka.mycamera.viewmodel.THUMB_MOTION, "preview surface attached")
+                                    previewSurfaceTexture = surfaceTexture
+                                },
+                                onSurfaceDestroyed = { surfaceTexture ->
+                                    if (previewSurfaceTexture === surfaceTexture) {
+                                        previewSurfaceTexture = null
+                                    }
+                                    viewModel.closeCamera(surfaceTexture)
+                                },
+                                onTap = { x, y, w, h ->
+                                    // Quick settings, the everyday row and an open ruler close and the tap still focuses;
+                                    // the manual values stay (only a swipe down hides them). Other panels only close.
+                                    lowLightOffer.dismiss()
+                                    everydayRowShown = false
+                                    showParameterRuler = false
+                                    scrubRulerShown = false
+                                    if (activePanel == ActivePanel.SETTINGS) activePanel = ActivePanel.NONE
+                                    if (activePanel != ActivePanel.NONE) {
+                                        activePanel = ActivePanel.NONE
+                                    } else {
+                                        viewModel.focusOnPoint(x, y, w, h)
+                                    }
+                                },
+                                // No focus lock on the picture, as on a Sony camera: the camera key's half-press holds
+                                // focus and exposure, and manual values are the lasting lock.
+                                onLongPress = { _, _, _, _ ->
+                                    if (activePanel != ActivePanel.NONE) activePanel = ActivePanel.NONE
+                                },
+                                onHistogramUpdated = { viewModel.handleHistogramUpdate(it) },
+                                onMeteringUpdated = { w, l -> viewModel.handleMeteringUpdate(w, l) },
+                                onHighlightPointUpdated = { hx, hy ->
+                                    viewModel.handleHighlightPointUpdate(
+                                        hx,
+                                        hy
+                                    )
+                                },
+                                onEyeFocusInputAvailable = if (eyeFocusActive || portraitMaskActive || state.isPortraitMode || faceCheckReason != null) {
+                                    viewModel::handleEyeFocusInputUpdate
                                 } else {
-                                    viewModel.focusOnPoint(x, y, w, h)
-                                }
-                            },
-                            // No focus lock on the picture, as on a Sony camera: the camera key's half-press holds
-                            // focus and exposure, and manual values are the lasting lock.
-                            onLongPress = { _, _, _, _ ->
-                                if (activePanel != ActivePanel.NONE) activePanel = ActivePanel.NONE
-                            },
-                            onHistogramUpdated = { viewModel.handleHistogramUpdate(it) },
-                            onMeteringUpdated = { w, l -> viewModel.handleMeteringUpdate(w, l) },
-                            onHighlightPointUpdated = { hx, hy ->
-                                viewModel.handleHighlightPointUpdate(
-                                    hx,
-                                    hy
-                                )
-                            },
-                            onEyeFocusInputAvailable = if (eyeFocusActive || portraitMaskActive || state.isPortraitMode || faceCheckReason != null) {
-                                viewModel::handleEyeFocusInputUpdate
-                            } else {
-                                null
-                            },
-                            onFirstPreviewFrame = viewModel::onFirstPreviewFrame,
-                            onGLSurfaceViewReady = {
-                                viewModel.glSurfaceView = it
-                            },
-                            livePhotoRecorder = viewModel.livePhotoRecorder,
-                            videoLogProfile = state.videoConfig.logProfile,
-                            isEyeFocusBusy = viewModel.isEyeFocusBusy,
-                            isAutoFocus = state.isAutoFocus,
-                            focusPeakingEnabled = focusPeakingEnabled && !state.isHyperfocalFocusEnabled,
-                            stabilizationCoordinator = viewModel.realtimeStabilizationCoordinator,
-                            stabilizationInputSize = if (
-                                state.captureMode == CaptureMode.VIDEO &&
-                                state.videoConfig.stabilizationMode ==
-                                    VideoStabilizationMode.ENHANCED
-                            ) {
-                                state.videoCapabilities
-                                    .enhancedStabilizationInputSizesByResolution[
-                                        state.videoConfig.resolution
-                                    ] ?: previewSize
-                            } else {
-                                previewSize
-                            },
-                            photoPreviewStabilizationEnabled =
-                                state.photoPreviewStabilizationEnabled,
-                            videoPreviewStabilizationEnabled =
-                                state.videoConfig.stabilizationMode ==
-                                    VideoStabilizationMode.ENHANCED,
-                            videoPreviewStabilizationStrength =
-                                state.videoConfig.enhancedStabilizationStrength,
-                            videoPreviewStabilizationLookahead =
-                                state.videoConfig.enhancedStabilizationLookahead,
-                            surfaceBounds = surfaceBounds,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                                    null
+                                },
+                                onFirstPreviewFrame = viewModel::onFirstPreviewFrame,
+                                onGLSurfaceViewReady = {
+                                    viewModel.glSurfaceView = it
+                                },
+                                livePhotoRecorder = viewModel.livePhotoRecorder,
+                                videoLogProfile = state.videoConfig.logProfile,
+                                isEyeFocusBusy = viewModel.isEyeFocusBusy,
+                                isAutoFocus = state.isAutoFocus,
+                                focusPeakingEnabled = focusPeakingEnabled && !state.isHyperfocalFocusEnabled,
+                                stabilizationCoordinator = viewModel.realtimeStabilizationCoordinator,
+                                stabilizationInputSize = if (
+                                    state.captureMode == CaptureMode.VIDEO &&
+                                    state.videoConfig.stabilizationMode ==
+                                        VideoStabilizationMode.ENHANCED
+                                ) {
+                                    state.videoCapabilities
+                                        .enhancedStabilizationInputSizesByResolution[
+                                            state.videoConfig.resolution
+                                        ] ?: previewSize
+                                } else {
+                                    previewSize
+                                },
+                                photoPreviewStabilizationEnabled =
+                                    state.photoPreviewStabilizationEnabled,
+                                videoPreviewStabilizationEnabled =
+                                    state.videoConfig.stabilizationMode ==
+                                        VideoStabilizationMode.ENHANCED,
+                                videoPreviewStabilizationStrength =
+                                    state.videoConfig.enhancedStabilizationStrength,
+                                videoPreviewStabilizationLookahead =
+                                    state.videoConfig.enhancedStabilizationLookahead,
+                                surfaceBounds = surfaceBounds,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
 
                     // Black at start-up until the camera's first frame, then a quick fade-in. Later switches
@@ -2695,153 +2704,157 @@ fun CameraScreen(
         // Quick settings: a sheet from the bottom, opened by Q.
         // Back closes it instead of leaving the camera.
         BackHandler(enabled = activePanel == ActivePanel.SETTINGS) { activePanel = ActivePanel.NONE }
-        CameraTopSheet(
-            visible = activePanel == ActivePanel.SETTINGS,
-            captureMode = state.captureMode,
-            flashMode = state.flashMode,
-            onFlashToggle = { viewModel.toggleFlash() },
-            timerSeconds = state.timerSeconds,
-            onTimerToggle = { viewModel.toggleTimer() },
-            smileThreshold = viewModel.smileThreshold,
-            onSmileToggle = { viewModel.toggleSmile() },
-            useLivePhoto = useLivePhoto,
-            onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
-            aspectRatio = state.aspectRatio,
-            topSheetAspectRatios = topSheetAspectRatios,
-            aspectRatioChangeRestartsCamera = viewModel::aspectRatioChangeRestartsCamera,
-            onAspectRatioChange = {
-                if (it != state.aspectRatio) {
-                    runPreviewTransition(restartsCamera = viewModel.aspectRatioChangeRestartsCamera(it)) {
-                        viewModel.setAspectRatio(it)
+        // Its own method: the screen body has outgrown one dex method's registers.
+        SeparateComposition {
+            CameraTopSheet(
+                visible = activePanel == ActivePanel.SETTINGS,
+                captureMode = state.captureMode,
+                flashMode = state.flashMode,
+                onFlashToggle = { viewModel.toggleFlash() },
+                timerSeconds = state.timerSeconds,
+                onTimerToggle = { viewModel.toggleTimer() },
+                smileThreshold = viewModel.smileThreshold,
+                onSmileToggle = { viewModel.toggleSmile() },
+                useLivePhoto = useLivePhoto,
+                onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
+                aspectRatio = state.aspectRatio,
+                topSheetAspectRatios = topSheetAspectRatios,
+                aspectRatioChangeRestartsCamera = viewModel::aspectRatioChangeRestartsCamera,
+                onAspectRatioChange = {
+                    if (it != state.aspectRatio) {
+                        runPreviewTransition(restartsCamera = viewModel.aspectRatioChangeRestartsCamera(it)) {
+                            viewModel.setAspectRatio(it)
+                        }
                     }
-                }
-            },
-            videoConfig = state.videoConfig,
-            videoCapabilities = state.videoCapabilities,
-            onVideoResolutionClick = { cycleVideoResolution(state)?.let(viewModel::setVideoResolution) },
-            onVideoFpsClick = { cycleVideoFps(state)?.let(viewModel::setVideoFps) },
-            onVideoTorchToggle = { videoTorchEnabled = !state.videoConfig.torchEnabled },
-            onVideoStabilizationModeChange = viewModel::setVideoStabilizationMode,
-            slowMotionAvailable = state.slowMotion.available && !state.videoRecordingState.isRecording,
-            slowMotionEnabled = state.slowMotion.enabled,
-            onSlowMotionToggle = { viewModel.setSlowMotionEnabled(!state.slowMotion.enabled) },
-            showHistogram = showHistogram,
-            onHistogramChange = { showHistogram = it },
-            videoAspectRatio = state.videoConfig.aspectRatio,
-            onVideoAspectRatioChange = { runPreviewTransition { viewModel.setVideoAspectRatio(it) } },
-            videoLogProfile = state.videoConfig.logProfile,
-            availableVideoLogProfiles = state.videoCapabilities.availableLogProfiles,
-            onVideoLogProfileChange = { viewModel.setVideoLogProfile(it) },
-            videoBitrate = state.videoConfig.bitrate,
-            onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
-            videoCodec = videoCodec,
-            onVideoCodecChange = { preferencesRepository.updateAsync { this.videoCodec = it } },
-            videoAudioInputId = state.videoConfig.audioInputId,
-            videoAudioInputOptions = videoAudioInputOptions,
-            onVideoAudioInputChange = { videoAudioInputId = it },
-            useRaw = useRaw && state.isRawSupported,
-            isRawSupported = state.isRawSupported,
-            rawDcpId = rawDcpId,
-            rawDcpIdsByLens = rawDcpIdsByLens,
-            rawDcpLensOptions = rawDcpLensOptions(state.availableCameras),
-            availableDcps = viewModel.availableDcps,
-            rawHncsFilmCurveMode = rawHncsFilmCurveMode,
-            rawRenderingEngine = rawColorEngine,
-            rawToneMappingParameters = rawToneMappingParameters,
-            rawSpectralFilmSelection = rawSpectralFilmSelection ?: SpectralFilmSelection(rawSpectralFilmStock ?: "kodak_portra_400"),
-            rawSpectralFilmPrint = rawSpectralFilmPrint ?: "kodak_portra_endura",
-            ultraHdrEnabled = ultraHdrEnabled,
-            onUltraHdrToggle = { preferencesRepository.updateAsync { this.ultraHdrGainMapEnabled = it } },
-            isFrontCamera = state.getCurrentCameraInfo()?.lensType == LensType.FRONT,
-            photoResolutionCapMp = state.photoResolutionCapMp,
-            frontPhotoResolutionCapMp = state.frontPhotoResolutionCapMp,
-            photoResolutionAdjustable = state.photoResolutionAdjustable,
-            onPhotoResolutionCapChange = viewModel::setPhotoResolutionCapMp,
-            onFrontPhotoResolutionCapChange = viewModel::setFrontPhotoResolutionCapMp,
-            frontAccurateColour = state.frontAccurateColour,
-            onFrontAccurateColourChange = viewModel::setFrontAccurateColour,
-            saveCameraJpeg = saveCameraJpeg,
-            onSaveCameraJpegChange = { saveCameraJpeg = it },
-            bracketing = useJpgMaxHdrComposition,
-            onBracketingChange = { useJpgMaxHdrComposition = it },
-            bracketBlockedBySize = state.bracketBlockedBySize,
-            isPortraitMode = state.isPortraitMode,
-            isNightMode = state.isNightMode,
-            portraitQuickBlur = portraitQuickBlur,
-            onPortraitQuickBlurChange = viewModel::setPortraitQuickBlur,
-            portraitBokehStyle = portraitBokehStyle,
-            onPortraitBokehStyleChange = viewModel::setPortraitBokehStyle,
-            onPortraitHelp = viewModel::showPortraitHelp,
-            onProHelp = viewModel::showProHelp,
-            onBasicsHelp = viewModel::showBasicsHelp,
-            onOpenSettingsAt = onOpenSettingsAt,
-            multiFrameCount = jpgMultiFrameCount,
-            onMultiFrameCountChange = { viewModel.setJpgMultiFrameDenoiseFrameCountAndEnable(it) },
-            hdrPlusFrameCount = hdrPlusFrameCount,
-            hdrPlusMinFrames = if (state.hdrPlusBracketExposureEnabled) MultiFrameConfig.MIN_HDR_PLUS_BRACKET_FRAME_COUNT
-            else MultiFrameConfig.MIN_HDR_PLUS_FRAME_COUNT,
-            onHdrPlusFrameCountChange = { viewModel.setHdrPlusFrameCount(it) },
-            hdrRatioLimit = mlAeMaxHdrRatio,
-            onHdrRatioLimitChange = { viewModel.setMlAeMaxHdrRatio(it) },
-            onRawDcpChange = { viewModel.setRawDcpId(it) },
-            onRawDcpIdsByLensChange = { viewModel.setRawDcpIdsByLens(it) },
-            onRawHncsFilmCurveModeChange = { viewModel.setRawHncsFilmCurveMode(it) },
-            onImportRawDcp = { dcpImportLauncher.launch(arrayOf("*/*")) },
-            onDeleteRawDcp = { dcp ->
-                viewModel.deleteRawDcp(dcp.id) { success ->
-                    android.widget.Toast.makeText(
-                        context,
-                        if (success) R.string.raw_dcp_delete_success else R.string.raw_dcp_delete_failed,
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
-            onRawColorEngineChange = { viewModel.setRawColorEngine(it) },
-            onRawToneMappingParametersChange = { preferencesRepository.updateAsync { this.rawToneMappingParameters = it } },
-            onRawSpectralFilmSelectionChange = { viewModel.setRawSpectralFilmSelection(it) },
-            onRawSpectralFilmPrintChange = { viewModel.setRawSpectralFilmPrint(it) },
-            rawFotufilmDocument = rawFotufilmDocument,
-            onRawFotufilmDocumentChange = { viewModel.setRawFotufilmDocument(it) },
-            meteringMode = state.meteringMode,
-            onMeteringModeChange = { viewModel.setMeteringMode(it) },
-            lensChoices = remember(state.availableCameras, state.getCurrentCameraInfo()?.lensType) {
-                quickLensChoices(state.availableCameras, state.getCurrentCameraInfo())
-            },
-            currentCameraId = state.getCurrentCameraInfo()?.cameraId,
-            onLensSelect = { switchToLensWithPreviewTransition(it) },
-            onFilterManageClick = {
-                activePanel = ActivePanel.NONE
-                onFilterManagementClick(null)
-            },
-            onFrameManageClick = {
-                activePanel = ActivePanel.NONE
-                onFrameManagementClick()
-            },
-            onPresetManageClick = {
-                activePanel = ActivePanel.NONE
-                onPresetManagementClick()
-            },
-            onToolboxClick = {
-                activePanel = ActivePanel.NONE
-                onToolboxClick()
-            },
-            onMoreSettingsClick = {
-                activePanel = ActivePanel.NONE
-                onSettingsClick()
-            },
-            useJpgMax = useJpgMax,
-            onJpgMaxToggle = {
-                viewModel.setUseJpgMax(it)
-            },
-            useMultipleExposure = useMultipleExposure,
-            onMultipleExposureToggle = { viewModel.setUseMultipleExposure(it) },
-            multipleExposureCount = multipleExposureCount,
-            onMultipleExposureCountChange = { preferencesRepository.updateAsync { this.multipleExposureCount = it } },
-            onDismiss = { activePanel = ActivePanel.NONE },
-            everydayRowOnTop = everydayRowShown && activePanel == ActivePanel.NONE,
-            everydayRowOnTopModifier = Modifier.align(Alignment.TopCenter).padding(top = overlayTop),
-            modifier = Modifier.align(Alignment.BottomCenter)
-        )
+                },
+                videoConfig = state.videoConfig,
+                videoCapabilities = state.videoCapabilities,
+                onVideoResolutionClick = { cycleVideoResolution(state)?.let(viewModel::setVideoResolution) },
+                onVideoFpsClick = { cycleVideoFps(state)?.let(viewModel::setVideoFps) },
+                onVideoTorchToggle = { videoTorchEnabled = !state.videoConfig.torchEnabled },
+                onVideoStabilizationModeChange = viewModel::setVideoStabilizationMode,
+                slowMotionAvailable = state.slowMotion.available && !state.videoRecordingState.isRecording,
+                slowMotionEnabled = state.slowMotion.enabled,
+                onSlowMotionToggle = { viewModel.setSlowMotionEnabled(!state.slowMotion.enabled) },
+                showHistogram = showHistogram,
+                onHistogramChange = { showHistogram = it },
+                videoAspectRatio = state.videoConfig.aspectRatio,
+                onVideoAspectRatioChange = { runPreviewTransition { viewModel.setVideoAspectRatio(it) } },
+                videoLogProfile = state.videoConfig.logProfile,
+                availableVideoLogProfiles = state.videoCapabilities.availableLogProfiles,
+                onVideoLogProfileChange = { viewModel.setVideoLogProfile(it) },
+                videoBitrate = state.videoConfig.bitrate,
+                onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
+                videoCodec = videoCodec,
+                onVideoCodecChange = { preferencesRepository.updateAsync { this.videoCodec = it } },
+                videoAudioInputId = state.videoConfig.audioInputId,
+                videoAudioInputOptions = videoAudioInputOptions,
+                onVideoAudioInputChange = { videoAudioInputId = it },
+                useRaw = useRaw && state.isRawSupported,
+                isRawSupported = state.isRawSupported,
+                rawDcpId = rawDcpId,
+                rawDcpIdsByLens = rawDcpIdsByLens,
+                rawDcpLensOptions = rawDcpLensOptions(state.availableCameras),
+                availableDcps = viewModel.availableDcps,
+                rawHncsFilmCurveMode = rawHncsFilmCurveMode,
+                rawExposureCompensation = rawExposureCompensation,
+                rawRenderingEngine = rawColorEngine,
+                rawToneMappingParameters = rawToneMappingParameters,
+                rawSpectralFilmSelection = rawSpectralFilmSelection ?: SpectralFilmSelection(rawSpectralFilmStock ?: "kodak_portra_400"),
+                rawSpectralFilmPrint = rawSpectralFilmPrint ?: "kodak_portra_endura",
+                ultraHdrEnabled = ultraHdrEnabled,
+                onUltraHdrToggle = { preferencesRepository.updateAsync { this.ultraHdrGainMapEnabled = it } },
+                isFrontCamera = state.getCurrentCameraInfo()?.lensType == LensType.FRONT,
+                photoResolutionCapMp = state.photoResolutionCapMp,
+                frontPhotoResolutionCapMp = state.frontPhotoResolutionCapMp,
+                photoResolutionAdjustable = state.photoResolutionAdjustable,
+                onPhotoResolutionCapChange = viewModel::setPhotoResolutionCapMp,
+                onFrontPhotoResolutionCapChange = viewModel::setFrontPhotoResolutionCapMp,
+                frontAccurateColour = state.frontAccurateColour,
+                onFrontAccurateColourChange = viewModel::setFrontAccurateColour,
+                saveCameraJpeg = saveCameraJpeg,
+                onSaveCameraJpegChange = { saveCameraJpeg = it },
+                bracketing = useJpgMaxHdrComposition,
+                onBracketingChange = { useJpgMaxHdrComposition = it },
+                bracketBlockedBySize = state.bracketBlockedBySize,
+                isPortraitMode = state.isPortraitMode,
+                isNightMode = state.isNightMode,
+                portraitQuickBlur = portraitQuickBlur,
+                onPortraitQuickBlurChange = viewModel::setPortraitQuickBlur,
+                portraitBokehStyle = portraitBokehStyle,
+                onPortraitBokehStyleChange = viewModel::setPortraitBokehStyle,
+                onPortraitHelp = viewModel::showPortraitHelp,
+                onProHelp = viewModel::showProHelp,
+                onBasicsHelp = viewModel::showBasicsHelp,
+                onOpenSettingsAt = onOpenSettingsAt,
+                multiFrameCount = jpgMultiFrameCount,
+                onMultiFrameCountChange = { viewModel.setJpgMultiFrameDenoiseFrameCountAndEnable(it) },
+                hdrPlusFrameCount = hdrPlusFrameCount,
+                hdrPlusMinFrames = if (state.hdrPlusBracketExposureEnabled) MultiFrameConfig.MIN_HDR_PLUS_BRACKET_FRAME_COUNT
+                else MultiFrameConfig.MIN_HDR_PLUS_FRAME_COUNT,
+                onHdrPlusFrameCountChange = { viewModel.setHdrPlusFrameCount(it) },
+                hdrRatioLimit = mlAeMaxHdrRatio,
+                onHdrRatioLimitChange = { viewModel.setMlAeMaxHdrRatio(it) },
+                onRawDcpChange = { viewModel.setRawDcpId(it) },
+                onRawDcpIdsByLensChange = { viewModel.setRawDcpIdsByLens(it) },
+                onRawHncsFilmCurveModeChange = { viewModel.setRawHncsFilmCurveMode(it) },
+                onImportRawDcp = { dcpImportLauncher.launch(arrayOf("*/*")) },
+                onDeleteRawDcp = { dcp ->
+                    viewModel.deleteRawDcp(dcp.id) { success ->
+                        android.widget.Toast.makeText(
+                            context,
+                            if (success) R.string.raw_dcp_delete_success else R.string.raw_dcp_delete_failed,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                onRawColorEngineChange = { viewModel.setRawColorEngine(it) },
+                onRawToneMappingParametersChange = { preferencesRepository.updateAsync { this.rawToneMappingParameters = it } },
+                onRawSpectralFilmSelectionChange = { viewModel.setRawSpectralFilmSelection(it) },
+                onRawSpectralFilmPrintChange = { viewModel.setRawSpectralFilmPrint(it) },
+                rawFotufilmDocument = rawFotufilmDocument,
+                onRawFotufilmDocumentChange = { viewModel.setRawFotufilmDocument(it) },
+                meteringMode = state.meteringMode,
+                onMeteringModeChange = { viewModel.setMeteringMode(it) },
+                lensChoices = remember(state.availableCameras, state.getCurrentCameraInfo()?.lensType) {
+                    quickLensChoices(state.availableCameras, state.getCurrentCameraInfo())
+                },
+                currentCameraId = state.getCurrentCameraInfo()?.cameraId,
+                onLensSelect = { switchToLensWithPreviewTransition(it) },
+                onFilterManageClick = {
+                    activePanel = ActivePanel.NONE
+                    onFilterManagementClick(null)
+                },
+                onFrameManageClick = {
+                    activePanel = ActivePanel.NONE
+                    onFrameManagementClick()
+                },
+                onPresetManageClick = {
+                    activePanel = ActivePanel.NONE
+                    onPresetManagementClick()
+                },
+                onToolboxClick = {
+                    activePanel = ActivePanel.NONE
+                    onToolboxClick()
+                },
+                onMoreSettingsClick = {
+                    activePanel = ActivePanel.NONE
+                    onSettingsClick()
+                },
+                useJpgMax = useJpgMax,
+                onJpgMaxToggle = {
+                    viewModel.setUseJpgMax(it)
+                },
+                useMultipleExposure = useMultipleExposure,
+                onMultipleExposureToggle = { viewModel.setUseMultipleExposure(it) },
+                multipleExposureCount = multipleExposureCount,
+                onMultipleExposureCountChange = { preferencesRepository.updateAsync { this.multipleExposureCount = it } },
+                onDismiss = { activePanel = ActivePanel.NONE },
+                everydayRowOnTop = everydayRowShown && activePanel == ActivePanel.NONE,
+                everydayRowOnTopModifier = Modifier.align(Alignment.TopCenter).padding(top = overlayTop),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
 
         if (viewModel.showPortraitIntro) {
             PortraitGuide(
@@ -4169,3 +4182,8 @@ private fun ProModeUnavailableDialog(isFrontCamera: Boolean, onDismiss: () -> Un
 
 private const val LILAC_ROM_THREAD_URL =
     "https://xdaforums.com/t/rom-a16-lineageos-23-2-unofficial-lilac-stable.4797464/"
+
+
+/** Compiles [content] as a separate composable lambda, so it gets a method of its own. */
+@Composable
+private fun SeparateComposition(content: @Composable () -> Unit) = content()

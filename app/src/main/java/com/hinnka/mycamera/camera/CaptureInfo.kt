@@ -38,8 +38,6 @@ data class CaptureInfo(
     
     // 时间
     val captureTime: Long = System.currentTimeMillis(),
-    // Earliest retained Live Photo keyframe, kept until the asynchronous video export.
-    val livePhotoVideoStartTimestampUs: Long? = null,
     
     // GPS（可选）
     val latitude: Double? = null,
@@ -48,6 +46,10 @@ data class CaptureInfo(
 
     // 色彩空间
     val colorSpace: ColorSpace.Named = ColorSpace.Named.SRGB,
+    val isUltraHighResolutionRaw: Boolean = false,
+    val ultraHighResolutionCfaMode: String? = null,
+    val useDynamicRawWhiteLevel: Boolean = false,
+    val opticalCameraId: String? = null,
 ) {
     /**
      * 格式化曝光时间为可读字符串

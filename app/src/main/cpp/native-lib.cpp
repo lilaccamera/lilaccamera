@@ -27,10 +27,13 @@
 #include "dng_lossless_jpeg.h"
 #include "dng_memory.h"
 #include "dng_memory_stream.h"
+#include "dng_tag_codes.h"
+#include "dng_tag_types.h"
+#include "dng_tag_values.h"
 #include "libraw/libraw.h"
 #include "math_utils.h"
-#include "fixed_raw_calibration.h"
-#include "srgb_color_matrix_policy.h"
+#include "dng_warp_rectilinear.h"
+#include "sony_lens_correction.h"
 
 #ifndef LOG_TAG
 #define LOG_TAG "native-lib"
@@ -580,6 +583,7 @@ struct DngRawTagInfo {
   float asShotWhiteXY[2] = {0.0f, 0.0f};
   bool hasShadowScale = false;
   float shadowScale = 1.0f;
+  bool dngOutputReferred = false;
   int maskedAreaCount = 0;
   int blackRepeatRows = 0;
   int blackRepeatCols = 0;
@@ -1043,27 +1047,21 @@ static bool hasMatrixSignal(const Matrix3x3 &matrix) {
 
 // Mirrors RawColorCalibrationPolicy. Check IEEE bits because this target uses
 // -ffast-math, under which std::isfinite alone is not a reliable input validator.
-static bool isUsableSourceMatrix(const Matrix3x3 &matrix, bool forward = false) {
-  double scale = 0.0, signal = 0.0;
+static bool isUsableSourceMatrix(const Matrix3x3 &matrix) {
+  double scale = 0.0;
   for (float value : matrix.m) {
     uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));
     if ((bits & 0x7f800000u) == 0x7f800000u) return false;
     const double magnitude = std::abs(static_cast<double>(value));
     scale = std::max(scale, magnitude);
-    signal += magnitude;
   }
-  if (signal <= 0.01) return false;
+  if (scale == 0.0) return false;
   double m[9];
   for (int i = 0; i < 9; ++i) m[i] = matrix.m[i] / scale;
   const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) -
       m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
-  if (std::abs(det) <= 1e-6) return false;
-  if (forward) {
-    for (int row = 0; row < 3; ++row)
-      if (m[row * 3] + m[row * 3 + 1] + m[row * 3 + 2] <= 1e-6) return false;
-  }
-  return true;
+  return std::abs(det) > 1e-6;
 }
 
 static jfloatArray matrixToJava(JNIEnv *env, const Matrix3x3 &matrix) {
@@ -1128,91 +1126,94 @@ static jobject createRawCameraCalibration(
   return result;
 }
 
-static bool isSrgbPlaceholderForwardMatrixPair(const libraw_dng_color_t &first,
-                                              const libraw_dng_color_t &second) {
-  const unsigned type = first.forwardmatrix_original_type;
-  if ((type != LIBRAW_EXIFTAG_TYPE_SRATIONAL &&
-       type != LIBRAW_EXIFTAG_TYPE_RATIONAL) ||
-      type != second.forwardmatrix_original_type ||
-      memcmp(first.forwardmatrix_original, second.forwardmatrix_original,
-             sizeof(first.forwardmatrix_original)) != 0) {
-    return false;
-  }
-  // Bradford-adapted sRGB -> XYZ(D50), quantized to 1/128. Same signature
-  // as ForwardMatrixPolicy.kt; compare before normalization or interpolation.
-  static constexpr int numerators[9] = {56, 49, 18, 28, 92, 8, 2, 12, 91};
+static bool isIdentitySourceMatrix(const Matrix3x3 &matrix) {
+  const Matrix3x3 identity = Matrix3x3::identity();
   for (int i = 0; i < 9; ++i) {
-    const int64_t numerator = type == LIBRAW_EXIFTAG_TYPE_SRATIONAL
-        ? static_cast<int32_t>(first.forwardmatrix_original[i * 2])
-        : static_cast<int64_t>(first.forwardmatrix_original[i * 2]);
-    const int64_t denominator = type == LIBRAW_EXIFTAG_TYPE_SRATIONAL
-        ? static_cast<int32_t>(first.forwardmatrix_original[i * 2 + 1])
-        : static_cast<int64_t>(first.forwardmatrix_original[i * 2 + 1]);
-    if (denominator == 0 || numerator * 128 != numerators[i] * denominator)
+    if (std::abs(matrix.m[i] - identity.m[i]) >= 0.001f) {
       return false;
+    }
   }
   return true;
 }
 
-// RawColorCalibrationMode.nativeCode.
-enum ColorCalibrationMode : int {
-  kColorCalibrationAuto = 0,
-  kColorCalibrationDngDefault = 1,
-  kColorCalibrationBuiltIn = 2,
+struct DngColorSlot {
+  Matrix3x3 color;
+  Matrix3x3 forward;
+  Matrix3x3 cameraCalibration = Matrix3x3::identity();
+  int illuminant = 0;
+  bool hasColor = false;
+  bool hasForward = false;
+  bool hasCameraCalibration = false;
+
+  bool hasMatrix() const { return hasColor || hasForward; }
 };
 
-struct SourceCalibrationSelection {
-  bool useSource = false;  // false: no usable ColorMatrix1, use the legacy chain
-  bool useForward = false;
-  bool keepSlot2 = false;
-  bool useFixed = false;  // BUILT_IN: fixed_raw_calibration replaces the source
+struct DngSourceCalibration {
+  std::array<DngColorSlot, 2> slots;
+  std::array<float, 3> analogBalance = {1.0f, 1.0f, 1.0f};
+  bool hasAnalogBalance = false;
 };
 
-// Same order as RawColorCalibrationPolicy.kt. Auto: a usable ForwardMatrix set keeps
-// the source calibration as is: ColorMatrix then only locates the scene white, so an
-// sRGB placeholder ColorMatrix is kept. Otherwise ForwardMatrix is dropped and the
-// ColorMatrix is used alone, sRGB placeholder included; a placeholder second slot
-// is dropped only next to a real first slot. DngDefault keeps that order with
-// structural checks only. BuiltIn replaces any DNG calibration with the fixed one.
-// Without a structurally usable ColorMatrix1 (including non-DNG RAW) the LibRaw
-// fallback chain applies.
-static SourceCalibrationSelection selectSourceCalibration(
-    const libraw_dng_color_t *dngColor, const Matrix3x3 &colorMatrix1,
-    const Matrix3x3 &colorMatrix2, int illuminant1, int illuminant2,
-    const Matrix3x3 &forwardMatrix1, const Matrix3x3 &forwardMatrix2,
-    int mode, bool isDngInput) {
-  if (mode == kColorCalibrationBuiltIn) {
-    if (!isDngInput) return {};
-    LOGI("Using built-in fixed DNG calibration (ColorMatrix only)");
-    SourceCalibrationSelection fixed;
-    fixed.useFixed = true;
-    return fixed;
+static DngSourceCalibration readDngSourceCalibration(const LibRaw &rawProcessor) {
+  DngSourceCalibration calibration;
+  if (rawProcessor.imgdata.idata.dng_version == 0) {
+    return calibration;
   }
-  const bool detect = mode != kColorCalibrationDngDefault;
-  const bool rejectForward =
-      detect && isSrgbPlaceholderForwardMatrixPair(dngColor[0], dngColor[1]);
-  if (rejectForward) {
-    LOGI("Ignoring identical 1/128-quantized sRGB-to-XYZ(D50) ForwardMatrix pair");
+
+  const auto &color = rawProcessor.imgdata.color;
+  for (int index = 0; index < 2; ++index) {
+    const auto &input = color.dng_color[index];
+    auto &slot = calibration.slots[index];
+    Matrix3x3 cameraCalibration;
+    for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 3; ++column) {
+        const int element = row * 3 + column;
+        slot.color.m[element] = input.colormatrix[row][column];
+        slot.forward.m[element] = input.forwardmatrix[row][column];
+        cameraCalibration.m[element] = input.calibration[row][column];
+      }
+    }
+    slot.hasColor = isUsableSourceMatrix(slot.color) &&
+        !isIdentitySourceMatrix(slot.color);
+    slot.hasForward = input.forwardmatrix_original_type != 0 &&
+        isUsableSourceMatrix(slot.forward) &&
+        !isIdentitySourceMatrix(slot.forward);
+    if (slot.hasMatrix()) {
+      slot.illuminant = input.illuminant;
+      slot.hasCameraCalibration = isUsableSourceMatrix(cameraCalibration);
+      if (slot.hasCameraCalibration) {
+        slot.cameraCalibration = cameraCalibration;
+      }
+    }
   }
-  const bool hasForward1 = !rejectForward && dngColor[0].forwardmatrix_original_type != 0;
-  const bool hasForward2 = !rejectForward && dngColor[1].forwardmatrix_original_type != 0;
-  const bool forwardUsable = hasForward1 && isUsableSourceMatrix(forwardMatrix1, detect) &&
-      (!hasForward2 || isUsableSourceMatrix(forwardMatrix2, detect));
-  if (forwardUsable && isUsableSourceMatrix(colorMatrix1)) {
-    return {true, true, isUsableSourceMatrix(colorMatrix2)};
+  auto &first = calibration.slots[0];
+  auto &second = calibration.slots[1];
+  if (first.hasForward || second.hasForward) {
+    if (!first.hasForward) {
+      first = second;
+      second = {};
+    } else if (!second.hasForward) {
+      second = {};
+    }
+    if (!first.hasColor || (second.hasForward && !second.hasColor)) {
+      first.hasColor = second.hasColor = false;
+    }
+  } else if (!first.hasColor && second.hasColor) {
+    first = second;
+    second = {};
   }
-  if (hasForward1 || hasForward2) {
-    LOGI("Ignoring unusable ForwardMatrix set; using ColorMatrix only");
+
+  calibration.hasAnalogBalance =
+      (color.dng_levels.parsedfields & LIBRAW_DNGFM_ANALOGBALANCE) != 0;
+  for (int i = 0; i < 3; ++i) {
+    const float value = color.dng_levels.analogbalance[i];
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7f800000u) != 0x7f800000u && value > 0.0f) {
+      calibration.analogBalance[i] = value;
+    }
   }
-  if (!isUsableSourceMatrix(colorMatrix1)) return {};
-  if (!detect) return {true, false, isUsableSourceMatrix(colorMatrix2)};
-  const bool placeholder1 = srgb_color_matrix_policy::isPlaceholder(colorMatrix1.m, illuminant1);
-  if (placeholder1) {
-    LOGI("Keeping sRGB placeholder ColorMatrix, illuminant=%d", illuminant1);
-  }
-  const bool keepSlot2 = isUsableSourceMatrix(colorMatrix2) &&
-      (placeholder1 || !srgb_color_matrix_policy::isPlaceholder(colorMatrix2.m, illuminant2));
-  return {true, false, keepSlot2};
+  return calibration;
 }
 
 static std::array<float, 3> multiplyMatrixVector(const Matrix3x3 &matrix,
@@ -1833,9 +1834,8 @@ static bool computeDngSdkCameraToPcsD50(
   return dngSdkCameraToPcsForWhite(prepared, whiteXy, cameraToPcs);
 }
 
-static bool computeWbFromDngAsShotWhiteXY(const LibRaw &rawProcessor,
+static bool computeWbFromDngAsShotWhiteXY(const DngSourceCalibration &calibration,
                                           const DngRawTagInfo &rawTags,
-                                          int colorCalibrationMode,
                                           float outWb[4]) {
   if (!rawTags.hasAsShotWhiteXY) {
     return false;
@@ -1850,54 +1850,20 @@ static bool computeWbFromDngAsShotWhiteXY(const LibRaw &rawProcessor,
     return false;
   }
 
-  Matrix3x3 colorMatrix1;
-  Matrix3x3 colorMatrix2;
-  Matrix3x3 forwardMatrix1;
-  Matrix3x3 forwardMatrix2;
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 3; ++j) {
-      colorMatrix1.m[i * 3 + j] =
-          rawProcessor.imgdata.color.dng_color[0].colormatrix[i][j];
-      colorMatrix2.m[i * 3 + j] =
-          rawProcessor.imgdata.color.dng_color[1].colormatrix[i][j];
-      forwardMatrix1.m[i * 3 + j] =
-          rawProcessor.imgdata.color.dng_color[0].forwardmatrix[i][j];
-      forwardMatrix2.m[i * 3 + j] =
-          rawProcessor.imgdata.color.dng_color[1].forwardmatrix[i][j];
-    }
-  }
-
-  Matrix3x3 xyzToCamera;
-  int illuminant1 = rawProcessor.imgdata.color.dng_color[0].illuminant;
-  int illuminant2 = rawProcessor.imgdata.color.dng_color[1].illuminant;
-  const SourceCalibrationSelection selection = selectSourceCalibration(
-      rawProcessor.imgdata.color.dng_color, colorMatrix1, colorMatrix2,
-      illuminant1, illuminant2, forwardMatrix1, forwardMatrix2,
-      colorCalibrationMode, rawProcessor.imgdata.idata.dng_version != 0);
-  if (selection.useFixed) {
-    // AsShotWhiteXY-derived WB must use the same replacement as the render CCM.
-    memcpy(colorMatrix1.m, fixed_raw_calibration::colorMatrix1, sizeof(colorMatrix1.m));
-    memcpy(colorMatrix2.m, fixed_raw_calibration::colorMatrix2, sizeof(colorMatrix2.m));
-    illuminant1 = fixed_raw_calibration::illuminant1;
-    illuminant2 = fixed_raw_calibration::illuminant2;
-    Matrix3x3 calibration1, calibration2;
-    memcpy(calibration1.m, fixed_raw_calibration::cameraCalibration1, sizeof(calibration1.m));
-    memcpy(calibration2.m, fixed_raw_calibration::cameraCalibration2, sizeof(calibration2.m));
-    // Apply individual-camera calibration after CM normalization, as in the render path.
-    colorMatrix1 = calibration1.multiply(normalizeDngColorMatrix(colorMatrix1));
-    colorMatrix2 = calibration2.multiply(normalizeDngColorMatrix(colorMatrix2));
-  } else if (!selection.useSource) {
-    // Without a usable ColorMatrix1 the render path has no DNG calibration either.
-    return false;
-  }
-  const bool hasColor1 = true;
-  const bool hasColor2 = selection.useFixed || selection.keepSlot2;
-  if (!findXyzToCamera(
-          whiteXy, colorMatrix1, hasColor1, colorMatrix2, hasColor2,
-          illuminant1, illuminant2, xyzToCamera)) {
+  const auto &first = calibration.slots[0];
+  const auto &second = calibration.slots[1];
+  DngSdkPreparedColor prepared;
+  if (!prepareDngSdkColor(first.color, first.hasColor, second.color,
+                          second.hasColor, first.forward, first.hasForward,
+                          second.forward, second.hasForward, first.illuminant,
+                          second.illuminant, first.cameraCalibration,
+                          second.cameraCalibration, calibration.analogBalance,
+                          prepared)) {
     return false;
   }
 
+  const Matrix3x3 xyzToCamera =
+      dngSdkFindXyzToCamera(prepared, whiteXy).colorMatrix;
   const std::array<float, 3> cameraWhite =
       multiplyMatrixVector(xyzToCamera, whiteXyz);
   if (cameraWhite[0] <= 1e-6f || cameraWhite[1] <= 1e-6f ||
@@ -1984,7 +1950,11 @@ static bool computeLibRawCameraToXyzD50(const LibRaw &rawProcessor,
           rawProcessor.imgdata.color.cam_xyz[row][col];
     }
   }
-  if (!hasMatrixSignal(cameraToSrgb) || !hasMatrixSignal(xyzToCamera)) {
+  // LibRaw's Nikon sRAW decoder outputs white-balanced linear sRGB.
+  const bool nikonSraw =
+      (rawProcessor.imgdata.color.as_shot_wb_applied & LIBRAW_ASWB_NIKON_SRAW) != 0;
+  if (!hasMatrixSignal(cameraToSrgb) ||
+      (!nikonSraw && !hasMatrixSignal(xyzToCamera))) {
     return false;
   }
 
@@ -1996,7 +1966,9 @@ static bool computeLibRawCameraToXyzD50(const LibRaw &rawProcessor,
   const float blue = wb[2] > 0.0f && std::isfinite(wb[2]) ? wb[2] : 1.0f;
   const Matrix3x3 wbMatrix =
       diagonalMatrix3x3({red, (greenEven + greenOdd) * 0.5f, blue});
-  if (outWhiteXy) {
+  if (outWhiteXy && nikonSraw) {
+    *outWhiteXy = {0.3127f, 0.3290f};
+  } else if (outWhiteXy) {
     const float green = std::max((greenEven + greenOdd) * 0.5f, 1e-6f);
     const std::array<float, 3> cameraNeutral = {
         green / std::max(red, 1e-6f),
@@ -2346,6 +2318,7 @@ struct ExifData {
   int subjectLocation[4] = {0, 0, 0, 0};
   int subjectLocationLen = 0;
   int rotation = 0;
+  SonyLensCorrectionTags sonyLensCorrection;
 };
 
 static int sget2(unsigned int ord, LibRaw_abstract_datastream *stream) {
@@ -2674,13 +2647,27 @@ static void parseDngOpcodeList(const std::vector<unsigned char> &data,
     } else if (opcodeStage == 3 && id == 1 && payloadSize >= 68) {
       const unsigned char *payload = data.data() + offset;
       const uint32_t planes = dngOpcodeReadU32(payload);
-      if (planes == 1 && payloadSize == 68) {
-        std::vector<float> warp(8);
+      const uint32_t expectedPayload =
+          4u + planes * kDngWarpRectilinearPlaneCoefficients * 8u + 16u;
+      if ((planes == 1 || planes == kDngWarpRectilinearPlanes) &&
+          payloadSize == expectedPayload) {
+        std::vector<float> warp(kDngWarpRectilinearRecordFloats);
         bool valid = true;
-        for (int i = 0; i < 8; ++i) {
-          const double value = dngOpcodeReadDouble(payload + 4 + i * 8);
+        for (int plane = 0; plane < kDngWarpRectilinearPlanes; ++plane) {
+          // DNG SDK: planes beyond the opcode's plane count reuse its last plane.
+          const uint32_t sourcePlane = std::min<uint32_t>(plane, planes - 1);
+          for (int i = 0; i < kDngWarpRectilinearPlaneCoefficients; ++i) {
+            const double value = dngOpcodeReadDouble(
+                payload + 4 + (sourcePlane * kDngWarpRectilinearPlaneCoefficients + i) * 8);
+            valid = valid && std::isfinite(value);
+            warp[plane * kDngWarpRectilinearPlaneCoefficients + i] = static_cast<float>(value);
+          }
+        }
+        for (int i = 0; i < 2; ++i) {
+          const double value = dngOpcodeReadDouble(
+              payload + 4 + planes * kDngWarpRectilinearPlaneCoefficients * 8 + i * 8);
           valid = valid && std::isfinite(value);
-          warp[i] = static_cast<float>(value);
+          warp[kDngWarpRectilinearCenterOffset + i] = static_cast<float>(value);
         }
         if (valid) {
           info.warpRectilinear.insert(info.warpRectilinear.end(), warp.begin(), warp.end());
@@ -2787,6 +2774,9 @@ static void parseDngRawTagIfd(std::ifstream &file, bool littleEndian,
         info.hasShadowScale = true;
         info.shadowScale = static_cast<float>(value);
       }
+    } else if (depth == 0 && tag == tcColorimetricReference && type == ttShort &&
+               count == 1) {
+      info.dngOutputReferred = tiffReadU16(entry + 8, littleEndian) != crSceneReferred;
     } else if (tag == 0x014a &&
                tiffEntryData(file, entry, littleEndian, type, count, data)) {
       const uint32_t childCount =
@@ -2831,7 +2821,7 @@ static bool parseDngRawTagInfo(const char *path, DngRawTagInfo &info) {
   const uint32_t firstIfd = tiffReadU32(header + 4, littleEndian);
   parseDngRawTagIfd(file, littleEndian, firstIfd, info, 0);
   return info.hasActiveArea || info.hasDefaultCropOrigin || info.hasDefaultCropSize ||
-         info.hasAsShotWhiteXY || info.hasShadowScale || !info.blackLevel.empty() ||
+          info.hasAsShotWhiteXY || info.hasShadowScale || info.dngOutputReferred || !info.blackLevel.empty() ||
          !info.blackDeltaH.empty() || !info.blackDeltaV.empty();
 }
 
@@ -3031,6 +3021,24 @@ static void exif_callback(void *datap, int tag, int type, int len,
       if (count > 0)
         ed->hasNoiseProfile = true;
     }
+  } else if ((actual_tag == kSonyLensCorrectionTagDistortion ||
+              actual_tag == kSonyLensCorrectionTagChromaticAberration ||
+              actual_tag == kSonyLensCorrectionTagVignetting) &&
+             (tag >> 20) != 0 && type == 8 && len > 0 && len <= 64) {
+    // Sony ARW lens correction arrays live in plain TIFF IFDs (SubIFD / SR2SubIFD); the
+    // (ifd + 1) << 20 marker excludes Panasonic and CR3 callbacks that reuse low tag numbers.
+    std::vector<int16_t> *target =
+        actual_tag == kSonyLensCorrectionTagDistortion
+            ? &ed->sonyLensCorrection.distortion
+            : (actual_tag == kSonyLensCorrectionTagChromaticAberration
+                   ? &ed->sonyLensCorrection.chromaticAberration
+                   : &ed->sonyLensCorrection.vignetting);
+    if (target->empty()) {
+      target->resize(len);
+      for (int i = 0; i < len; i++) {
+        (*target)[i] = static_cast<int16_t>(sget2(ord, stream));
+      }
+    }
   } else if (actual_tag == 0x9214 ||
              actual_tag == 0xA214) { // SubjectLocation / SubjectArea
     if (len > 0) {
@@ -3050,13 +3058,13 @@ static void exif_callback(void *datap, int tag, int type, int len,
 }
 
 /**
- * 使用 LibRaw 处理 DNG 文件
+ * 使用 LibRaw 读取 RAW 文件
  */
 JNIEXPORT jobject JNICALL
 Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     JNIEnv *env, jobject /* this */, jstring filePath, jfloat xr, jfloat yr,
     jfloat xg, jfloat yg, jfloat xb, jfloat yb, jfloat xw, jfloat yw,
-    jboolean embeddedCalibrationOnly, jint colorCalibrationMode) {
+    jboolean embeddedCalibrationOnly) {
 
   const char *path = env->GetStringUTFChars(filePath, nullptr);
   if (path == nullptr) {
@@ -3083,7 +3091,6 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     env->ReleaseStringUTFChars(filePath, path);
     return nullptr;
   }
-
   ret = RawProcessor.unpack();
   if (ret != LIBRAW_SUCCESS) {
     LOGE("processDngNative: Failed to unpack %s, ret=%d", path, ret);
@@ -3306,6 +3313,39 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
         env, RawProcessor, cfaPattern, left, top, exportedLscWidth,
         exportedLscHeight, exportedLscGrid);
   }
+  if (!isDngInput &&
+      RawProcessor.imgdata.idata.maker_index == LIBRAW_CAMERAMAKER_Sony) {
+    SonyLensCorrection sonyCorrection;
+    if (decodeSonyLensCorrection(ed.sonyLensCorrection, sonyCorrection)) {
+      std::vector<float> sonyWarp;
+      if (buildSonyWarpRectilinear(sonyCorrection, width, height, sonyWarp)) {
+        dngRawTagInfo.warpRectilinear.insert(dngRawTagInfo.warpRectilinear.end(),
+                                             sonyWarp.begin(), sonyWarp.end());
+        dngRawTagInfo.warpRectilinearFlags.push_back(0);
+      }
+      // Vignetting is a CFA-domain gain like DNG GainMap; LinearRaw/sRAW pixels have no
+      // per-site shading stage in the pipeline.
+      if (!useLinearRawRgb && exportedLscArray == nullptr) {
+        std::vector<float> sonyGainMap;
+        if (buildSonyVignettingGainMap(sonyCorrection, width, height, sonyGainMap,
+                                       exportedLscWidth, exportedLscHeight,
+                                       exportedLscGrid)) {
+          exportedLscArray = env->NewFloatArray(static_cast<jsize>(sonyGainMap.size()));
+          if (exportedLscArray) {
+            env->SetFloatArrayRegion(exportedLscArray, 0,
+                                     static_cast<jsize>(sonyGainMap.size()),
+                                     sonyGainMap.data());
+          }
+        }
+      }
+    } else {
+      LOGI("Sony lens correction: no usable embedded parameters "
+           "(dist=%zu ca=%zu vig=%zu)",
+           ed.sonyLensCorrection.distortion.size(),
+           ed.sonyLensCorrection.chromaticAberration.size(),
+           ed.sonyLensCorrection.vignetting.size());
+    }
+  }
   jfloatArray exportedLscGridArray = nullptr;
   if (exportedLscArray) {
     exportedLscGridArray = env->NewFloatArray(8);
@@ -3329,6 +3369,8 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
 
   float selectedWb[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float cameraWb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const bool nikonSraw = useLinearRawRgb &&
+      (RawProcessor.imgdata.color.as_shot_wb_applied & LIBRAW_ASWB_NIKON_SRAW) != 0;
   bool hasCameraWb = true;
   for (int i = 0; i < 4; i++) {
     const float val = RawProcessor.imgdata.color.cam_mul[i];
@@ -3345,9 +3387,14 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     selectedWb[3] = selectedWb[1];
   }
   const char *selectedWbSource = hasCameraWb ? "cam_mul" : "unity";
-  if (!hasCameraWb &&
-      computeWbFromDngAsShotWhiteXY(RawProcessor, dngRawTagInfo,
-                                    colorCalibrationMode, selectedWb)) {
+  const DngSourceCalibration sourceCalibration =
+      readDngSourceCalibration(RawProcessor);
+  if (nikonSraw) {
+    std::fill_n(selectedWb, 4, 1.0f);
+    selectedWbSource = "already applied";
+  } else if (!hasCameraWb &&
+             computeWbFromDngAsShotWhiteXY(sourceCalibration, dngRawTagInfo,
+                                           selectedWb)) {
     selectedWbSource = "AsShotWhiteXY";
   }
   float selectedBase = selectedWb[1] > 0.0f ? selectedWb[1] : 1.0f;
@@ -3431,9 +3478,20 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
       }
     }
   } else {
+    const int rowPixels = rawPitch > 0 ? rawPitch / sizeof(unsigned short) : rawWidth;
+    if (width <= 0 || height <= 0 || left + width > rowPixels ||
+        top + height > RawProcessor.imgdata.sizes.raw_height) {
+      LOGE("processDngNative: invalid Bayer geometry: active=%dx%d margin=%d,%d pitch=%d rawHeight=%d",
+           width, height, left, top, rawPitch, RawProcessor.imgdata.sizes.raw_height);
+      free(outData);
+      env->ReleaseStringUTFChars(filePath, path);
+      return nullptr;
+    }
     unsigned short *src = RawProcessor.imgdata.rawdata.raw_image;
     for (int y = 0; y < height; y++) {
-      memcpy(dst + y * width, src + (y + top) * rawWidth + left, width * 2);
+      memcpy(dst + static_cast<size_t>(y) * width,
+             src + static_cast<size_t>(y + top) * rowPixels + left,
+             static_cast<size_t>(width) * sizeof(unsigned short));
     }
   }
   jobject rawDataBuffer = env->NewDirectByteBuffer(outData, outputSize);
@@ -3442,7 +3500,7 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jclass dngDataClass = env->FindClass("com/hinnka/mycamera/raw/DngRawData");
   jmethodID constructor =
       env->GetMethodID(dngDataClass, "<init>",
-                       "(Ljava/nio/ByteBuffer;IIIIF[F[F[F[F[F[FLjava/lang/String;Ljava/lang/String;IIFF[FII[FFIJF[I[I[F[F[ILandroid/graphics/Bitmap;Lcom/hinnka/mycamera/raw/RawCameraCalibration;Z)V");
+                       "(Ljava/nio/ByteBuffer;IIIIF[F[F[F[F[F[FLjava/lang/String;Ljava/lang/String;IIFF[FII[FFIJF[I[I[F[F[ILandroid/graphics/Bitmap;Lcom/hinnka/mycamera/raw/RawCameraCalibration;ZZ)V");
 
   jfloatArray blackLevelArray = env->NewFloatArray(4);
   for (int i = 0; i < 4; i++) {
@@ -3452,9 +3510,11 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
 
   jfloatArray preMulArray = env->NewFloatArray(4);
   float preMul[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  for (int i = 0; i < 4; i++) {
-    const float val = RawProcessor.imgdata.color.pre_mul[i];
-    preMul[i] = val > 0.0f ? val : 1.0f;
+  if (!nikonSraw) {
+    for (int i = 0; i < 4; i++) {
+      const float val = RawProcessor.imgdata.color.pre_mul[i];
+      preMul[i] = val > 0.0f ? val : 1.0f;
+    }
   }
   env->SetFloatArrayRegion(preMulArray, 0, 4, preMul);
 
@@ -3482,130 +3542,18 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   // CCM: DNG color specification semantics. WB is encoded in CameraToPCS.
   Matrix3x3 targetTransform =
       computeXYZD50ToGamut(xr, yr, xg, yg, xb, yb, xw, yw);
-  Matrix3x3 colorMatrix1 = Matrix3x3::identity();
-  Matrix3x3 colorMatrix2 = Matrix3x3::identity();
-  Matrix3x3 forwardMatrix1 = Matrix3x3::identity();
-  Matrix3x3 forwardMatrix2 = Matrix3x3::identity();
-  Matrix3x3 cameraCalibration1 = Matrix3x3::identity();
-  Matrix3x3 cameraCalibration2 = Matrix3x3::identity();
-
-  // Keep the fixed source calibration separate from finalCCM, which is the
-  // current frame's WB/working-space transform. Use embedded calibration or the
-  // explicit fixed DNG fallback, never LibRaw's model-table cam_xyz.
-  Matrix3x3 fixedColorMatrix1 = Matrix3x3::identity();
-  Matrix3x3 fixedColorMatrix2 = Matrix3x3::identity();
-  Matrix3x3 fixedCameraCalibration1 = Matrix3x3::identity();
-  Matrix3x3 fixedCameraCalibration2 = Matrix3x3::identity();
-  bool hasFixedColor1 = false;
-  bool hasFixedColor2 = false;
-  bool hasFixedCalibration1 = false;
-  bool hasFixedCalibration2 = false;
-  bool hasFixedAnalogBalance = false;
-  int fixedIlluminant1 = 0;
-  int fixedIlluminant2 = 0;
-  std::array<float, 3> fixedAnalogBalance = {1.0f, 1.0f, 1.0f};
-
-  auto readDngColorMatrix = [&](int index, Matrix3x3 &matrix) {
-    for (int i = 0; i < 3; i++) {
-      for (int j = 0; j < 3; j++) {
-        matrix.m[i * 3 + j] =
-            RawProcessor.imgdata.color.dng_color[index].colormatrix[i][j];
-      }
-    }
-  };
-
-  auto readDngForwardMatrix = [&](int index, Matrix3x3 &matrix) {
-    for (int i = 0; i < 3; i++) {
-      for (int j = 0; j < 3; j++) {
-        matrix.m[i * 3 + j] =
-            RawProcessor.imgdata.color.dng_color[index].forwardmatrix[i][j];
-      }
-    }
-  };
-
-  auto readDngCameraCalibration = [&](int index, Matrix3x3 &matrix) {
-    matrix = Matrix3x3::identity();
-    bool hasValue = false;
-    for (int i = 0; i < 3; ++i) {
-      for (int j = 0; j < 3; ++j) {
-        const float value =
-            RawProcessor.imgdata.color.dng_color[index].calibration[i][j];
-        if (std::isfinite(value) && std::abs(value) > 1e-6f) {
-          matrix.m[i * 3 + j] = value;
-          hasValue = true;
-        }
-      }
-    }
-    return isDngInput && hasValue;
-  };
-
-  readDngColorMatrix(0, colorMatrix1);
-  readDngColorMatrix(1, colorMatrix2);
-  readDngForwardMatrix(0, forwardMatrix1);
-  readDngForwardMatrix(1, forwardMatrix2);
-  bool hasCameraCalibration1 = readDngCameraCalibration(0, cameraCalibration1);
-  bool hasCameraCalibration2 = readDngCameraCalibration(1, cameraCalibration2);
-  int illuminant1 = RawProcessor.imgdata.color.dng_color[0].illuminant;
-  int illuminant2 = RawProcessor.imgdata.color.dng_color[1].illuminant;
-  const SourceCalibrationSelection selection = selectSourceCalibration(
-      RawProcessor.imgdata.color.dng_color, colorMatrix1, colorMatrix2,
-      illuminant1, illuminant2, forwardMatrix1, forwardMatrix2,
-      colorCalibrationMode, isDngInput);
-  bool hasColor1 = selection.useSource;
-  bool hasColor2 = selection.useSource && selection.keepSlot2;
-  bool hasForward1 = selection.useForward;
-  bool hasForward2 = selection.useForward && selection.keepSlot2 &&
-      RawProcessor.imgdata.color.dng_color[1].forwardmatrix_original_type != 0;
-  if (selection.useSource && !selection.keepSlot2) {
-    illuminant2 = 0;
-    hasCameraCalibration2 = false;
-  }
-
-  std::array<float, 3> analogBalance = {1.0f, 1.0f, 1.0f};
-  for (int i = 0; i < 3; ++i) {
-    const float analog = RawProcessor.imgdata.color.dng_levels.analogbalance[i];
-    if (analog > 0.0f && std::isfinite(analog)) {
-      analogBalance[i] = analog;
-    }
-  }
-
-  if (selection.useFixed) {
-    memcpy(colorMatrix1.m, fixed_raw_calibration::colorMatrix1, sizeof(colorMatrix1.m));
-    memcpy(colorMatrix2.m, fixed_raw_calibration::colorMatrix2, sizeof(colorMatrix2.m));
-    hasColor1 = hasColor2 = true;
-    hasForward1 = hasForward2 = false;
-    illuminant1 = fixed_raw_calibration::illuminant1;
-    illuminant2 = fixed_raw_calibration::illuminant2;
-    memcpy(cameraCalibration1.m, fixed_raw_calibration::cameraCalibration1, sizeof(cameraCalibration1.m));
-    memcpy(cameraCalibration2.m, fixed_raw_calibration::cameraCalibration2, sizeof(cameraCalibration2.m));
-    hasCameraCalibration1 = hasCameraCalibration2 = true;
-    analogBalance = {1.0f, 1.0f, 1.0f};
-  }
-
-  if (hasColor1 || hasColor2 || hasForward1 || hasForward2) {
-    hasFixedColor1 = hasColor1;
-    hasFixedColor2 = hasColor2;
-    fixedColorMatrix1 = colorMatrix1;
-    fixedColorMatrix2 = colorMatrix2;
-    hasFixedCalibration1 = hasCameraCalibration1;
-    hasFixedCalibration2 = hasCameraCalibration2;
-    fixedCameraCalibration1 = cameraCalibration1;
-    fixedCameraCalibration2 = cameraCalibration2;
-    fixedIlluminant1 = illuminant1;
-    fixedIlluminant2 = illuminant2;
-    if (!selection.useFixed && (RawProcessor.imgdata.color.dng_levels.parsedfields &
-         LIBRAW_DNGFM_ANALOGBALANCE) != 0) {
-      hasFixedAnalogBalance = true;
-      fixedAnalogBalance = analogBalance;
-    }
-  }
+  const auto &first = sourceCalibration.slots[0];
+  const auto &second = sourceCalibration.slots[1];
+  const auto &analogBalance = sourceCalibration.analogBalance;
+  const bool canUseForwardOnly = first.hasForward && !first.hasColor;
+  const bool useCameraRgbPrepass =
+      embeddedCalibrationOnly || canUseForwardOnly;
 
   LOGI("dng color metadata: color1=%d color2=%d forward1=%d forward2=%d "
        "ill=%d,%d analog=%f,%f,%f",
-       hasColor1 ? 1 : 0, hasColor2 ? 1 : 0, hasForward1 ? 1 : 0,
-       hasForward2 ? 1 : 0,
-       illuminant1, illuminant2, analogBalance[0],
-       analogBalance[1], analogBalance[2]);
+       first.hasColor, second.hasColor, first.hasForward, second.hasForward,
+       first.illuminant, second.illuminant, analogBalance[0], analogBalance[1],
+       analogBalance[2]);
 
   Matrix3x3 camToXYZ = Matrix3x3::identity();
   std::array<float, 2> sdkWhiteXy = {
@@ -3625,23 +3573,20 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
     value = std::clamp(value * cameraWhiteScale, 0.001f, 1.0f);
   }
   bool hasSdkMatrix = computeDngSdkCameraToPcsD50(
-      colorMatrix1, hasColor1, colorMatrix2, hasColor2, forwardMatrix1,
-      hasForward1, forwardMatrix2, hasForward2,
-      illuminant1, illuminant2, wb,
-      cameraCalibration1, cameraCalibration2, analogBalance,
-      camToXYZ,
-      &sdkWhiteXy, &sdkCameraWhite);
+      first.color, first.hasColor, second.color, second.hasColor, first.forward,
+      first.hasForward, second.forward, second.hasForward, first.illuminant,
+      second.illuminant, wb, first.cameraCalibration, second.cameraCalibration,
+      analogBalance, camToXYZ, &sdkWhiteXy, &sdkCameraWhite);
   if (hasSdkMatrix) {
     LOGI("Using DNG color spec path: whiteXY=%f,%f cameraWhite=%f,%f,%f",
          sdkWhiteXy[0], sdkWhiteXy[1], sdkCameraWhite[0],
          sdkCameraWhite[1], sdkCameraWhite[2]);
-  } else if (embeddedCalibrationOnly ||
-             ((hasForward1 || hasForward2) && dngRawTagInfo.hasAsShotWhiteXY)) {
+  } else if (useCameraRgbPrepass) {
     // The engine consumes sensor RGB directly when embedded calibration is
     // absent. Do not introduce rgb_cam/cam_xyz and later try to undo them.
     LOGI("RAW_CAMERA_CALIBRATION source=%s prepass=wb-camera-rgb "
          "librawMatrixFallback=disabled",
-         hasForward1 || hasForward2 ? "forward-only" : "none");
+         canUseForwardOnly ? "forward-only" : "none");
   } else if (!isDngInput &&
              computeLibRawCameraToXyzD50(RawProcessor, wb, camToXYZ,
                                          &sdkWhiteXy)) {
@@ -3727,8 +3672,7 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   }
 
   Matrix3x3 finalCCM = targetTransform.multiply(camToXYZ);
-  if ((embeddedCalibrationOnly ||
-       ((hasForward1 || hasForward2) && dngRawTagInfo.hasAsShotWhiteXY)) && !hasSdkMatrix) {
+  if (useCameraRgbPrepass && !hasSdkMatrix) {
     // The shared linear prepass carries WB camera RGB in this branch; there
     // is no XYZ/ProPhoto conversion. Preserve its usual neutral normalization.
     finalCCM = Matrix3x3::identity();
@@ -3747,11 +3691,11 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jstring cameraMake = env->NewStringUTF(RawProcessor.imgdata.idata.make);
   jstring cameraModel = env->NewStringUTF(RawProcessor.imgdata.idata.model);
   jobject rawCameraCalibration = createRawCameraCalibration(
-      env, hasFixedColor1, fixedColorMatrix1, hasFixedColor2,
-      fixedColorMatrix2, fixedIlluminant1, fixedIlluminant2,
-      hasFixedAnalogBalance, fixedAnalogBalance, hasFixedCalibration1,
-      fixedCameraCalibration1, hasFixedCalibration2, fixedCameraCalibration2,
-      hasForward1, forwardMatrix1, hasForward2, forwardMatrix2);
+      env, first.hasColor, first.color, second.hasColor, second.color,
+      first.illuminant, second.illuminant, sourceCalibration.hasAnalogBalance,
+      analogBalance, first.hasCameraCalibration, first.cameraCalibration,
+      second.hasCameraCalibration, second.cameraCalibration,
+      first.hasForward, first.forward, second.hasForward, second.forward);
 
   LOGI("finalCCM: %f, %f, %f, %f, %f, %f, %f, %f, %f", finalCCM.m[0],
        finalCCM.m[1], finalCCM.m[2], finalCCM.m[3], finalCCM.m[4],
@@ -3761,7 +3705,9 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jfloat whiteLevel = dngStage2Applied
                           ? 65535.0f
                           : (jfloat)RawProcessor.imgdata.color.dng_levels.dng_whitelevel[0];
-  if (whiteLevel <= 0 && useLinearRawRgb)
+  if (nikonSraw)
+    whiteLevel = static_cast<jfloat>(RawProcessor.imgdata.color.maximum);
+  else if (whiteLevel <= 0 && useLinearRawRgb)
     whiteLevel = 65535.0f;
   else if (whiteLevel <= 0)
     whiteLevel = (jfloat)RawProcessor.imgdata.color.maximum;
@@ -3799,8 +3745,29 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   // LOGI("aa: %d, %d, %d, %d", aa[0], aa[1], aa[2], aa[3]);
 
   int defaultCrop[4] = {0, 0, 0, 0};
-  const bool hasDefaultCrop = computeValidDngDefaultCrop(
+  bool hasDefaultCrop = computeValidDngDefaultCrop(
       dngRawTagInfo, left, top, width, height, defaultCrop);
+  if (!hasDefaultCrop && !isDngInput &&
+      RawProcessor.imgdata.idata.maker_index == LIBRAW_CAMERAMAKER_Nikon) {
+    const auto &crops = RawProcessor.imgdata.sizes.raw_inset_crops;
+    // The second inset, when present, includes the camera's selected aspect ratio.
+    for (int index : {1, 0}) {
+      const auto &crop = crops[index];
+      const int cropLeft = crop.cleft - left;
+      const int cropTop = crop.ctop - top;
+      const int cropRight = cropLeft + crop.cwidth;
+      const int cropBottom = cropTop + crop.cheight;
+      if (crop.cwidth > 0 && crop.cheight > 0 && cropLeft >= 0 && cropTop >= 0 &&
+          cropRight <= width && cropBottom <= height) {
+        defaultCrop[0] = cropLeft;
+        defaultCrop[1] = cropTop;
+        defaultCrop[2] = cropRight;
+        defaultCrop[3] = cropBottom;
+        hasDefaultCrop = true;
+        break;
+      }
+    }
+  }
   LOGI("RAW_CROP_TRACE stage=NATIVE_DNG_READ activeTag=%d active=%d,%d,%d,%d "
        "originTag=%d origin=%f,%f sizeTag=%d size=%f,%f "
        "valid=%d localCrop=%d,%d,%d,%d buffer=%d,%d,%d,%d",
@@ -3830,9 +3797,9 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
   jfloatArray warpRectilinearArray = nullptr;
   jintArray warpRectilinearFlagsArray = nullptr;
   if (!dngRawTagInfo.warpRectilinear.empty() &&
-      dngRawTagInfo.warpRectilinear.size() % 8 == 0 &&
+      dngRawTagInfo.warpRectilinear.size() % kDngWarpRectilinearRecordFloats == 0 &&
       dngRawTagInfo.warpRectilinearFlags.size() ==
-          dngRawTagInfo.warpRectilinear.size() / 8) {
+          dngRawTagInfo.warpRectilinear.size() / kDngWarpRectilinearRecordFloats) {
     warpRectilinearArray = env->NewFloatArray(dngRawTagInfo.warpRectilinear.size());
     env->SetFloatArrayRegion(warpRectilinearArray, 0,
                              dngRawTagInfo.warpRectilinear.size(),
@@ -3855,7 +3822,8 @@ Java_com_hinnka_mycamera_raw_RawDemosaicProcessor_processDngNative(
       shutterSpeedLong, aperture, activeArray, defaultCropArray, noiseProfileArray,
       warpRectilinearArray, warpRectilinearFlagsArray,
       embeddedPreviewBitmap, rawCameraCalibration,
-      static_cast<jboolean>(dngRawTagInfo.hasAsShotWhiteXY));
+      static_cast<jboolean>(dngRawTagInfo.hasAsShotWhiteXY),
+      static_cast<jboolean>(isDngInput && dngRawTagInfo.dngOutputReferred));
 
   // 释放资源
   env->ReleaseStringUTFChars(filePath, path);
@@ -4146,6 +4114,8 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
   }
 
   try {
+    using Clock = std::chrono::steady_clock;
+    const auto encodeStart = Clock::now();
     dng_memory_stream stream(gDefaultDNGMemoryAllocator);
     DoEncodeLosslessJPEG(reinterpret_cast<const uint16 *>(rawPtr),
                          static_cast<uint32>(height),
@@ -4155,6 +4125,7 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
                          static_cast<int32>(rowStep),
                          static_cast<int32>(colStep),
                          stream);
+    const auto flattenStart = Clock::now();
     AutoPtr<dng_memory_block> block(
         stream.AsMemoryBlock(gDefaultDNGMemoryAllocator));
     if (!block.Get() || block->LogicalSize() == 0) {
@@ -4166,6 +4137,7 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
            block->LogicalSize());
       return nullptr;
     }
+    const auto jniCopyStart = Clock::now();
     auto size = static_cast<jsize>(block->LogicalSize());
     jbyteArray result = env->NewByteArray(size);
     if (!result) {
@@ -4175,6 +4147,13 @@ Java_com_hinnka_mycamera_utils_SuperResolutionDngWriter_encodeLosslessJpegNative
     env->SetByteArrayRegion(
         result, 0, size,
         reinterpret_cast<const jbyte *>(block->Buffer()));
+    const auto jniCopyEnd = Clock::now();
+    LOGI("DNG lossless JPEG timing size=%dx%d channels=%d bytes=%d "
+         "encodeMs=%.2f flattenMs=%.2f jniCopyMs=%.2f",
+         width, height, samplesPerPixel, size,
+         std::chrono::duration<double, std::milli>(flattenStart - encodeStart).count(),
+         std::chrono::duration<double, std::milli>(jniCopyStart - flattenStart).count(),
+         std::chrono::duration<double, std::milli>(jniCopyEnd - jniCopyStart).count());
     return result;
   } catch (const std::exception &e) {
     LOGE("encodeLosslessJpegNative: exception: %s", e.what());

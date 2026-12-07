@@ -10,12 +10,13 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Lens Blur PSF cache of one splat domain (docs/lrmobile-lens-blur-evidence.md §7):
- * two-level aperture masks (rim 1.0, interior from spherical aberration),
+ * Lens Blur PSF cache of one splat domain. The two-level aperture masks
+ * (rim 1.0, interior from spherical aberration) are
  * posterized, normalized to unit sum and stored as row gradient fields `(dy, dx, Δ)` that the scatter
  * shader adds and the integrate shader prefix-sums along each row.
  *
@@ -408,17 +409,13 @@ internal data class LensBlurSplatDomain(
     val scale: Float get() = 1f / (1 shl level)
 }
 
-/**
- * Radius geometry of Lens Blur in working pixels (§3–§5). Constants that
- * Camera Raw states in pipeline pixels are interpreted as full-resolution
- * pixels and multiplied by [radiusScale], matching a render of the original.
- */
+/** Lens Blur radius and splat-domain geometry in pipeline pixels. */
 internal class LensBlurLayout(
     originalLongEdge: Int,
     val radiusScale: Float,
     params: LensBlurParams,
 ) {
-    /** Blur radius at BlurAmount 1 (times the aperture's radius gain), in working pixels. */
+    /** Blur radius at BlurAmount 1, in working pixels. */
     val maxRadius: Float
     val maxRadiusFull: Float
     val domains: List<LensBlurSplatDomain>
@@ -426,65 +423,78 @@ internal class LensBlurLayout(
 
     init {
         maxRadiusFull = min(
-            Math.round(LensBlurParams.MAX_BLUR_RADIUS_FRACTION * params.radiusGain * originalLongEdge),
+            Math.round(LensBlurParams.MAX_BLUR_RADIUS_FRACTION * originalLongEdge),
             LensBlurParams.MAX_BLUR_RADIUS_LIMIT,
         ).toFloat()
         maxRadius = maxRadiusFull * radiusScale
 
+        // Camera Raw uses one full-resolution domain for small renders. Larger
+        // renders cross-fade into a half-resolution domain as the radius grows.
         data class Descriptor(val level: Int, val minRadius: Float, val maxRadius: Float)
-        val descriptors = if (originalLongEdge >= 2017) {
-            val t = ((4032f - originalLongEdge) / 2016f).coerceIn(0f, 1f)
-            val split = t * (maxRadiusFull - 8f) + 8f
-            listOf(Descriptor(0, 0f, split), Descriptor(1, split - 2f, -1f))
+        val renderedLongEdge = (originalLongEdge * radiusScale).roundToInt()
+        val effective = min(params.blurAmount * maxRadius + 1f, maxRadius)
+        val descriptors = if (renderedLongEdge > SPLAT_TRANSITION_START) {
+            val scale = ((SPLAT_TRANSITION_END - renderedLongEdge).toFloat() /
+                (SPLAT_TRANSITION_END - SPLAT_TRANSITION_START)).coerceIn(0f, 1f)
+            val boundary = SPLAT_MINIMUM_BOUNDARY + (maxRadius - SPLAT_MINIMUM_BOUNDARY) * scale
+            listOf(
+                Descriptor(0, 0f, min(boundary, effective)),
+                Descriptor(1, boundary - SPLAT_DOMAIN_OVERLAP, effective),
+            )
         } else {
-            listOf(Descriptor(0, 0f, -1f))
+            listOf(Descriptor(0, 0f, effective))
         }
-        val effective = min(params.blurAmount * maxRadiusFull + 1f, maxRadiusFull)
-        val active = descriptors.filter { effective >= it.minRadius }.map { descriptor ->
-            val clamped = if (descriptor.maxRadius == -1f || effective < descriptor.maxRadius) {
-                effective
-            } else {
-                descriptor.maxRadius
-            }
-            Descriptor(descriptor.level, descriptor.minRadius * radiusScale, clamped * radiusScale)
-        }
-        var spread = active.first().maxRadius
-        for (descriptor in active.drop(1)) {
-            if (descriptor.level != 0) spread = min(spread, descriptor.minRadius)
-        }
+        val active = descriptors.filter { it.maxRadius >= it.minRadius }
+        val spreadLimit = min(ceil(maxRadius), MAX_SPREAD_FILTER_RADIUS) *
+            min(renderedLongEdge.toFloat() / SPLAT_TRANSITION_END, 1f)
+        val spread = min(spreadLimit, min(active.first().maxRadius, active.getOrNull(1)?.minRadius ?: effective))
         domains = active.mapIndexed { index, descriptor ->
-            val rise = if (index == 0) descriptor.minRadius else active[index - 1].maxRadius
-            val fall = if (index == active.lastIndex) descriptor.maxRadius else active[index + 1].minRadius
-            val minFull = descriptor.minRadius / radiusScale
+            val rise = active.getOrNull(index - 1)?.maxRadius ?: descriptor.minRadius
+            val fall = active.getOrNull(index + 1)?.minRadius ?: descriptor.maxRadius
             LensBlurSplatDomain(
                 level = descriptor.level,
                 minRadius = descriptor.minRadius,
                 maxRadius = descriptor.maxRadius,
                 tent = LensBlurTent(descriptor.minRadius, rise, fall, descriptor.maxRadius),
-                cocSpreadRadius = if (minFull <= 10f) spread / (1 shl descriptor.level) else 0f,
+                cocSpreadRadius = if (descriptor.minRadius <= MAX_SPREAD_DOMAIN_START) {
+                    spread / (1 shl descriptor.level)
+                } else {
+                    0f
+                },
             )
         }
         val s = radiusScale
+        val maxBandRadius = MAX_RADIUS_BIN.toFloat()
         bands = listOf(
             LensBlurTent(0f, 0f, 4f * s, 6f * s),
             LensBlurTent(2f * s, 4f * s, 24f * s, 30f * s),
-            LensBlurTent(18f * s, 24f * s, 300f, 300f),
+            LensBlurTent(18f * s, 24f * s, maxBandRadius, maxBandRadius),
         )
     }
 
-    /** `Process_32` band selection: bands whose radius range holds at least one source. */
-    fun activeBands(histogram: IntArray): List<Int> {
-        val cumulative = IntArray(histogram.size)
-        var running = 0
-        for (i in histogram.indices) {
-            running += histogram[i]
-            cumulative[i] = running
-        }
-        return bands.indices.filter { index ->
-            val band = bands[index]
-            val low = floor(band.a).toInt().coerceIn(0, cumulative.lastIndex)
-            val high = ceil(band.d).toInt().coerceIn(0, cumulative.lastIndex)
-            cumulative[high] > cumulative[low] || (low == 0 && cumulative[0] >= 1)
-        }
+    companion object {
+        const val BAND_COUNT = 3
+        const val MAX_RADIUS_BIN = 300
+
+        private const val SPLAT_TRANSITION_START = 2016
+        private const val SPLAT_TRANSITION_END = 4032
+        private const val SPLAT_MINIMUM_BOUNDARY = 8f
+        private const val SPLAT_DOMAIN_OVERLAP = 2f
+        private const val MAX_SPREAD_FILTER_RADIUS = 4f
+        private const val MAX_SPREAD_DOMAIN_START = 10f
     }
+
+    /** `Process_32` uses (floor(a), ceil(d)] for band selection, including bin zero when a floors to zero. */
+    fun firstBin(band: LensBlurTent): Int {
+        val low = floor(band.a).toInt().coerceIn(0, MAX_RADIUS_BIN)
+        return if (low == 0) 0 else low + 1
+    }
+
+    fun lastBin(band: LensBlurTent): Int = ceil(band.d).toInt().coerceIn(0, MAX_RADIUS_BIN)
+
+    fun bandBit(bandIndex: Int, nearField: Boolean): Int =
+        1 shl (bandIndex + if (nearField) 0 else BAND_COUNT)
+
+    fun activeBands(mask: Int, nearField: Boolean): List<Int> =
+        bands.indices.filter { mask and bandBit(it, nearField) != 0 }
 }
