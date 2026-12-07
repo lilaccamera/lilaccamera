@@ -740,6 +740,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val imageSavedEvent: SharedFlow<String?> = _imageSavedEvent.asSharedFlow()
     private val _ultraHighResolutionFailureEvent = MutableSharedFlow<Boolean>()
     val ultraHighResolutionFailureEvent: SharedFlow<Boolean> = _ultraHighResolutionFailureEvent.asSharedFlow()
+    // A multi-frame shot that was taken but could not be saved.
+    private val _burstNotSavedEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val burstNotSavedEvent: SharedFlow<Unit> = _burstNotSavedEvent.asSharedFlow()
 
     // Shutter completion is independent of image delivery and the render/save queue.
     private val _captureCompletedEvent = MutableSharedFlow<MediaMetadata>()
@@ -6938,6 +6941,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
             if (photoId == null) {
                 PLog.e(TAG, "Failed to save burst image")
+                _burstNotSavedEvent.tryEmit(Unit)
                 return
             }
             // A one-frame stack is the camera's frame already.
@@ -6982,6 +6986,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             // A failed RAW merge returns without writing an image; it must not count as saved.
             if (isRawStack && !withContext(Dispatchers.IO) { GalleryManager.hasSavedImage(context, photoId) }) {
                 PLog.e(TAG, "Failed to save burst image")
+                _burstNotSavedEvent.tryEmit(Unit)
                 if (captureInfo.isUltraHighResolutionRaw) {
                     PLog.e(TAG, "Ultra-high-resolution RAW burst did not publish a JPEG: $photoId")
                     GalleryManager.deletePhotoOnly(context, photoId)
@@ -6994,6 +6999,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _imageSavedEvent.emit(photoId)
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to save image", e)
+            _burstNotSavedEvent.tryEmit(Unit)
         }
     }
 
