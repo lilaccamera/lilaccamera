@@ -4459,6 +4459,8 @@ class Camera2Controller(private val context: Context) {
                         ImageReader.newInstance(captureSize.width, captureSize.height, captureFormat, readerMaxImages)
                     }
                     imageReader = captureReader
+                    // A new reader changes the rule (RAW refuses while an earlier shot's frames are open); show it before a press.
+                    updateCaptureBusy()
                     if (ultraProfile != null) {
                         val rawReader = ImageReader.newInstance(
                             previewSize.width, previewSize.height, ultraProfile.rawFormat,
