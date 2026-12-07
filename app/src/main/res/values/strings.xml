@@ -13,6 +13,7 @@
     <string name="flash">Flash</string>
     <string name="timer">Timer</string>
     <string name="smile">Smile</string>
+    <string name="camera_shot_not_saved">The photo could not be saved. Press the shutter again.</string>
     <string name="smile_waiting">Shoots on each smile. Press to stop.</string>
     <string name="capture_mode_ultra_high_resolution">Ultra HD</string>
     <string name="camera_ultra_high_resolution_retry">The Ultra HD shot did not complete. Press the shutter again.</string>

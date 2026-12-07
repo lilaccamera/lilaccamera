@@ -14,8 +14,14 @@ import java.nio.ByteOrder
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-/** Solves exposure from the source frame on the GL context that owns its texture. */
-internal class RawExposureMeterGl(context: Context) {
+/**
+ * Solves exposure from the source frame on the GL context that owns its texture.
+ *
+ * [finishPasses] waits for the GPU after every pass, for drivers that let a pass read what the previous
+ * one has not finished writing despite glMemoryBarrier. A capture meter needs it: its buffers and result
+ * texture are fresh on the first shot of a process, so such a read yields zeros and the shot is dropped.
+ */
+internal class RawExposureMeterGl(context: Context, private val finishPasses: Boolean = false) {
     private val assets = context.applicationContext.assets
     private val toSrgb by lazy {
         RawToneMappingGl.computeWorkingToOutputTransform(ColorSpace.ProPhoto, ColorSpace.SRGB)
@@ -209,7 +215,7 @@ internal class RawExposureMeterGl(context: Context) {
         }
         GLES31.glBindImageTexture(0, output.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
         GLES31.glDispatchCompute(1, 1, 1)
-        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+        memoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
         GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
         return finishDispatch(output.id)
     }
@@ -237,6 +243,11 @@ internal class RawExposureMeterGl(context: Context) {
         val texture = finishDispatch(display.id)
         if (texture != 0) lastTimestampNs = maxOf(lastTimestampNs, timestampNs)
         return texture
+    }
+
+    private fun memoryBarrier(bits: Int) {
+        GLES31.glMemoryBarrier(bits)
+        if (finishPasses) GLES31.glFinish()
     }
 
     private fun finishDispatch(texture: Int): Int {
@@ -526,7 +537,7 @@ internal class RawExposureMeterGl(context: Context) {
 
         fun dispatch(x: Int, y: Int = 1) {
             GLES31.glDispatchCompute(x, y, 1)
-            GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+            memoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
         }
 
         fun updateLensGrid(grid: FloatArray) {
