@@ -4165,7 +4165,13 @@ class GlesYuvStacker(
                     pow(max(contrast, 0.0), uContrastWeight) *
                     pow(max(saturation, 0.0), uSaturationWeight) *
                     pow(max(wellExposedness, 0.0), uExposureWeight);
-                float admissibility = highlightValidity(rgb) * computeDeghostAlpha(coord);
+                // The 0 EV and bright frames give way to the dark frame well before they clip: their flat
+                // near-white areas otherwise outweigh its detail (bracketed photos kept the 0 EV frame's blown
+                // highlights while the dark frame had them). Only the dark frame keeps the clip-only gate.
+                float highlight = uExposureScale < 0.99
+                    ? highlightValidity(rgb)
+                    : 1.0 - smoothstep(0.88, 0.96, max3(rgb));
+                float admissibility = highlight * computeDeghostAlpha(coord);
 
                 // Store independent weight tiers. Flat or neutral regions have no
                 // contrast/saturation and therefore no quality weight; the next

@@ -4089,13 +4089,13 @@ object GalleryManager {
         "%.1f".format(100f * clipped / count)
     }.getOrDefault("?")
 
-    /** Share of sampled pixels with a channel at 250 or more, in percent, or "?" when unreadable. */
+    /** Share of sampled pixels with luma at 250 or more (as for the frames), in percent, or "?" when unreadable. */
     private fun clippedPercent(bitmap: Bitmap): String = runCatching {
         var clipped = 0
         var count = 0
         for (y in 0 until bitmap.height step 16) for (x in 0 until bitmap.width step 16) {
             val c = bitmap.getPixel(x, y)
-            if (maxOf(c shr 16 and 0xFF, c shr 8 and 0xFF, c and 0xFF) >= 250) clipped++
+            if (0.299f * (c shr 16 and 0xFF) + 0.587f * (c shr 8 and 0xFF) + 0.114f * (c and 0xFF) >= 250f) clipped++
             count++
         }
         "%.1f".format(100f * clipped / count)
