@@ -34,7 +34,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
-import com.hinnka.mycamera.ui.components.LabelledIcon
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.unit.dp
 import com.hinnka.mycamera.R
 import androidx.compose.foundation.Canvas
@@ -52,7 +55,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.ui.camera.ModeAmber
-import com.hinnka.mycamera.ui.camera.ViewfinderTextShadow
 import com.hinnka.mycamera.ui.components.SonySecondary
 import com.hinnka.mycamera.ui.components.SonyText
 import com.hinnka.mycamera.ui.components.SonyTrack
@@ -617,7 +619,7 @@ private fun ProcessingLine(
     ) {
         Box(Modifier.size(ProcessingIconSize), contentAlignment = Alignment.Center) { icon() }
         Column(Modifier.weight(1f)) {
-            val shadow = TextStyle(shadow = ViewfinderTextShadow)
+            val shadow = TextStyle(shadow = RowHalo)
             Text(text, color = if (error) MaterialTheme.colorScheme.error else SonyText, fontSize = 14.sp, lineHeight = 17.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = shadow)
             if (detail != null) {
@@ -646,7 +648,7 @@ private fun ProcessingColumn(
         Box(Modifier.size(ProcessingIconSize), contentAlignment = Alignment.Center) { icon() }
         Text(text, color = if (error) MaterialTheme.colorScheme.error else SonyText, fontSize = 11.5.sp, lineHeight = 14.sp,
             fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            style = TextStyle(shadow = ViewfinderTextShadow), modifier = Modifier.padding(bottom = 6.dp))
+            style = TextStyle(shadow = RowHalo), modifier = Modifier.padding(bottom = 6.dp))
         buttons()
     }
 }
@@ -670,15 +672,36 @@ private fun LabelledButton(
             .clearAndSetSemantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        LabelledIcon(icon = icon, label = label, tint = SonyText, shadowed = true)
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) { HaloIcon(icon, SonyText) }
+            Spacer(Modifier.height(5.dp))
+            Text(label, color = SonyText, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, softWrap = false,
+                style = TextStyle(shadow = RowHalo), modifier = Modifier.height(14.dp))
+        }
     }
 }
 
 private val ColumnButtonWidth = 56.dp
 
 @Composable
-private fun LineStateIcon(icon: ImageVector, tint: Color) {
-    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+private fun LineStateIcon(icon: ImageVector, tint: Color) = HaloIcon(icon, tint)
+
+/**
+ * The processing row sits over the photo with no fade behind it (only the action row below has one), so its
+ * text and icons carry a heavier dark halo than the viewfinder's.
+ */
+private val RowHalo = Shadow(color = Color.Black, offset = Offset.Zero, blurRadius = 8f)
+private val HaloOffsets = listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1)
+
+/** A 24 dp line icon with a 1 dp dark outline drawn around it. */
+@Composable
+private fun HaloIcon(icon: ImageVector, tint: Color) {
+    Box {
+        for ((dx, dy) in HaloOffsets) {
+            Icon(icon, null, tint = Color.Black.copy(alpha = 0.75f), modifier = Modifier.offset(dx.dp, dy.dp).size(24.dp))
+        }
+        Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
+    }
 }
 
 /** The render's share done as an orange arc over a dark track. */

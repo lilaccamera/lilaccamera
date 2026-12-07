@@ -1037,11 +1037,12 @@ fun GalleryDetailScreen(
             }
         }
 
-        // A dark fade under the item and action rows keeps their icons readable on bright photos.
+        // A dark fade under the action row keeps its icons readable on bright photos. It starts at the icons and is
+        // darkest under the labels; the item row above has a heavier halo on its own controls instead.
         val scrimAlpha by animateFloatAsState(if (overlaysHidden) 0f else 1f, label = "rowsScrim")
         if (scrimAlpha > 0f) {
-            val rowsDepth = ViewerActionRowHeight + ViewerItemRowHeight + RowsScrimFade
-            val stops = arrayOf(0f to Color.Transparent, RowsScrimFade / rowsDepth to RowsScrimColor, 1f to RowsScrimColor)
+            val rowsDepth = ViewerActionRowHeight
+            val stops = arrayOf(0f to Color.Transparent, 0.6f to RowsScrimColor, 1f to RowsScrimColor)
             Box(
                 (if (landscape) {
                     Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(rowsDepth + navRight)
@@ -2876,8 +2877,7 @@ private val ViewerTopRowLift = 4.dp
 private val ViewerTopRowSpace = ViewerTopRowHeight - ViewerTopRowLift * 2
 private val ViewerItemRowHeight = 56.dp
 private val ViewerActionRowHeight = 64.dp
-private val RowsScrimFade = 48.dp
-private val RowsScrimColor = Color.Black.copy(alpha = 0.5f)
+private val RowsScrimColor = Color.Black.copy(alpha = 0.45f)
 // The strip centred in the item row, and how far it drops in full view.
 private val VersionStripRest = ViewerActionRowHeight + (ViewerItemRowHeight - VersionStripHeight) / 2
 private val FullViewStripDrop = 56.dp
