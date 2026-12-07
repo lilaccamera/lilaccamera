@@ -4055,6 +4055,10 @@ object GalleryManager {
         shouldMirror: Boolean,
         colorSpace: ColorSpace,
     ): Bitmap {
+        // Measured before the stack: the stacker may consume the frames' buffers.
+        val inputClipping = "zero=${clippedPercent(images.getOrNull(frameSelection.zeroIndices.minOrNull() ?: 0))} " +
+            "high=${clippedPercent(images.getOrNull(frameSelection.highIndex))} " +
+            "low=${clippedPercent(images.getOrNull(frameSelection.lowIndex))}"
         val stackResult = MultiFrameStacker.processHdrBurstYuv(
             frames = buildYuvHdrStackFrames(
                 images = images,
@@ -4065,9 +4069,37 @@ object GalleryManager {
             aspectRatio = aspectRatio,
             colorSpace = colorSpace,
         ) ?: throw IllegalStateException("Failed to stack and compose aligned HDR YUV frames")
+        // Says which step loses the highlights when a bracketed photo still looks blown out.
+        PLog.i(TAG, "HDR bracket clipping %: $inputClipping fused=${clippedPercent(stackResult)} " +
+            "products=${frameSelection.fusionExposureProducts.joinToString()}")
 
         return mirrorBitmapIfNeeded(stackResult, shouldMirror)
     }
+
+    /** Share of sampled pixels at 250 or more in a frame's luma, in percent, or "?" when unreadable. */
+    private fun clippedPercent(image: SafeImage?): String = runCatching {
+        val plane = image!!.planes[0]
+        val buffer = plane.buffer.duplicate()
+        var clipped = 0
+        var count = 0
+        for (y in 0 until image.height step 16) for (x in 0 until image.width step 16) {
+            if ((buffer.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xFF) >= 250) clipped++
+            count++
+        }
+        "%.1f".format(100f * clipped / count)
+    }.getOrDefault("?")
+
+    /** Share of sampled pixels with a channel at 250 or more, in percent, or "?" when unreadable. */
+    private fun clippedPercent(bitmap: Bitmap): String = runCatching {
+        var clipped = 0
+        var count = 0
+        for (y in 0 until bitmap.height step 16) for (x in 0 until bitmap.width step 16) {
+            val c = bitmap.getPixel(x, y)
+            if (maxOf(c shr 16 and 0xFF, c shr 8 and 0xFF, c and 0xFF) >= 250) clipped++
+            count++
+        }
+        "%.1f".format(100f * clipped / count)
+    }.getOrDefault("?")
 
     private fun buildYuvHdrStackFrames(
         images: List<SafeImage>,
