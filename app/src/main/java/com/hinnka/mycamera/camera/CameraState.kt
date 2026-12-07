@@ -573,7 +573,10 @@ data class CameraState(
 
     /** Bracketed stacks at full size run out of memory on 4 GB phones (19 MP back camera), so they need the 12 or 8 MP cap. */
     val bracketBlockedBySize: Boolean
-        get() = photoResolutionCapMp == 0 && photoResolutionAdjustable && getCurrentCameraInfo()?.lensType != LensType.FRONT
+        get() = photoResolutionCapMp == 0 && photoResolutionAdjustable && getCurrentCameraInfo()?.lensType != LensType.FRONT &&
+            // Debug builds: `debug.lilac.bracket.full on` lifts the cap for memory tests.
+            !(com.hinnka.mycamera.BuildConfig.DEBUG &&
+                com.hinnka.mycamera.utils.SystemPropertiesUtil.get("debug.lilac.bracket.full")?.trim() == "on")
 
     val isRawMaxEnabled: Boolean
         get() = isMultiFrameEnabled && (useRaw || ultraHighResolutionEnabled)
