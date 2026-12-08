@@ -23,5 +23,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PhotonCamera"
-include(":app", ":sonybridge")
+include(":app", ":sonybridge", ":sonypermission")
  
