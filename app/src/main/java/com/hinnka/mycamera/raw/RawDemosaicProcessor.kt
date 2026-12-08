@@ -8555,7 +8555,13 @@ class RawDemosaicProcessor {
     }
 
     /** [release] on the GL thread, after any queued GL work; the next [getInstance] starts afresh. */
-    suspend fun releaseOnGlThread() = withContext(glDispatcher) { release() }
+    suspend fun releaseOnGlThread() {
+        // Retired before the queued release runs, so a caller starting now gets a fresh renderer, not this closing one.
+        synchronized(Companion) { if (instance === this) instance = null }
+        withContext(glDispatcher) { release() }
+        // release() retires this instance; its GL thread would otherwise idle for the life of the process.
+        if (instance !== this) glDispatcher.close()
+    }
 
     /**
      * 释放资源
@@ -8687,7 +8693,7 @@ class RawDemosaicProcessor {
         EGL14.eglTerminate(eglDisplay)
 
         isInitialized = false
-        instance = null
+        synchronized(Companion) { if (instance === this) instance = null }
         PLog.d(TAG, "RawDemosaicProcessor released")
     }
 
