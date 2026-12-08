@@ -1990,16 +1990,22 @@ class Camera2Controller(private val context: Context) {
             endZslCollection(shot, successful = true)
             return true
         }
-        val characteristics = getActiveOpenCameraCharacteristics()
-        builder?.apply {
-            if (characteristics?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
-                set(CaptureRequest.CONTROL_AE_LOCK, true)
+        // lilac: re-sending the viewfinder request mid-shot makes Sony's HAL fault on the GPU while the merge runs,
+        // and the failed GPU reset freezes the whole phone. The frame filter already drops frames whose exposure moved.
+        if (IS_LILAC) {
+            shot.zslLocksBefore = null
+        } else {
+            val characteristics = getActiveOpenCameraCharacteristics()
+            builder?.apply {
+                if (characteristics?.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                    set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
+                if (characteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
             }
-            if (characteristics?.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
-                set(CaptureRequest.CONTROL_AWB_LOCK, true)
-            }
+            updatePreview()
         }
-        updatePreview()
         // The stream can stop feeding the reader mid-shot (a setting change retires the ring), or never match again.
         val timeout = Runnable {
             shot.timeout = null
