@@ -5394,6 +5394,8 @@ object GalleryManager {
         captureExposureInputs: RawCaptureExposureInputs? = null,
         /** The viewfinder frame whose large-scale brightness the render takes; see [ViewfinderToneGuide]. */
         viewfinderGuide: Bitmap? = null,
+        /** How far the render moves toward [viewfinderGuide], 0 to 1; see [ViewfinderToneGuide.strengthForHdrRatio]. */
+        viewfinderGuideStrength: Float = 1f,
         /** Capture-time profile for a queued render; null reads the current preference. */
         rawNoiseProfileId: String? = null,
         /** The merge's own sharpen tuning, for a merged burst's first render; null for later renders. */
@@ -5492,7 +5494,7 @@ object GalleryManager {
             if (resumeFrom == null) onRawRendered?.invoke(rawResult, updatedMetadata)
             var bitmap = rawResult.sdrBitmap
             if (!jpegSaved && viewfinderGuide != null && !viewfinderGuide.isRecycled) {
-                ViewfinderToneGuide.apply(bitmap, viewfinderGuide)
+                ViewfinderToneGuide.apply(bitmap, viewfinderGuide, viewfinderGuideStrength)
             }
 
             if (updatedMetadata.isMirrored) {

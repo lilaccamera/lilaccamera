@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.render
 
+import com.hinnka.mycamera.raw.ViewfinderToneGuide
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
@@ -152,6 +153,7 @@ class RawRenderService : Service() {
                 captureExposureInputs = if (job.mergedBurst) null else job.exposureInputs(viewfinder),
                 // A merged burst's first render only: later edits keep the user's own exposure.
                 viewfinderGuide = viewfinder.takeIf { job.mergedBurst },
+                viewfinderGuideStrength = ViewfinderToneGuide.strengthForHdrRatio(job.maxHdrRatio),
                 rawNoiseProfileId = job.rawNoiseProfileId,
                 mergeSharpenTuningSnr = job.mergeSharpenTuningSnr,
                 mergeSharpenAttenuationScale = job.mergeSharpenAttenuationScale,

@@ -15,6 +15,20 @@ constexpr float kMinCorrelation = .8f;
 constexpr float kMinGain = 1.f / 16.f;
 constexpr float kMaxGain = 2.f;
 constexpr float kClipLuma = .95f;
+// [1 2 1] passes over the 24-column gain grid that make its broad part: about two cells of spread.
+constexpr int kBroadPasses = 8;
+// Darkest share of pixels matched to the viewfinder, the code the matching toe ends at, and its most depth.
+constexpr float kBlackPercentile = .01f;
+constexpr float kToeKnee = .25f;
+constexpr float kMaxBlack = .08f;
+
+/** The [q] quantile of [values], which it reorders. */
+float Percentile(std::vector<float>& values, float q) {
+  if (values.empty()) return 0.f;
+  const auto nth = values.begin() + static_cast<std::ptrdiff_t>(q * static_cast<float>(values.size() - 1));
+  std::nth_element(values.begin(), nth, values.end());
+  return *nth;
+}
 
 float Smooth(float t) { return t * t * (3.f - 2.f * t); }
 float Luma(float r, float g, float b) { return .299f * r + .587f * g + .114f * b; }
@@ -156,11 +170,13 @@ std::vector<float> ViewfinderLuma(JNIEnv* env, jobject bitmap, int* vw, int* vh)
 
 /**
  * Returns {applied, candidate index, correlation, gain min, gain max}, or null when the render
- * cannot be locked. [linear]: the render's half floats hold linear light, not display codes.
+ * cannot be locked. [linear]: the render's half floats hold linear light, not display codes. [strength]: the
+ * fraction of the way (in log brightness) the render moves toward the viewfinder; gain min/max are reported in full.
  */
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
-    JNIEnv* env, jobject /* thiz */, jobject render, jobjectArray candidates, jint gx, jboolean linear) {
+    JNIEnv* env, jobject /* thiz */, jobject render, jobjectArray candidates, jint gx, jboolean linear,
+    jfloat strength) {
   AndroidBitmapInfo info;
   if (AndroidBitmap_getInfo(env, render, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return nullptr;
   if (info.format != ANDROID_BITMAP_FORMAT_RGBA_F16 && info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return nullptr;
@@ -170,7 +186,7 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
   void* locked = nullptr;
   if (AndroidBitmap_lockPixels(env, render, &locked) != ANDROID_BITMAP_RESULT_SUCCESS) return nullptr;
   auto* pixels = static_cast<uint8_t*>(locked);
-  float result[5] = {0, -1, -1, 1, 1};
+  float result[6] = {0, -1, -1, 1, 1, 0};
 
   int sw = 0, sh = 0;
   const auto render_samples = SampleLuma(info, pixels, kSampleStep, linear, &sw, &sh);
@@ -225,7 +241,7 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
     Blur(render_mask_blur, gx, gy, 2);
     // An encoded render is close to a 2.2 power: scaling linear light by g scales the code by g^(1/2.2).
     const float power = linear ? 1.f : 1.f / 2.2f;
-    std::vector<float> cell_factor(gx * gy);
+    std::vector<float> log_gain(gx * gy);
     float lo = kMaxGain, hi = kMinGain;
     for (int i = 0; i < gx * gy; ++i) {
       const float target = vf_mean[i] / std::max(vf_mask_blur[i], 1e-3f);
@@ -235,17 +251,59 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
       g = 1.f + (g - 1.f) * std::clamp(cell_mask[i] * 2.f, 0.f, 1.f);
       lo = std::min(lo, g);
       hi = std::max(hi, g);
-      cell_factor[i] = std::pow(g, power);
+      log_gain[i] = std::log(g);
     }
+    // The broad part of the gain (vignetting, overall level) always applies; [strength] scales only the local
+    // part, which is where the render's own shadow lift and highlight compression live.
+    auto broad = log_gain;
+    Blur(broad, gx, gy, kBroadPasses);
+    std::vector<float> cell_factor(gx * gy), code_factor(gx * gy);
+    for (int i = 0; i < gx * gy; ++i) {
+      const float log_cell = broad[i] + strength * (log_gain[i] - broad[i]);
+      cell_factor[i] = std::exp(power * log_cell);
+      code_factor[i] = std::exp(log_cell / 2.2f);
+    }
+    // A lifted render floor reads as a grey veil: a toe below kToeKnee moves the guided render's darkest percent
+    // to where the viewfinder's is, leaving mid-tones, highlights and the shadow lift above the knee alone.
+    std::vector<float> guided(render_samples.size());
+    for (int sy = 0; sy < sh; ++sy) {
+      const int cy = std::min(sy * gy / sh, gy - 1);
+      for (int sx = 0; sx < sw; ++sx) {
+        const size_t i = static_cast<size_t>(sy) * sw + sx;
+        guided[i] = render_samples[i] * code_factor[cy * gx + std::min(sx * gx / sw, gx - 1)];
+      }
+    }
+    std::vector<float> vf_sorted = vf;
+    const float render_black = Percentile(guided, kBlackPercentile);
+    const float above = std::max(1.f - render_black / kToeKnee, 0.f);
+    const float black = above > 0.f
+        ? std::clamp((render_black - Percentile(vf_sorted, kBlackPercentile)) / (above * above), 0.f, kMaxBlack)
+        : 0.f;
+    result[5] = black;
+    const auto toe = [black](float code) {
+      const float t = std::max(1.f - code / kToeKnee, 0.f);
+      return std::max(code - black * t * t, 0.f);
+    };
     // Where the viewfinder nears its clip, never brighten.
     Blur(vf, vw, vh, 3);
-    if (info.format == ANDROID_BITMAP_FORMAT_RGBA_F16) {
-      ScaleRows<__fp16>(pixels, info, cell_factor, gx, gy, vf, vw, vh, [](__fp16* p, float k) {
-        for (int c = 0; c < 3; ++c) p[c] = static_cast<__fp16>(static_cast<float>(p[c]) * k);
+    if (info.format == ANDROID_BITMAP_FORMAT_RGBA_F16 && linear) {
+      ScaleRows<__fp16>(pixels, info, cell_factor, gx, gy, vf, vw, vh, [=](__fp16* p, float k) {
+        for (int c = 0; c < 3; ++c) {
+          const float code = std::pow(std::max(static_cast<float>(p[c]) * k, 0.f), 1.f / 2.2f);
+          p[c] = static_cast<__fp16>(std::pow(toe(code), 2.2f));
+        }
+      });
+    } else if (info.format == ANDROID_BITMAP_FORMAT_RGBA_F16) {
+      ScaleRows<__fp16>(pixels, info, cell_factor, gx, gy, vf, vw, vh, [=](__fp16* p, float k) {
+        for (int c = 0; c < 3; ++c) {
+          p[c] = static_cast<__fp16>(toe(static_cast<float>(p[c]) * k));
+        }
       });
     } else {
-      ScaleRows<uint8_t>(pixels, info, cell_factor, gx, gy, vf, vw, vh, [](uint8_t* p, float k) {
-        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::min(p[c] * k + .5f, 255.f));
+      ScaleRows<uint8_t>(pixels, info, cell_factor, gx, gy, vf, vw, vh, [=](uint8_t* p, float k) {
+        for (int c = 0; c < 3; ++c) {
+          p[c] = static_cast<uint8_t>(std::min(toe(p[c] * k / 255.f) * 255.f + .5f, 255.f));
+        }
       });
     }
     result[0] = 1;
@@ -253,7 +311,7 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
     result[4] = hi;
   }
   AndroidBitmap_unlockPixels(env, render);
-  jfloatArray out = env->NewFloatArray(5);
-  if (out) env->SetFloatArrayRegion(out, 0, 5, result);
+  jfloatArray out = env->NewFloatArray(6);
+  if (out) env->SetFloatArrayRegion(out, 0, 6, result);
   return out;
 }

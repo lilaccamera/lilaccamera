@@ -15,8 +15,18 @@ object ViewfinderToneGuide {
     private const val TAG = "ViewfinderToneGuide"
     private const val GRID_X = 24
 
-    /** Applies the guide to [render] in place; false (render unchanged) when the frames do not match. */
-    fun apply(render: Bitmap, viewfinder: Bitmap): Boolean {
+    /**
+     * The HDR ratio as the guide's strength: up to 4 the render takes the viewfinder's brightness fully, above it
+     * keeps more of its own shadow lift and highlight compression (8: half way, 20: a fifth of the guide).
+     */
+    fun strengthForHdrRatio(ratio: Float?): Float =
+        if (ratio == null || !ratio.isFinite()) 1f else (4f / ratio).coerceIn(0.2f, 1f)
+
+    /**
+     * Applies the guide to [render] in place, moving it [strength] (0 to 1, in log brightness) of the way to the
+     * viewfinder; false (render unchanged) when the frames do not match.
+     */
+    fun apply(render: Bitmap, viewfinder: Bitmap, strength: Float = 1f): Boolean {
         val start = System.currentTimeMillis()
         val f16 = render.config == Bitmap.Config.RGBA_F16
         if (!render.isMutable || !(f16 || render.config == Bitmap.Config.ARGB_8888)) {
@@ -30,7 +40,7 @@ object ViewfinderToneGuide {
             )
         val candidates = orientations(viewfinder, render.width > render.height)
         val result = try {
-            guideNative(render, candidates.toTypedArray(), GRID_X, linearF16)
+            guideNative(render, candidates.toTypedArray(), GRID_X, linearF16, strength.coerceIn(0f, 1f))
         } finally {
             candidates.forEach { if (it !== viewfinder) it.recycle() }
         }
@@ -45,18 +55,19 @@ object ViewfinderToneGuide {
         PLog.i(
             TAG,
             "Applied: config=${render.config} colorSpace=${render.colorSpace?.name} correlation=${"%.3f".format(result[2])} " +
-                "candidate=${result[1].toInt()} gain=${"%.2f".format(result[3])}..${"%.2f".format(result[4])} " +
+                "candidate=${result[1].toInt()} strength=${"%.2f".format(strength)} gain=${"%.2f".format(result[3])}..${"%.2f".format(result[4])} black=${"%.3f".format(result[5])} " +
                 "took=${System.currentTimeMillis() - start}ms",
         )
         return true
     }
 
-    /** {applied, candidate, correlation, gain min, gain max}, or null; cpp/viewfinder_tone_guide_jni.cpp. */
+    /** {applied, candidate, correlation, gain min, gain max, black point}, or null; cpp/viewfinder_tone_guide_jni.cpp. */
     private external fun guideNative(
         render: Bitmap,
         candidates: Array<Bitmap>,
         gx: Int,
         linear: Boolean,
+        strength: Float,
     ): FloatArray?
 
     init {
