@@ -27,7 +27,26 @@ constexpr float kMaxBlack = .08f;
 constexpr int kBaseRadius = 6;
 constexpr float kBaseEdge = .04f;
 constexpr float kDetailAmount = .8f;
+// Clarity: structure between kBaseRadius and kBroadRadius quarter-resolution pixels (the curtain folds, the wall's
+// shading) is boosted by kClarity in log brightness, so a render with lifted shadows keeps its depth.
+constexpr int kBroadRadius = 32;
+constexpr float kClarity = .5f;
 constexpr float kMaxSaturation = 2.f;
+// Share (in log) of the viewfinder's saturation lead the render takes: the full match looked overdone.
+constexpr float kSaturationMatch = .8f;
+// Shadow colour: per-channel balance matched to the viewfinder in luma bands of kTintBand, faded out between
+// kTintFadeStart and kTintFadeEnd so mid-tones and highlights keep the render's colour.
+constexpr int kTintBands = 8;
+constexpr float kTintBand = .08f;
+constexpr float kTintFadeStart = .4f;
+constexpr float kTintFadeEnd = .64f;
+constexpr int kTintMinSamples = 200;
+// The near-black colour offset is removed fully at black, fading out by kPedestalFadeEnd, at most kMaxPedestal.
+constexpr float kPedestalFadeEnd = .3f;
+constexpr float kMaxPedestal = .04f;
+// Shadow lift for high HDR ratios: luma l gains lift * l * (1 - l)^4, added as grey; lift = kMaxLift at ratio 20,
+// none at 2.
+constexpr float kMaxLift = .9f;
 
 /** The [q] quantile of [values], which it reorders. */
 float Percentile(std::vector<float>& values, float q) {
@@ -196,22 +215,37 @@ struct SaturationSum {
   float Mean() const { return count > 0 ? static_cast<float>(sum / count) : 0.f; }
 };
 
-/** Saturation of a viewfinder candidate (RGBA_8888), 0 when it cannot be read. */
-float ViewfinderSaturation(JNIEnv* env, jobject bitmap) {
+/** A viewfinder candidate (RGBA_8888) as display-code RGB, with its saturation; empty when unreadable. */
+struct ViewfinderColour {
+  std::vector<float> rgb;
+  int w = 0, h = 0;
+  float saturation = 0.f;
+};
+
+ViewfinderColour ReadViewfinderColour(JNIEnv* env, jobject bitmap) {
+  ViewfinderColour out;
   AndroidBitmapInfo info;
   void* pixels = nullptr;
   if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
       info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
       AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
-    return 0.f;
+    return out;
   }
+  out.w = static_cast<int>(info.width);
+  out.h = static_cast<int>(info.height);
+  out.rgb.resize(static_cast<size_t>(out.w) * out.h * 3);
   SaturationSum s;
-  for (uint32_t y = 0; y < info.height; ++y) {
+  for (int y = 0; y < out.h; ++y) {
     const uint8_t* row = static_cast<uint8_t*>(pixels) + static_cast<size_t>(y) * info.stride;
-    for (uint32_t x = 0; x < info.width; ++x) s.Add(row[x * 4] / 255.f, row[x * 4 + 1] / 255.f, row[x * 4 + 2] / 255.f);
+    for (int x = 0; x < out.w; ++x) {
+      float* c = &out.rgb[(static_cast<size_t>(y) * out.w + x) * 3];
+      for (int i = 0; i < 3; ++i) c[i] = row[x * 4 + i] / 255.f;
+      s.Add(c[0], c[1], c[2]);
+    }
   }
   AndroidBitmap_unlockPixels(env, bitmap);
-  return s.Mean();
+  out.saturation = s.Mean();
+  return out;
 }
 
 /** A render pixel's colour in display codes, and back; [linear] half floats hold linear light. */
@@ -240,16 +274,19 @@ void WriteCodes(Pixel* p, bool linear, const float* c) {
 }
 
 /**
- * Boosts texture against an edge-aware quarter-resolution base and raises saturation toward [target_saturation]
- * (a SaturationSum mean; 0 leaves it). Returns the saturation factor used.
+ * Matches the shadows' colour balance to [vf] band by band, boosts texture against an edge-aware
+ * quarter-resolution base, raises saturation toward the viewfinder's and lifts shadows by [lift].
+ * Returns the saturation factor used.
  */
 template <typename Pixel>
-float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, float target_saturation) {
+float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, const ViewfinderColour& vf, float lift) {
   const int w = static_cast<int>(info.width);
   const int h = static_cast<int>(info.height);
   const int qw = std::max(w / 4, 1), qh = std::max(h / 4, 1);
   std::vector<float> q(static_cast<size_t>(qw) * qh);
   SaturationSum render_sat;
+  double band_render[kTintBands][3] = {}, band_vf[kTintBands][3] = {};
+  int band_count[kTintBands] = {};
   for (int qy = 0; qy < qh; ++qy) {
     for (int qx = 0; qx < qw; ++qx) {
       float sum[3] = {0, 0, 0};
@@ -265,28 +302,80 @@ float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, float 
       }
       for (float& v : sum) v /= std::max(n, 1);
       render_sat.Add(sum[0], sum[1], sum[2]);
+      const float block_luma = Luma(sum[0], sum[1], sum[2]);
+      const int band = static_cast<int>(block_luma / kTintBand);
+      if (!vf.rgb.empty() && band < kTintBands) {
+        const int vx = std::min(static_cast<int>(static_cast<int64_t>(qx) * 4 * vf.w / w), vf.w - 1);
+        const int vy = std::min(static_cast<int>(static_cast<int64_t>(qy) * 4 * vf.h / h), vf.h - 1);
+        const float* v = &vf.rgb[(static_cast<size_t>(vy) * vf.w + vx) * 3];
+        if (Luma(v[0], v[1], v[2]) < kClipLuma) {
+          for (int i = 0; i < 3; ++i) {
+            band_render[band][i] += sum[i];
+            band_vf[band][i] += v[i];
+          }
+          band_count[band]++;
+        }
+      }
       q[static_cast<size_t>(qy) * qw + qx] = std::log(std::max(Luma(sum[0], sum[1], sum[2]), 1.f / 255.f));
     }
   }
   // Guided filter of the log luma by itself: smooth inside regions, steps kept at strong edges.
   std::vector<float> qq(q.size());
   for (size_t i = 0; i < q.size(); ++i) qq[i] = q[i] * q[i];
-  const auto mean = BoxMean(q, qw, qh, kBaseRadius);
-  const auto mean_sq = BoxMean(qq, qw, qh, kBaseRadius);
-  std::vector<float> a(q.size()), b(q.size());
-  for (size_t i = 0; i < q.size(); ++i) {
-    const float var = std::max(mean_sq[i] - mean[i] * mean[i], 0.f);
-    a[i] = var / (var + kBaseEdge);
-    b[i] = mean[i] - a[i] * mean[i];
-  }
-  const auto ma = BoxMean(a, qw, qh, kBaseRadius);
-  const auto mb = BoxMean(b, qw, qh, kBaseRadius);
+  const auto guided = [&](int radius) {
+    const auto mean = BoxMean(q, qw, qh, radius);
+    const auto mean_sq = BoxMean(qq, qw, qh, radius);
+    std::vector<float> a(q.size()), b(q.size());
+    for (size_t i = 0; i < q.size(); ++i) {
+      const float var = std::max(mean_sq[i] - mean[i] * mean[i], 0.f);
+      a[i] = var / (var + kBaseEdge);
+      b[i] = mean[i] - a[i] * mean[i];
+    }
+    const auto ma = BoxMean(a, qw, qh, radius);
+    const auto mb = BoxMean(b, qw, qh, radius);
+    std::vector<float> out(q.size());
+    for (size_t i = 0; i < q.size(); ++i) out[i] = ma[i] * q[i] + mb[i];
+    return out;
+  };
+  const auto fine = guided(kBaseRadius);
+  const auto broad = guided(kBroadRadius);
+  // One upsampled field: detail boost and clarity both act on log luma, so their offsets add.
   std::vector<float> base(q.size());
-  for (size_t i = 0; i < q.size(); ++i) base[i] = ma[i] * q[i] + mb[i];
+  for (size_t i = 0; i < q.size(); ++i) base[i] = fine[i] - kClarity / kDetailAmount * (fine[i] - broad[i]);
 
   const float measured = render_sat.Mean();
-  const float saturation = measured > 0.f && target_saturation > 0.f
-      ? std::clamp(target_saturation / measured, 1.f, kMaxSaturation) : 1.f;
+  const float saturation = measured > 0.f && vf.saturation > 0.f
+      ? std::clamp(std::pow(vf.saturation / measured, kSaturationMatch), 1.f, kMaxSaturation) : 1.f;
+  // Per band: the viewfinder's chromaticity over the render's, luma kept; 1 where a band has too few samples.
+  float tint[kTintBands][3];
+  for (int b = 0; b < kTintBands; ++b) {
+    const double rl = Luma(band_render[b][0], band_render[b][1], band_render[b][2]);
+    const double vl = Luma(band_vf[b][0], band_vf[b][1], band_vf[b][2]);
+    for (int i = 0; i < 3; ++i) {
+      tint[b][i] = band_count[b] >= kTintMinSamples && rl > 0 && vl > 0 && band_render[b][i] > 0
+          ? std::clamp(static_cast<float>((band_vf[b][i] / vl) / (band_render[b][i] / rl)), .8f, 1.25f) : 1.f;
+    }
+    const float norm = Luma(tint[b][0], tint[b][1], tint[b][2]);
+    for (float& t : tint[b]) t /= norm;
+  }
+  // Near black both frames are mostly noise and the ratio swings (a green smudge in deep shadow): the darkest
+  // band takes the next band's balance.
+  for (int i = 0; i < 3; ++i) tint[0][i] = tint[1][i];
+  // A colour cast near black is an offset (black-level pedestal times white-balance gains), not a gain: the
+  // darkest band's mean colour minus the viewfinder's scaled to the same luma, without its luma part.
+  float pedestal[3] = {0, 0, 0};
+  if (band_count[0] >= kTintMinSamples) {
+    const double n = band_count[0];
+    const double rl = Luma(band_render[0][0], band_render[0][1], band_render[0][2]);
+    const double vl = Luma(band_vf[0][0], band_vf[0][1], band_vf[0][2]);
+    if (vl > 0) {
+      for (int i = 0; i < 3; ++i) {
+        pedestal[i] = static_cast<float>((band_render[0][i] - rl / vl * band_vf[0][i]) / n);
+      }
+      const float pl = Luma(pedestal[0], pedestal[1], pedestal[2]);
+      for (float& v : pedestal) v = std::clamp(v - pl, -kMaxPedestal, kMaxPedestal);
+    }
+  }
   std::vector<int> bx0(w);
   std::vector<float> bfx(w);
   for (int x = 0; x < w; ++x) {
@@ -309,12 +398,32 @@ float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, float 
       const float base_log = (r0[x0] * (1 - tx) + r0[x1] * tx) * (1 - ty) + (r1[x0] * (1 - tx) + r1[x1] * tx) * ty;
       float c[3];
       ReadCodes(row + x * 4, linear, c);
+      const float l_raw = Luma(c[0], c[1], c[2]);
+      if (l_raw < kPedestalFadeEnd) {
+        const float fade = 1.f - l_raw / kPedestalFadeEnd;
+        for (int i = 0; i < 3; ++i) c[i] -= fade * pedestal[i];
+      }
+      const float l0 = Luma(c[0], c[1], c[2]);
+      if (l0 < kTintFadeEnd) {
+        const float pos = std::clamp(l0 / kTintBand - .5f, 0.f, kTintBands - 1.f);
+        const int b0 = static_cast<int>(pos);
+        const int b1 = std::min(b0 + 1, kTintBands - 1);
+        const float t = pos - b0;
+        const float fade = std::clamp((kTintFadeEnd - l0) / (kTintFadeEnd - kTintFadeStart), 0.f, 1.f);
+        for (int i = 0; i < 3; ++i) c[i] *= 1.f + fade * (tint[b0][i] * (1 - t) + tint[b1][i] * t - 1.f);
+      }
       const float l = std::max(Luma(c[0], c[1], c[2]), 1.f / 255.f);
-      // No boost near black (noise) or near white (would clip).
-      const float weight = std::clamp((l - .02f) / .06f, 0.f, 1.f) * std::clamp((.97f - l) / .1f, 0.f, 1.f);
+      // Deep shadows (noise, and the lift below raises it) get neither detail nor saturation boost; near white
+      // would clip.
+      const float shadow = std::clamp((l - .04f) / .16f, 0.f, 1.f);
+      const float weight = shadow * std::clamp((.97f - l) / .1f, 0.f, 1.f);
       const float k = weight > 0.f ? std::exp(weight * kDetailAmount * (std::log(l) - base_log)) : 1.f;
       const float lk = l * k;
-      for (float& v : c) v = lk + saturation * (v * k - lk);
+      const float shade = std::clamp(1.f - lk, 0.f, 1.f);
+      // The lift adds grey: shadows get brighter without their colour (and colour noise) growing with them.
+      const float lifted = lk * lift * shade * shade * shade * shade;
+      const float sat = 1.f + (saturation - 1.f) * shadow;
+      for (float& v : c) v = lk + sat * (v * k - lk) + lifted;
       WriteCodes(row + x * 4, linear, c);
     }
   }
@@ -338,7 +447,7 @@ std::vector<float> ViewfinderLuma(JNIEnv* env, jobject bitmap, int* vw, int* vh)
 }  // namespace
 
 /**
- * Returns {applied, candidate index, correlation, gain min, gain max, black, saturation}, or null when the render
+ * Returns {applied, candidate index, correlation, gain min, gain max, black, saturation, lift}, or null when the render
  * cannot be locked. [linear]: the render's half floats hold linear light, not display codes. [strength]: the
  * fraction of the way (in log brightness) the render moves toward the viewfinder; gain min/max are reported in full.
  */
@@ -355,7 +464,7 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
   void* locked = nullptr;
   if (AndroidBitmap_lockPixels(env, render, &locked) != ANDROID_BITMAP_RESULT_SUCCESS) return nullptr;
   auto* pixels = static_cast<uint8_t*>(locked);
-  float result[7] = {0, -1, -1, 1, 1, 0, 1};
+  float result[8] = {0, -1, -1, 1, 1, 0, 1, 0};
 
   int sw = 0, sh = 0;
   const auto render_samples = SampleLuma(info, pixels, kSampleStep, linear, &sw, &sh);
@@ -476,17 +585,21 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
       });
     }
     jobject chosen = env->GetObjectArrayElement(candidates, static_cast<jsize>(result[1]));
-    const float vf_saturation = ViewfinderSaturation(env, chosen);
+    const auto vf_colour = ReadViewfinderColour(env, chosen);
     env->DeleteLocalRef(chosen);
+    // The strength is 4 / HDR ratio (ViewfinderToneGuide.strengthForHdrRatio): ratios above 2 lift shadows.
+    const float ratio = 4.f / std::max(strength, .01f);
+    const float lift = kMaxLift * std::clamp((ratio - 2.f) / 18.f, 0.f, 1.f);
+    result[7] = lift;
     result[6] = info.format == ANDROID_BITMAP_FORMAT_RGBA_F16
-        ? Finish<__fp16>(pixels, info, linear, vf_saturation)
-        : Finish<uint8_t>(pixels, info, linear, vf_saturation);
+        ? Finish<__fp16>(pixels, info, linear, vf_colour, lift)
+        : Finish<uint8_t>(pixels, info, linear, vf_colour, lift);
     result[0] = 1;
     result[3] = lo;
     result[4] = hi;
   }
   AndroidBitmap_unlockPixels(env, render);
-  jfloatArray out = env->NewFloatArray(7);
-  if (out) env->SetFloatArrayRegion(out, 0, 7, result);
+  jfloatArray out = env->NewFloatArray(8);
+  if (out) env->SetFloatArrayRegion(out, 0, 8, result);
   return out;
 }

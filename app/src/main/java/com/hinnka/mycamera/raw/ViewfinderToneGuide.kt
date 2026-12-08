@@ -55,13 +55,13 @@ object ViewfinderToneGuide {
         PLog.i(
             TAG,
             "Applied: config=${render.config} colorSpace=${render.colorSpace?.name} correlation=${"%.3f".format(result[2])} " +
-                "candidate=${result[1].toInt()} strength=${"%.2f".format(strength)} gain=${"%.2f".format(result[3])}..${"%.2f".format(result[4])} black=${"%.3f".format(result[5])} saturation=${"%.2f".format(result[6])} " +
+                "candidate=${result[1].toInt()} strength=${"%.2f".format(strength)} gain=${"%.2f".format(result[3])}..${"%.2f".format(result[4])} black=${"%.3f".format(result[5])} saturation=${"%.2f".format(result[6])} lift=${"%.2f".format(result[7])} " +
                 "took=${System.currentTimeMillis() - start}ms",
         )
         return true
     }
 
-    /** {applied, candidate, correlation, gain min, gain max, black point, saturation factor}, or null; cpp/viewfinder_tone_guide_jni.cpp. */
+    /** {applied, candidate, correlation, gain min, gain max, black point, saturation factor, shadow lift}, or null; cpp/viewfinder_tone_guide_jni.cpp. */
     private external fun guideNative(
         render: Bitmap,
         candidates: Array<Bitmap>,
