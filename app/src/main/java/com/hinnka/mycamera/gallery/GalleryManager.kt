@@ -153,6 +153,7 @@ import kotlin.use
  */
 object GalleryManager {
     private const val TAG = "PhotoManager"
+    private const val RAW_DNG_WRITE_SLOTS = 2
     private val metadataMutex = Mutex()
     private const val THUMBNAIL_MAX_EDGE = 512
     private const val BURST_DIR = "burst"
@@ -246,7 +247,22 @@ object GalleryManager {
 
     val processingScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     // Bound native RAW inputs to one background writer and one foreground capture.
-    private val rawDngWriteSlots = Semaphore(2)
+    private val rawDngWriteSlots = Semaphore(RAW_DNG_WRITE_SLOTS)
+
+    /**
+     * Gives back a [rawDngWriteSlots] permit. When no other RAW save holds one, the RAW renderer's GL context is
+     * closed too: merges run in it, and it kept about 550 MB after each saved Pro shot (the next merge then peaked
+     * near 1.4 GB and the app was killed). A shot still capturing takes its slot before it uses the renderer.
+     */
+    private fun releaseRawDngWriteSlot() {
+        rawDngWriteSlots.release()
+        if (rawDngWriteSlots.availablePermits == RAW_DNG_WRITE_SLOTS) {
+            PLog.i(TAG, "No RAW save in progress: closing the RAW renderer's GL context")
+            // Not a suspend call here: the RAW save coroutines sit at the JVM's method size limit.
+            processingScope.launch { RawDemosaicProcessor.getInstance().releaseOnGlThread() }
+        }
+    }
+
     private val rawDngWriteMutex = Mutex()
     private class DeferredRawDngWrite(val start: CompletableDeferred<Unit>, val job: Job)
     private val deferredRawDngWrites = ConcurrentHashMap<String, DeferredRawDngWrite>()
@@ -589,7 +605,7 @@ object GalleryManager {
                         try {
                             withContext(NonCancellable) { releaseInput() }
                         } finally {
-                            rawDngWriteSlots.release()
+                            releaseRawDngWriteSlot()
                         }
                     }
                 }
@@ -3690,7 +3706,7 @@ object GalleryManager {
             } finally {
                 image.close()
                 LargeDirectBuffer.free(rawBufferToRelease)
-                if (ownsDngWriteSlot) rawDngWriteSlots.release()
+                if (ownsDngWriteSlot) releaseRawDngWriteSlot()
             }
         }
     }
@@ -5265,7 +5281,7 @@ object GalleryManager {
                     stackProcessor?.releaseGpuBayerSource(gpuBayerSourceToRelease)
                 }
             } finally {
-                if (ownsDngWriteSlot) rawDngWriteSlots.release()
+                if (ownsDngWriteSlot) releaseRawDngWriteSlot()
             }
         }
     }
