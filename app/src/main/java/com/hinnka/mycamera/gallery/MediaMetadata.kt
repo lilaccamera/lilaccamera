@@ -273,10 +273,16 @@ data class MediaMetadata(
         return "f/${String.format("%.1f", aperture)}"
     }
 
+    /** The HDR ratio limit when the shutter was pressed, so moving the slider later leaves this shot alone. */
+    val rawCaptureHdrRatioLimit: Float?
+        get() = customProperties[RAW_HDR_RATIO_LIMIT]?.toFloatOrNull()?.takeIf { it.isFinite() }
+
     companion object {
         private const val TAG = "PhotoMetadata"
         /** customProperties key: how many frames of a stacked photo were taken before the shutter press. */
         const val ZSL_FRAMES_BEFORE_PRESS = "zsl_frames_before_press"
+        /** customProperties key: the HDR ratio limit when the shutter was pressed. */
+        const val RAW_HDR_RATIO_LIMIT = "raw_hdr_ratio_limit"
         private const val RAW_ISO_FALLBACK_VALUE = 100
         // 旧格式，以后不再更新
         fun fromLegacyJson(json: String): MediaMetadata? {

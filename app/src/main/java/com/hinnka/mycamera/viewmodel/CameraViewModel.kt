@@ -256,7 +256,8 @@ private fun resolveEffectiveRawAutoExposure(
 private fun rawProcessingMetadataProperties(
     userPrefs: UserPreferences?,
 ): Map<String, String> =
-    RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
+    RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true) +
+        listOfNotNull(userPrefs?.let { MediaMetadata.RAW_HDR_RATIO_LIMIT to it.mlAeMaxHdrRatio.toString() })
 
 private fun withZslFrames(properties: Map<String, String>, framesBeforePress: Int): Map<String, String> =
     if (framesBeforePress > 0) properties + (MediaMetadata.ZSL_FRAMES_BEFORE_PRESS to framesBeforePress.toString()) else properties

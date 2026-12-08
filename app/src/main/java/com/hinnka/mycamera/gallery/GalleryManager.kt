@@ -3326,7 +3326,7 @@ object GalleryManager {
                     viewfinderPreviewToCaptureRotationDegrees =
                         viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
                     sceneExposureDeviceLimits = RawSceneExposureDeviceLimits.fromCameraCharacteristics(characteristics),
-                    maxHdrRatio = resolveMlAeMaxHdrRatio(context),
+                    maxHdrRatio = metadata.rawCaptureHdrRatioLimit ?: resolveMlAeMaxHdrRatio(context),
                     portraitMask = null,
                 )
                 if (!RenderJob.write(context, job, dngThumbnail?.takeUnless { it.isRecycled })) {
@@ -4473,7 +4473,7 @@ object GalleryManager {
             }
             val applyRawLensShading = resolveRawLensShadingCorrectionEnabled(context, metadata)
             val captureExposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode
-            val exposureSettings = readRawCaptureExposureSettings(context)
+            val exposureSettings = readRawCaptureExposureSettings(context, metadata)
             val processor = RawDemosaicProcessor.getInstance()
             var selectedCaptureCfaMeter: RawCaptureCfaMeter? = null
             val prepareBaseFrame: ((RawStackFrame) -> Boolean)? = if (
@@ -5046,7 +5046,7 @@ object GalleryManager {
                         viewfinderPreviewToCaptureRotationDegrees =
                             viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
                         sceneExposureDeviceLimits = RawSceneExposureDeviceLimits.fromCameraCharacteristics(characteristics),
-                        maxHdrRatio = resolveMlAeMaxHdrRatio(context),
+                        maxHdrRatio = metadata.rawCaptureHdrRatioLimit ?: resolveMlAeMaxHdrRatio(context),
                         portraitMask = null,
                         mergedBurst = true,
                         mergeSharpenTuningSnr = finalStackResult.mgcSharpenTuningSnr,
@@ -5874,11 +5874,11 @@ object GalleryManager {
         val targetOverrides: RawExposureTargetOverrides,
     )
 
-    private suspend fun readRawCaptureExposureSettings(context: Context): RawCaptureExposureSettings {
+    private suspend fun readRawCaptureExposureSettings(context: Context, metadata: MediaMetadata): RawCaptureExposureSettings {
         val preferences = ContentRepository.getInstance(context)
             .userPreferencesRepository.userPreferences.firstOrNull()
         return RawCaptureExposureSettings(
-            preferences?.mlAeMaxHdrRatio ?: RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+            metadata.rawCaptureHdrRatioLimit ?: preferences?.mlAeMaxHdrRatio ?: RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
             preferences?.rawExposureTargetOverrides ?: RawExposureTargetOverrides(),
         )
     }
@@ -5897,7 +5897,7 @@ object GalleryManager {
         viewfinderPreviewToCaptureRotationDegrees: Int,
         captureExposureSettings: RawCaptureExposureSettings? = null,
     ): RawDngProfilePreparationOptions {
-        val exposureSettings = captureExposureSettings ?: readRawCaptureExposureSettings(context)
+        val exposureSettings = captureExposureSettings ?: readRawCaptureExposureSettings(context, metadata)
         val exposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode
         val generatePhotonPgtm = exposureMode.generatesProfileGainTableMap
         val blackBorderDefaultCrop =
