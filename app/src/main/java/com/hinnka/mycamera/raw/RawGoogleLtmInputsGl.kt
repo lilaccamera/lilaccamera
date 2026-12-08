@@ -177,13 +177,21 @@ internal class RawGoogleLtmInputsGl(private val timing: VideoRenderTiming? = nul
                 // A preview grid axis larger than the source repeats the texel of an empty bin.
                 ivec2 end = min(uBounds.zw, max(first + 1, uBounds.xy + ((p + 1) * extent) / uSize));
                 vec3 sum = vec3(0.0);
+                int count = 0;
                 for (int y = first.y; y < end.y; ++y) {
                     for (int x = first.x; x < end.x; ++x) {
                         sum += texelFetch(uSource, ivec2(x, y), 0).rgb;
+                        count++;
                     }
                 }
-                ivec2 count = end - first;
-                vec3 linear = max(uToLinearSrgb * (sum / float(count.x * count.y)), vec3(0.0));
+                // On Adreno 540 one invocation of some workgroups sees an empty bin here despite the bounds above,
+                // which zeroed its texel and left a dark dot in the gain map: take the bin's centre texel instead.
+                if (count == 0) {
+                    ivec2 centre = uBounds.xy + ivec2((vec2(p) + 0.5) * vec2(extent) / vec2(uSize));
+                    sum = texelFetch(uSource, min(centre, uBounds.zw - 1), 0).rgb;
+                    count = 1;
+                }
+                vec3 linear = max(uToLinearSrgb * (sum / float(count)), vec3(0.0));
                 vec4 exposure = texelFetch(uExposure, ivec2(0), 0);
                 bool validExposure = ltmExposureRatio(exposure.rb) > 0.0;
                 vec3 shortRgb = validExposure ? clamp(linear * exposure.r, 0.0, 1.0) : vec3(0.0);

@@ -369,6 +369,19 @@ internal object GlesYuvSpatialShaders {
     """.trimIndent()
 
     /**
+     * Brings a bright bracket frame to the reference exposure (display gamma 2.2): it then only cleans the
+     * reference's deep shadows instead of lifting them past brighter ones. A gain of 0 (unset) or 1 is a no-op.
+     */
+    val toReferenceExposure = """
+        uniform float uSideExposureGain;
+
+        vec3 toReferenceExposure(vec3 rgb) {
+            if (uSideExposureGain <= 0.0 || uSideExposureGain >= 1.0) return rgb;
+            return pow(pow(max(rgb, vec3(0.0)), vec3(2.2)) * uSideExposureGain, vec3(1.0 / 2.2));
+        }
+    """.trimIndent()
+
+    /**
      * Bracket frame flow at an input pixel, interpolated between 16-pixel tile centres so the
      * resampled frame has no steps at tile edges. Flow is stored in guide (half-size) pixels.
      */
@@ -422,6 +435,7 @@ internal object GlesYuvSpatialShaders {
         ${source.prependIndent("        ")}
         ${GlesLanczosResampling.sampleRgb.prependIndent("        ")}
         ${brightenOutput.prependIndent("        ")}
+        ${toReferenceExposure.prependIndent("        ")}
         ${interpolatedFlow.prependIndent("        ")}
 
         void main() {
@@ -440,7 +454,7 @@ internal object GlesYuvSpatialShaders {
                 : vec3(ycc.x + 1.402 * cr,
                        ycc.x - 0.344136 * cb - 0.714136 * cr,
                        ycc.x + 1.772 * cb);
-            oColor = vec4(brightenOutput(clamp(rgb, 0.0, 1.0)), 1.0);
+            oColor = vec4(toReferenceExposure(brightenOutput(clamp(rgb, 0.0, 1.0))), 1.0);
         }
     """.trimIndent()
 }

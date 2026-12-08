@@ -52,11 +52,16 @@ object RenderQueue {
     private const val STATUS_SILENCE_MS = 5_000L
     /** From this many low-memory kills of one photo, the app tells the user how to let it finish. */
     const val MEMORY_HINT_KILLS = 2
-    /** Holds back new renders while Pro shots are taken; a render and a RAW capture together got renders killed. */
+    /**
+     * Holds back renders while the camera shoots and merges: a render beside a merge got renders killed,
+     * and a GPU fault with both running once rebooted the phone. A running render stops when a hold starts.
+     */
     private const val CAMERA_HOLD_FILE = "render_camera_hold"
+    /** The photo the user asked to render now; a render of another photo gives way while it waits. */
+    private const val FOCUS_FILE = "render_focus"
     /** New renders start this long after the last Pro shot was saved. */
     private const val CAMERA_IDLE_MS = 5_000L
-    /** While a Pro shot is in flight; it ends early when the photo is saved, and by itself if a failure never says so. */
+    /** While a shot is in flight; it ends early when the photo is saved, and by itself if a failure never says so. */
     private const val CAMERA_BUSY_HOLD_MS = 60_000L
 
     /** `:queue` to main: the [Status] in [EXTRA_STATUS], the pending and failed ids in [EXTRA_PENDING_IDS], [EXTRA_FAILED_IDS]. */
@@ -227,18 +232,45 @@ object RenderQueue {
         context.sendBroadcast(Intent(ACTION_REQUEST_STATUS).setPackage(context.packageName))
     }
 
-    /**
-     * Main process: a Pro (RAW) shot was taken, so new renders wait until it is saved, at most
-     * [CAMERA_BUSY_HOLD_MS]. Photo mode shots never hold renders: their stacking has not collided with them.
-     */
-    fun holdForProShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+    /** Main process: the shutter was pressed, so renders wait until the shot is saved, at most [CAMERA_BUSY_HOLD_MS]. */
+    fun holdForShot(context: Context) = writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
 
-    /** Main process: a photo finished in the camera; a hold still on ends [CAMERA_IDLE_MS] from now. */
-    fun endCameraHoldSoon(context: Context) {
+    /** Main process: accepted shots that still need the camera's memory (not yet merged or saved), by photo id. */
+    private val shotsInCameraIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Main process: when the last hold written here ends, on the [SystemClock.elapsedRealtime] clock. */
+    @Volatile private var holdUntilElapsed = 0L
+
+    /**
+     * Main process: shots still in the camera. A shot that failed without being let go would block brackets for good,
+     * so the set lapses with the hold: [CAMERA_BUSY_HOLD_MS] after the last shot.
+     */
+    val shotsInCamera: Int
+        get() {
+            if (SystemClock.elapsedRealtime() >= holdUntilElapsed) shotsInCameraIds.clear()
+            return shotsInCameraIds.size
+        }
+
+    /** Any process: true while the camera holds renders back. */
+    fun cameraHoldOn(context: Context) = cameraHoldLeftMs(context) > 0
+
+    /** Main process: the camera accepted the shot for [photoId]; [shotFreed] lets it go. */
+    fun shotAccepted(context: Context, photoId: String) {
+        shotsInCameraIds += photoId
+        writeCameraHold(context, CAMERA_BUSY_HOLD_MS)
+    }
+
+    /**
+     * Main process: the shot for [photoId] no longer needs the camera's memory: its merge is done, or it is saved
+     * (whichever comes first; the second call does nothing). Once no shot is left, a hold still on ends [CAMERA_IDLE_MS] from now.
+     */
+    fun shotFreed(context: Context, photoId: String) {
+        if (!shotsInCameraIds.remove(photoId) || shotsInCamera > 0) return
         if (cameraHoldLeftMs(context) > 0) writeCameraHold(context, CAMERA_IDLE_MS)
     }
 
     private fun writeCameraHold(context: Context, ms: Long) {
+        holdUntilElapsed = SystemClock.elapsedRealtime() + ms
         // Time since boot, the same in every process; this phone's wall clock jumps after a restart.
         runCatching { cameraHoldFile(context).writeText((SystemClock.elapsedRealtime() + ms).toString()) }
             .onFailure { PLog.w(TAG, "Cannot write the camera hold", it) }
@@ -251,9 +283,10 @@ object RenderQueue {
         return if (left in 1..CAMERA_BUSY_HOLD_MS) left else 0
     }
 
-    /** Main process: the gallery or photo view is open, so renders may start now. */
+    /** Main process: the gallery or photo view is open, so renders may start now, unless a shot is still in the camera. */
     fun releaseCameraHold(context: Context) {
-        cameraHoldFile(context).delete()
+        // Shots still merging keep the hold: a render beside a merge once rebooted the phone. It ends after the last save.
+        if (shotsInCamera == 0) cameraHoldFile(context).delete()
         start(context)
     }
 
@@ -262,7 +295,7 @@ object RenderQueue {
         var logged = false
         while (!isPaused(context)) {
             if (withContext(Dispatchers.IO) { cameraHoldLeftMs(context) } == 0L) return
-            if (!logged) PLog.i(TAG, "Holding renders while a Pro shot is saved")
+            if (!logged) PLog.i(TAG, "Holding renders while a shot is saved")
             logged = true
             delay(500)
         }
@@ -340,6 +373,20 @@ object RenderQueue {
                 compareByDescending<RenderJob> { it.renderNowAt }
                     .thenBy { GalleryManager.getDngFile(context, it.photoId).lastModified() }
             )
+    }
+
+    /** Main process: renders [photoId] now; a render running for another photo stops and goes back in line, not counted. */
+    suspend fun renderNow(context: Context, photoId: String) {
+        // First in line before the running render stops, so the queue does not pick the stopped photo again.
+        renderNext(context, photoId)
+        runCatching { File(context.filesDir, FOCUS_FILE).writeText(photoId) }
+            .onFailure { PLog.w(TAG, "Cannot write the render focus", it) }
+    }
+
+    /** Any process: true while a photo asked for with [renderNow], other than [photoId], still waits to render. */
+    fun givesWayTo(context: Context, photoId: String): Boolean {
+        val focused = runCatching { File(context.filesDir, FOCUS_FILE).readText().trim() }.getOrNull() ?: return false
+        return focused != photoId && RenderJob.read(context, focused)?.state == RenderJob.State.QUEUED
     }
 
     /** Puts a QUEUED job first in line; a render running now finishes first. */
@@ -488,9 +535,10 @@ object RenderQueue {
     /** The gallery record and finished render job of [photoId] when it can be rendered again: a single-frame Pro photo with its DNG. */
     internal suspend fun renderAgainSource(context: Context, photoId: String): Pair<MediaData, RenderJob>? =
         withContext(Dispatchers.IO) {
-            // Photo mode shots and merged bursts have no job; RenderJob.read would log that as an error.
+            // Photo mode shots and older merged bursts have no job; RenderJob.read would log that as an error.
             if (!File(RenderJob.photoDir(context, photoId), RenderJob.JOB_FILE).isFile) return@withContext null
-            val job = RenderJob.read(context, photoId)?.takeIf { it.state == RenderJob.State.DONE } ?: return@withContext null
+            val job = RenderJob.read(context, photoId)
+                ?.takeIf { it.state == RenderJob.State.DONE && !it.mergedBurst } ?: return@withContext null
             val source = GalleryMediaStore.getPhotoData(context, photoId)?.takeIf { it.metadata != null } ?: return@withContext null
             if (!GalleryManager.getDngFile(context, photoId).isFile) return@withContext null
             source to job

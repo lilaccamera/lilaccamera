@@ -18,6 +18,7 @@ import com.hinnka.mycamera.camera.GridStyle
 import com.hinnka.mycamera.camera.IszLensConfig
 import com.hinnka.mycamera.camera.IszRawDngMetadataCorrections
 import com.hinnka.mycamera.camera.MeteringMode
+import com.hinnka.mycamera.camera.NightCapturePlanner
 import com.hinnka.mycamera.camera.MultiFrameConfig
 import com.hinnka.mycamera.camera.NoiseReductionLevel
 import com.hinnka.mycamera.camera.PhotoCaptureIntent
@@ -223,6 +224,8 @@ class UserPreferences internal constructor(
     // Night: Fast (1/30 s frames; plain YUV on the front camera) or Accurate, and its frame count (0 = Auto).
     var nightFast by bool("night_fast", false)
     var nightFrameCount by int("night_frame_count", 0)
+    /** Night: how long the burst may take, in ms, which sets the frame count at the press; 0 = by frames or Auto. */
+    var nightHoldMs by int("night_hold_ms", 0) { it.coerceIn(0, NightCapturePlanner.MAX_HOLD_MS) }
     // Pro: also save the full-size JPEG the camera delivers beside each RAW, in the shot's photo stack.
     var saveCameraJpeg by bool("save_camera_jpeg", false)
     var rawCaptureFormat by enum("raw_capture_format", RawCaptureFormat.AUTO)
@@ -580,8 +583,23 @@ class UserPreferences internal constructor(
         set(value) {
             mutablePreferences()[K.USE_RAW] = value
         }
-    // Photo mode bracketing: one brighter and one darker frame join the multi-frame stack and are fused.
-    var useJpgMaxHdrComposition by bool("photo_bracketing", true)
+    /**
+     * Photo mode HDR ratio: at 1 (Off) no bracket; above it one brighter and one darker frame join the stack, each at
+     * most log2(ratio) EV from the normal exposure. Until set it follows the old bracketing switch.
+     */
+    var photoHdrRatio: Float by stored({ p ->
+        RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(
+            p[K.PHOTO_HDR_RATIO] ?: if (p[K.PHOTO_BRACKETING] == false) RawSceneExposureMath.MIN_CONFIGURED_MAX_HDR_RATIO
+            else RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+        )
+    }) { p, v -> p[K.PHOTO_HDR_RATIO] = RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(v) }
+    // Photo mode bracketing: one brighter and one darker frame join the stack and are fused. Set by the HDR ratio.
+    var useJpgMaxHdrComposition: Boolean
+        get() = photoHdrRatio > RawSceneExposureMath.MIN_CONFIGURED_MAX_HDR_RATIO
+        set(value) {
+            photoHdrRatio = if (value) RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO
+            else RawSceneExposureMath.MIN_CONFIGURED_MAX_HDR_RATIO
+        }
     // Photo mode zero shutter lag: keeps the last frames before the shutter press.
     var zeroShutterLag by bool("zero_shutter_lag", true)
     var jpgMultiFrameDenoiseFrameCount: Int by stored({ p ->
@@ -1187,6 +1205,8 @@ internal object PreferenceKeys {
     val HDR_PLUS_LONG_FRAME_EXPOSURE_EV = floatPreferencesKey("hdr_plus_long_frame_exposure_ev")
     val HDR_PLUS_SHORT_FRAME_EXPOSURE_EV = floatPreferencesKey("hdr_plus_short_frame_exposure_ev")
     val ML_AE_MAX_HDR_RATIO = floatPreferencesKey("ml_ae_max_hdr_ratio")
+    val PHOTO_HDR_RATIO = floatPreferencesKey("photo_hdr_ratio")
+    val PHOTO_BRACKETING = booleanPreferencesKey("photo_bracketing")
     val LEGACY_USE_SUPER_RESOLUTION = booleanPreferencesKey("use_super_resolution")
     val RAW_MAX_OUTPUT_SCALE = floatPreferencesKey("raw_max_output_scale")
     val RAW_OUTPUT_UPSCALE_MODE = stringPreferencesKey("raw_output_upscale_mode")

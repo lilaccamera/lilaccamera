@@ -252,6 +252,11 @@ class RenderQueueService : Service() {
                     }
                     ended = RenderJob.State.SKIPPED
                 }
+                // Not a failure: the render gave way to a shot or to a photo asked for now; it runs again afterwards.
+                RenderQueue.cameraHoldOn(this@RenderQueueService) || RenderQueue.givesWayTo(this@RenderQueueService, photoId) -> {
+                    PLog.i(TAG, "Render of $photoId gave way (rawRendered=${after.rawRendered}); not counting it")
+                    withContext(Dispatchers.IO) { RenderJob.write(this@RenderQueueService, after.copy(attempts = job.attempts)) }
+                }
                 // Not a failure: the render stopped at a checkpoint and kept its progress; the loop then stops paused.
                 pausedPhotoId == photoId -> {
                     PLog.i(TAG, "Render of $photoId paused (rawRendered=${after.rawRendered}, jpegDone=${after.jpegDone}); not counting it")

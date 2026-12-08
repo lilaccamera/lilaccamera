@@ -1530,9 +1530,11 @@ class CameraDiscovery(private val context: Context) {
             .readMetadataOrNull(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
             ?.toFloat()
             ?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_EXPOSURE_COMPENSATION_STEP
+        // The device's own range only: a camera rejects a request outside it as a fatal device error
+        // (the XZ1 Compact reports and accepts -6..6, and closed the camera at -8).
         val exposureCompensationRange = aeCharacteristics
             .readMetadataOrNull(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-            ?.extend(MIN_EXPOSURE_COMPENSATION_RANGE)
+            ?.takeIf { it.lower < it.upper }
             ?: MIN_EXPOSURE_COMPENSATION_RANGE
 
         // Camera2 zoom ratio range 可以表达逻辑多摄的 <1x 超广角范围

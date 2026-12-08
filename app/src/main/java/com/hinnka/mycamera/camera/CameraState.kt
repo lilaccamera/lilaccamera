@@ -332,6 +332,8 @@ data class CameraState(
     val isNightMode: Boolean = false,
     /** Night's frame count; 0 = Auto, chosen with the shutter time at the press. */
     val nightFrameCount: Int = 0,
+    /** Night hold time in ms set by hand, which sets the frame count at the press; 0 = by [nightFrameCount]. */
+    val nightHoldMs: Int = 0,
     /** Night's Fast choice: 1/30 s frames on the back camera, plain YUV on lilac's front camera. */
     val nightFast: Boolean = false,
     /** The Night shot under way: true while it measures how steady the phone is, before its plan. */
@@ -419,6 +421,8 @@ data class CameraState(
     val hdrPlusFrameCountsByCameraId: Map<String, Int> = emptyMap(),
     val hdrPlusMergeMode: MgcRawMaxMode = MgcRawMaxMode.DEFAULT,
     val useJpgMaxHdrComposition: Boolean = false,
+    /** Photo mode HDR ratio (1 = Off); sets [useJpgMaxHdrComposition] and caps the bracket's EV spread. */
+    val photoHdrRatio: Float = 8f,
     val zeroShutterLag: Boolean = true,
     val hdrPlusBracketExposureEnabled: Boolean = MultiFrameConfig.DEFAULT_HDR_PLUS_BRACKET_EXPOSURE,
     val hdrPlusLongFrameExposureEv: Float = MultiFrameConfig.LONG_FRAME_EXPOSURE_EV.toFloat(),
@@ -568,12 +572,16 @@ data class CameraState(
         get() = isMultiFrameEnabled && !useRaw && !ultraHighResolutionEnabled
 
     val isJpgMaxHdrEnabled: Boolean
-        get() = isJpgMaxEnabled && useJpgMaxHdrComposition && !nightStacks && !bracketBlockedBySize &&
+        // The bracket runs with denoise frames off too: then it is the normal, dark and bright frame alone.
+        get() = !useRaw && !ultraHighResolutionEnabled && useJpgMaxHdrComposition && !nightStacks && !bracketBlockedBySize &&
             getCurrentCameraInfo()?.lensType != LensType.FRONT  // Night's frames are planned; the front camera has no manual exposure, so its brackets come out identical
 
     /** Bracketed stacks at full size run out of memory on 4 GB phones (19 MP back camera), so they need the 12 or 8 MP cap. */
     val bracketBlockedBySize: Boolean
-        get() = photoResolutionCapMp == 0 && photoResolutionAdjustable && getCurrentCameraInfo()?.lensType != LensType.FRONT
+        get() = photoResolutionCapMp == 0 && photoResolutionAdjustable && getCurrentCameraInfo()?.lensType != LensType.FRONT &&
+            // Debug builds: `debug.lilac.bracket.full on` lifts the cap for memory tests.
+            !(com.hinnka.mycamera.BuildConfig.DEBUG &&
+                com.hinnka.mycamera.utils.SystemPropertiesUtil.get("debug.lilac.bracket.full")?.trim() == "on")
 
     val isRawMaxEnabled: Boolean
         get() = isMultiFrameEnabled && (useRaw || ultraHighResolutionEnabled)

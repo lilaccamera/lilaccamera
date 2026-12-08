@@ -56,6 +56,7 @@ import com.hinnka.mycamera.processor.PhotonImagingProfile
 import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.processor.RawBurstCapture
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
+import com.hinnka.mycamera.raw.ViewfinderToneGuide
 import com.hinnka.mycamera.processor.RawStackBufferLayout
 import com.hinnka.mycamera.processor.RawStackFrame
 import com.hinnka.mycamera.processor.ShadowCastFix
@@ -96,6 +97,8 @@ import com.hinnka.mycamera.render.RenderLook
 import com.hinnka.mycamera.render.RenderQueue
 import com.hinnka.mycamera.raw.RawExposureTargetOverrides
 import com.hinnka.mycamera.raw.RawPhotonHdrMetadata
+import com.hinnka.mycamera.BuildConfig
+import com.hinnka.mycamera.utils.SystemPropertiesUtil
 import com.hinnka.mycamera.raw.RawProfileToneMapMode
 import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.fotufilm.FotufilmDocumentStorage
@@ -166,6 +169,13 @@ object GalleryManager {
     private const val DNG_FILE = "original.dng"
     /** False brings back the in-memory single-frame RAW render in the camera process (compare tests). */
     private const val QUEUE_SINGLE_FRAME_RAW_RENDERS = true
+    /**
+     * Merged RAW bursts render in the `:render` process. Debug builds: `debug.lilac.render.merged_raw camera`
+     * brings back the in-memory render in the camera process for comparisons.
+     */
+    private val queueMergedRawRenders: Boolean
+        get() = !(BuildConfig.DEBUG &&
+            SystemPropertiesUtil.get("debug.lilac.render.merged_raw")?.trim()?.lowercase() == "camera")
     private const val AI_DENOISE_FILE = "ai_denoise.jpg"
     private const val THUMBNAIL_FILE = "thumbnail.jpg"
     private const val CAMERA_JPEG_FILE_SUFFIX = "CameraJPEG"
@@ -539,6 +549,7 @@ object GalleryManager {
     }
 
     suspend fun finishProcessingPhoto(context: Context, photoId: String, saved: Boolean) {
+        RenderQueue.shotFreed(context, photoId)
         if (photoId !in _processingPhotos.value) return
         val waitsForRender = withContext(Dispatchers.IO) {
             if (saved && hasQueuedRender(context, photoId)) return@withContext true
@@ -555,8 +566,6 @@ object GalleryManager {
         } else {
             _processingPhotos.update { it - photoId }
         }
-        // A Pro shot's hold ends a few seconds after it is saved.
-        RenderQueue.endCameraHoldSoon(context)
         PLog.d(TAG, "Finished processing photo: $photoId, saved=$saved, waitsForRender=$waitsForRender")
         notifyPhotoLibraryChanged()
         deferredRawDngWrites[photoId]?.start?.complete(Unit)
@@ -3333,7 +3342,7 @@ object GalleryManager {
                     viewfinderPreviewToCaptureRotationDegrees =
                         viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
                     sceneExposureDeviceLimits = RawSceneExposureDeviceLimits.fromCameraCharacteristics(characteristics),
-                    maxHdrRatio = resolveMlAeMaxHdrRatio(context),
+                    maxHdrRatio = metadata.rawCaptureHdrRatioLimit ?: resolveMlAeMaxHdrRatio(context),
                     portraitMask = null,
                 )
                 if (!RenderJob.write(context, job, dngThumbnail?.takeUnless { it.isRecycled })) {
@@ -4063,6 +4072,10 @@ object GalleryManager {
         shouldMirror: Boolean,
         colorSpace: ColorSpace,
     ): Bitmap {
+        // Measured before the stack: the stacker may consume the frames' buffers.
+        val inputClipping = "zero=${clippedPercent(images.getOrNull(frameSelection.zeroIndices.minOrNull() ?: 0))} " +
+            "high=${clippedPercent(images.getOrNull(frameSelection.highIndex))} " +
+            "low=${clippedPercent(images.getOrNull(frameSelection.lowIndex))}"
         val stackResult = MultiFrameStacker.processHdrBurstYuv(
             frames = buildYuvHdrStackFrames(
                 images = images,
@@ -4073,9 +4086,37 @@ object GalleryManager {
             aspectRatio = aspectRatio,
             colorSpace = colorSpace,
         ) ?: throw IllegalStateException("Failed to stack and compose aligned HDR YUV frames")
+        // Says which step loses the highlights when a bracketed photo still looks blown out.
+        PLog.i(TAG, "HDR bracket clipping %: $inputClipping fused=${clippedPercent(stackResult)} " +
+            "products=${frameSelection.fusionExposureProducts.joinToString()}")
 
         return mirrorBitmapIfNeeded(stackResult, shouldMirror)
     }
+
+    /** Share of sampled pixels at 250 or more in a frame's luma, in percent, or "?" when unreadable. */
+    private fun clippedPercent(image: SafeImage?): String = runCatching {
+        val plane = image!!.planes[0]
+        val buffer = plane.buffer.duplicate()
+        var clipped = 0
+        var count = 0
+        for (y in 0 until image.height step 16) for (x in 0 until image.width step 16) {
+            if ((buffer.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 0xFF) >= 250) clipped++
+            count++
+        }
+        "%.1f".format(100f * clipped / count)
+    }.getOrDefault("?")
+
+    /** Share of sampled pixels with luma at 250 or more (as for the frames), in percent, or "?" when unreadable. */
+    private fun clippedPercent(bitmap: Bitmap): String = runCatching {
+        var clipped = 0
+        var count = 0
+        for (y in 0 until bitmap.height step 16) for (x in 0 until bitmap.width step 16) {
+            val c = bitmap.getPixel(x, y)
+            if (0.299f * (c shr 16 and 0xFF) + 0.587f * (c shr 8 and 0xFF) + 0.114f * (c and 0xFF) >= 250f) clipped++
+            count++
+        }
+        "%.1f".format(100f * clipped / count)
+    }.getOrDefault("?")
 
     private fun buildYuvHdrStackFrames(
         images: List<SafeImage>,
@@ -4246,6 +4287,8 @@ object GalleryManager {
                 outputGain = brightenGain,
             )
 
+            // The merge is done: brackets and renders need not wait for the save.
+            RenderQueue.shotFreed(context, photoId)
             if (result == null) return@withContext
             ShadowCastFix.apply(result, photoDir) // before the flip, which returns a read-only copy
 
@@ -4446,7 +4489,7 @@ object GalleryManager {
             }
             val applyRawLensShading = resolveRawLensShadingCorrectionEnabled(context, metadata)
             val captureExposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode
-            val exposureSettings = readRawCaptureExposureSettings(context)
+            val exposureSettings = readRawCaptureExposureSettings(context, metadata)
             val processor = RawDemosaicProcessor.getInstance()
             var selectedCaptureCfaMeter: RawCaptureCfaMeter? = null
             val prepareBaseFrame: ((RawStackFrame) -> Boolean)? = if (
@@ -4616,6 +4659,8 @@ object GalleryManager {
                 )
             }
 
+            // The merge is done: brackets and renders need not wait for the DNG.
+            RenderQueue.shotFreed(context, photoId)
             val finalStackResult = rawStackResult ?: return@withContext
             selectedCaptureCfaMeter = selectedCaptureCfaMeter
                 ?.withExposureNormalizationScale(finalStackResult.exposureNormalizationScale)
@@ -4991,6 +5036,47 @@ object GalleryManager {
                     onMetadata = { raw -> updatedMetadata = updatedMetadata.merge(raw) },
                 )
 
+                if (queueMergedRawRenders) {
+                    // The merge stays here; the `:render` process renders the merged DNG as
+                    // renderPersistedDng would, so the render's GPU driver memory never stays in
+                    // the camera process.
+                    if (!materializeAndPersistDng()) {
+                        PLog.e(TAG, "Failed to persist stacked RAW DNG for the render queue")
+                        return@withContext
+                    }
+                    saveMetadata(context, photoId, updatedMetadata)
+                    val job = RenderJob(
+                        photoId = photoId,
+                        aspectRatio = aspectRatio.name,
+                        rotation = rotation,
+                        exposureBias = exposureBias,
+                        sharpeningValue = sharpeningValue,
+                        noiseReductionValue = noiseReductionValue,
+                        chromaNoiseReductionValue = chromaNoiseReductionValue,
+                        photoQuality = photoQuality,
+                        shouldAutoSave = shouldAutoSave,
+                        rawNoiseProfileId = jpegRenderSettings.rawNoiseProfileId,
+                        viewfinderMirroredHorizontally = characteristics.get(
+                            CameraCharacteristics.LENS_FACING,
+                        ) == CameraCharacteristics.LENS_FACING_FRONT,
+                        viewfinderPreviewToCaptureRotationDegrees =
+                            viewfinderPreviewToCaptureRotationDegrees(rotation, characteristics),
+                        sceneExposureDeviceLimits = RawSceneExposureDeviceLimits.fromCameraCharacteristics(characteristics),
+                        maxHdrRatio = metadata.rawCaptureHdrRatioLimit ?: resolveMlAeMaxHdrRatio(context),
+                        portraitMask = null,
+                        mergedBurst = true,
+                        mergeSharpenTuningSnr = finalStackResult.mgcSharpenTuningSnr,
+                        mergeSharpenAttenuationScale = finalStackResult.mgcSharpenAttenuationScale,
+                    )
+                    if (!RenderJob.write(context, job, capturePreviewThumbnail?.takeUnless { it.isRecycled })) {
+                        PLog.e(TAG, "Render job for $photoId not written; the photo keeps its DNG only")
+                        return@withContext
+                    }
+                    PLog.i(TAG, "Merged RAW $photoId (${finalStackResult.mergedFrameCount} frames) saved as DNG; render queued")
+                    RenderQueue.start(context)
+                    return@withContext
+                }
+
                 val directBufferCompatible =
                     RawProcessor.canRenderDngBufferDirectly(
                         width = finalStackResult.width,
@@ -5322,8 +5408,15 @@ object GalleryManager {
         shouldAutoSave: Boolean,
         capturePreviewThumbnail: Bitmap? = null,
         captureExposureInputs: RawCaptureExposureInputs? = null,
+        /** The viewfinder frame whose large-scale brightness the render takes; see [ViewfinderToneGuide]. */
+        viewfinderGuide: Bitmap? = null,
+        /** How far the render moves toward [viewfinderGuide], 0 to 1; see [ViewfinderToneGuide.strengthForHdrRatio]. */
+        viewfinderGuideStrength: Float = 1f,
         /** Capture-time profile for a queued render; null reads the current preference. */
         rawNoiseProfileId: String? = null,
+        /** The merge's own sharpen tuning, for a merged burst's first render; null for later renders. */
+        mergeSharpenTuningSnr: Float? = null,
+        mergeSharpenAttenuationScale: Float? = null,
         /** Called once the final JPEG and its metadata are both saved, before the HDR outputs. */
         onJpegSaved: (suspend () -> Unit)? = null,
         /** Called once the auto-save export succeeded. */
@@ -5376,6 +5469,8 @@ object GalleryManager {
             rawWhiteLevelMode = updatedMetadata.rawWhiteLevelMode,
             rawCustomWhiteLevel = updatedMetadata.rawCustomWhiteLevel,
             sharpeningValue = rawSharpening,
+            processLocalMgcSharpenTuningSnr = mergeSharpenTuningSnr,
+            processLocalMgcSharpenAttenuationScale = mergeSharpenAttenuationScale,
             denoiseValue = rawNoiseReduction,
             chromaDenoiseValue = rawChromaNoiseReduction,
             rawDcpId = updatedMetadata.rawDcpId,
@@ -5414,6 +5509,9 @@ object GalleryManager {
             )
             if (resumeFrom == null) onRawRendered?.invoke(rawResult, updatedMetadata)
             var bitmap = rawResult.sdrBitmap
+            if (!jpegSaved && viewfinderGuide != null && !viewfinderGuide.isRecycled) {
+                ViewfinderToneGuide.apply(bitmap, viewfinderGuide, viewfinderGuideStrength)
+            }
 
             if (updatedMetadata.isMirrored) {
                 bitmap = BitmapUtils.flipHorizontal(bitmap)
@@ -5794,11 +5892,11 @@ object GalleryManager {
         val targetOverrides: RawExposureTargetOverrides,
     )
 
-    private suspend fun readRawCaptureExposureSettings(context: Context): RawCaptureExposureSettings {
+    private suspend fun readRawCaptureExposureSettings(context: Context, metadata: MediaMetadata): RawCaptureExposureSettings {
         val preferences = ContentRepository.getInstance(context)
             .userPreferencesRepository.userPreferences.firstOrNull()
         return RawCaptureExposureSettings(
-            preferences?.mlAeMaxHdrRatio ?: RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+            metadata.rawCaptureHdrRatioLimit ?: preferences?.mlAeMaxHdrRatio ?: RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
             preferences?.rawExposureTargetOverrides ?: RawExposureTargetOverrides(),
         )
     }
@@ -5817,7 +5915,7 @@ object GalleryManager {
         viewfinderPreviewToCaptureRotationDegrees: Int,
         captureExposureSettings: RawCaptureExposureSettings? = null,
     ): RawDngProfilePreparationOptions {
-        val exposureSettings = captureExposureSettings ?: readRawCaptureExposureSettings(context)
+        val exposureSettings = captureExposureSettings ?: readRawCaptureExposureSettings(context, metadata)
         val exposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode
         val generatePhotonPgtm = exposureMode.generatesProfileGainTableMap
         val blackBorderDefaultCrop =

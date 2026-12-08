@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.ui.camera
 
+import com.hinnka.mycamera.camera.NightCapturePlanner
 import kotlinx.coroutines.delay
 import com.hinnka.mycamera.raw.fotufilm.FotufilmDocument
 import android.media.AudioDeviceInfo
@@ -216,9 +217,13 @@ internal fun CameraTopSheet(
     onFrontAccurateColourChange: (Boolean) -> Unit,
     saveCameraJpeg: Boolean,
     onSaveCameraJpegChange: (Boolean) -> Unit,
-    bracketing: Boolean,
-    onBracketingChange: (Boolean) -> Unit,
+    // Photo mode HDR ratio: 1 (Off) takes no bracket.
+    photoHdrRatio: Float,
+    onPhotoHdrRatioChange: (Float) -> Unit,
     bracketBlockedBySize: Boolean,
+    // Night hold time in ms, 0 = Auto.
+    nightHoldMs: Int = 0,
+    onNightHoldMsChange: (Int) -> Unit = {},
     isPortraitMode: Boolean = false,
     isNightMode: Boolean = false,
     portraitQuickBlur: Boolean = true,
@@ -482,8 +487,8 @@ internal fun CameraTopSheet(
                     QuickGroup(stringResource(R.string.quick_group_stacking), GroupRed, onGuide = onGuide, divider = !first) {
                         rows.Setting(
                             key = "mf",
-                            label = stringResource(R.string.quick_multi_frame),
-                            explanation = stringResource(R.string.settings_multi_frame_denoise_frame_count_description),
+                            label = stringResource(R.string.quick_denoise_frames),
+                            explanation = stringResource(R.string.quick_explain_denoise_frames),
                             settingsTarget = SettingsTarget.MULTI_FRAME
                         ) {
                             FrameCountSlider(
@@ -503,15 +508,12 @@ internal fun CameraTopSheet(
                         // The front camera cannot bracket: it has no manual exposure.
                         if (!isFrontCamera) {
                             rows.Setting(
-                                key = "bracket",
-                                label = stringResource(R.string.quick_bracketing),
-                                explanation = stringResource(R.string.quick_explain_bracketing)
+                                key = "phdr",
+                                label = stringResource(R.string.quick_hdr_ratio),
+                                explanation = stringResource(R.string.quick_explain_photo_hdr_ratio)
                             ) {
-                                when {
-                                    !useJpgMax -> QuickFixed(stringResource(R.string.quick_bracketing_needs_multi_frame))
-                                    bracketBlockedBySize -> QuickFixed(stringResource(R.string.quick_bracketing_needs_12mp))
-                                    else -> QuickSwitch(bracketing) { onBracketingChange(!bracketing) }
-                                }
+                                if (bracketBlockedBySize) QuickFixed(stringResource(R.string.quick_bracketing_needs_12mp))
+                                else HdrRatioSlider(photoHdrRatio, onPhotoHdrRatioChange)
                             }
                         }
                         rows.Setting(
@@ -589,7 +591,7 @@ internal fun CameraTopSheet(
                     QuickGroup(stringResource(R.string.quick_group_hdr_plus), GroupMagenta, onGuide = onProHelp, divider = !first) {
                         rows.Setting(
                             key = "hdrp",
-                            label = stringResource(R.string.quick_hdr_plus_frames),
+                            label = stringResource(R.string.quick_denoise_frames),
                             explanation = stringResource(R.string.settings_hdr_plus_frame_count_description),
                             settingsTarget = SettingsTarget.HDR_PLUS
                         ) {
@@ -603,11 +605,24 @@ internal fun CameraTopSheet(
                         rows.Setting(
                             key = "hdrr",
                             label = stringResource(R.string.quick_hdr_ratio),
-                            explanation = stringResource(R.string.settings_ml_ae_max_hdr_ratio_description),
+                            explanation = stringResource(R.string.quick_explain_hdr_ratio),
                             settingsTarget = SettingsTarget.HDR_PLUS,
                             last = true
                         ) {
                             HdrRatioSlider(hdrRatioLimit, onHdrRatioLimitChange)
+                        }
+                    }
+                }
+
+                val nightGroup: @Composable (first: Boolean) -> Unit = { first ->
+                    QuickGroup(stringResource(R.string.capture_mode_night), GroupRed, divider = !first) {
+                        rows.Setting(
+                            key = "nhold",
+                            label = stringResource(R.string.quick_night_hold),
+                            explanation = stringResource(R.string.quick_explain_night_hold),
+                            last = true
+                        ) {
+                            NightHoldSlider(nightHoldMs, onNightHoldMsChange)
                         }
                     }
                 }
@@ -866,6 +881,7 @@ internal fun CameraTopSheet(
                                 stackGroup(false, null)
                             }
                             isProfessionalMode -> hdrGroup(afterLens)
+                            isNightMode -> nightGroup(afterLens)
                             else -> stackGroup(afterLens, onBasicsHelp)
                         }
                         exposureGroup()
@@ -1528,6 +1544,40 @@ private fun FrameCountSlider(
     )
 }
 
+/** Night hold time: Auto at the left end, then 0.5 to 5 s in 0.25 s steps. Shown while dragging, as saves land late. */
+@Composable
+private fun NightHoldSlider(holdMs: Int, onHoldMsChange: (Int) -> Unit) {
+    val min = NightCapturePlanner.MIN_HOLD_MS
+    val max = NightCapturePlanner.MAX_HOLD_MS
+    val step = 250
+    // Slot 0 is Auto; slot n is min + (n - 1) * step.
+    val slots = (max - min) / step + 1
+    var dragged by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(holdMs) { if (holdMs == dragged) dragged = null }
+    LaunchedEffect(dragged) {
+        if (dragged != null) {
+            delay(2000)
+            dragged = null
+        }
+    }
+    val shown = dragged ?: holdMs
+    val slot = if (shown <= 0) 0 else ((shown.coerceIn(min, max) - min) / step + 1)
+    QuickSlider(
+        text = if (shown <= 0) stringResource(R.string.quick_night_hold_auto)
+        else String.format(Locale.getDefault(), "%.2f", shown / 1000f).trimEnd('0').trimEnd('.', ',') + " s",
+        fraction = slot.toFloat() / slots,
+        onFraction = { f ->
+            val n = (f * slots).roundToInt()
+            val value = if (n <= 0) 0 else min + (n - 1) * step
+            if (value != dragged) {
+                dragged = value
+                onHoldMsChange(value)
+            }
+        },
+        onDoubleTap = { dragged = 0; onHoldMsChange(0) }
+    )
+}
+
 /** HDR ratio limit, 1 to 20 in 0.5 steps; a double tap restores the default. Shown while dragging, as saves land late. */
 @Composable
 private fun HdrRatioSlider(limit: Float, onLimitChange: (Float) -> Unit) {
@@ -1544,7 +1594,9 @@ private fun HdrRatioSlider(limit: Float, onLimitChange: (Float) -> Unit) {
     }
     val shown = dragged ?: limit
     QuickSlider(
-        text = String.format(Locale.getDefault(), "%.1f×", shown),
+        // 1× leaves no room for highlights: tones follow the viewfinder and the burst only lowers noise.
+        text = if (shown <= min) stringResource(R.string.quick_frames_off)
+            else String.format(Locale.getDefault(), "%.1f×", shown),
         fraction = (shown - min) / (max - min),
         onFraction = { f ->
             val value = ((min + f * (max - min)) * 2f).roundToInt() / 2f

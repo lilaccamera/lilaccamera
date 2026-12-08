@@ -34,6 +34,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.hinnka.mycamera.data.RawTuningConfiguration
 import com.hinnka.mycamera.data.RawTuningOverride
 import com.hinnka.mycamera.raw.RawEnginePreviewSource
+import com.hinnka.mycamera.raw.RawSceneExposureMath
 import com.hinnka.mycamera.raw.RawCameraCalibration
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
@@ -99,6 +100,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -977,6 +979,9 @@ class Camera2Controller(private val context: Context) {
         val acquiredTimestamps = mutableSetOf<Long>()
         val frames = sortedMapOf<Long, CapturedPhotoFrame>()
         var companionJpegTaken = false
+        // Set when the burst is shot darker than the viewfinder: the camera JPEG then comes from one extra
+        // frame at this viewfinder exposure (ISO, ns), so it shows the scene as framed.
+        var normalJpegExposure: Pair<Int, Long>? = null
         // Stream shots take their frames from the viewfinder stream instead of capture requests.
         var fromStream = false
         var zslFramesBeforePress = 0
@@ -1198,6 +1203,11 @@ class Camera2Controller(private val context: Context) {
             }
             occupied = shotImagesOccupied()
         }
+        if (!continuousBurst && lilacBracketWaits(state, reader)) {
+            PLog.w(TAG, "lilac: HDR bracket refused while an earlier shot still holds frames: occupied=$occupied")
+            showCaptureBusyMessage()
+            return null
+        }
         // The raw19 shim fails a RAW still started while a previous RAW image is still open, and RAW stays broken until the camera reopens.
         if (IS_LILAC && isRawCaptureReader(reader) && occupied > 0) {
             PLog.w(TAG, "lilac: RAW capture refused while a RAW image is still open: occupied=$occupied")
@@ -1259,7 +1269,7 @@ class Camera2Controller(private val context: Context) {
         shot.timestamps.add(timestamp)
         photoCaptureByTimestamp[timestamp] = shot
         // The camera JPEG often arrives after the shot is delivered and unmapped, so its shot is kept apart.
-        if (keepRawCompanionJpeg && !shot.continuousBurst && !shot.companionJpegTaken) {
+        if (keepRawCompanionJpeg && !shot.continuousBurst && !shot.companionJpegTaken && shot.normalJpegExposure == null) {
             shot.companionJpegTaken = true
             synchronized(companionJpegShotIds) {
                 companionJpegShotIds[timestamp] = shot.id
@@ -1370,6 +1380,41 @@ class Camera2Controller(private val context: Context) {
             }
             shot.timeout = timeout
             cameraHandler?.postDelayed(timeout, CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS)
+        }
+    }
+
+    /** One JPEG-only frame at the viewfinder's exposure after a darker Pro burst; it becomes the camera JPEG. */
+    private fun captureNormalExposureJpeg(shot: PhotoCaptureContext, session: CameraCaptureSession) {
+        val (iso, exposureNs) = shot.normalJpegExposure ?: return
+        val device = cameraDevice
+        if (shot.failed || rawCompanionJpegReader == null || device == null || session !== captureSession) {
+            PLog.w(TAG, "Normal-exposure camera JPEG skipped for shot ${shot.id}")
+            return
+        }
+        try {
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                // As a RAW still, so the camera JPEG target is added the same way as beside the burst frames.
+                applyBaseCameraSettings(this, isCapture = true, isRawCapture = true, currentState = shot.state)
+                setAePrecaptureTriggerIfSupported(this, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                copyStillFocusSettingsFromPreview(this)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
+                if (shot.state.awbMode != CameraMetadata.CONTROL_AWB_MODE_OFF) set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }.build()
+            session.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                    synchronized(companionJpegShotIds) { companionJpegShotIds[timestamp] = shot.id }
+                    PLog.i(TAG, "Normal-exposure camera JPEG for shot ${shot.id}: ISO$iso ${exposureNs}ns")
+                }
+
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    PLog.w(TAG, "Normal-exposure camera JPEG failed for shot ${shot.id}: ${failure.reason}")
+                }
+            }, cameraHandler)
+        } catch (e: Exception) {
+            PLog.e(TAG, "Normal-exposure camera JPEG request failed for shot ${shot.id}", e)
         }
     }
 
@@ -1667,6 +1712,7 @@ class Camera2Controller(private val context: Context) {
                 frameNumber: Long,
             ) {
                 finishPhotoCaptureSequence(shot, successful = true)
+                captureNormalExposureJpeg(shot, session)
             }
 
             override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
@@ -2354,8 +2400,18 @@ class Camera2Controller(private val context: Context) {
     }
 
     /**
+     * lilac: a 12 MP HDR bracket taken while an earlier shot was still in the camera got the app killed for memory,
+     * both beside another bracket's 13 frames and beside a Pro merge (whose frames are no longer reader images).
+     * So a bracket waits until earlier shots are saved; the shutter shows it as busy.
+     */
+    private fun lilacBracketWaits(state: CameraState, reader: ImageReader): Boolean =
+        IS_LILAC && !isRawCaptureReader(reader) && shouldUseJpgMaxHdrCapture(state, false) &&
+            !shouldUseMultiFrameTorch(state) &&
+            (shotImagesOccupied() > 0 || com.hinnka.mycamera.render.RenderQueue.shotsInCamera > 0)
+
+    /**
      * Mirrors the refusals in [reservePhotoCapture] so the shutter button can show them before a press:
-     * the lilac RAW guard, and buffers too full for the next shot (Photo mode shots still being stacked hold their frames).
+     * the lilac RAW and bracket guards, and buffers too full for the next shot (Photo mode shots still being stacked hold their frames).
      */
     private fun updateCaptureBusy() {
         val reader = imageReader
@@ -2364,7 +2420,7 @@ class Camera2Controller(private val context: Context) {
         val full = reader != null &&
             shotImagesOccupied() + captureImageRequestCount(_state.value, reader) >
             CAPTURE_READER_MAX_IMAGES - zslReservedImages()
-        val busy = rawBusy || full
+        val busy = rawBusy || full || (reader != null && lilacBracketWaits(_state.value, reader))
         _state.update { if (it.captureBusy == busy) it else it.copy(captureBusy = busy) }
     }
 
@@ -4459,6 +4515,8 @@ class Camera2Controller(private val context: Context) {
                         ImageReader.newInstance(captureSize.width, captureSize.height, captureFormat, readerMaxImages)
                     }
                     imageReader = captureReader
+                    // A new reader changes the rule (RAW refuses while an earlier shot's frames are open); show it before a press.
+                    updateCaptureBusy()
                     if (ultraProfile != null) {
                         val rawReader = ImageReader.newInstance(
                             previewSize.width, previewSize.height, ultraProfile.rawFormat,
@@ -10498,6 +10556,10 @@ class Camera2Controller(private val context: Context) {
         _state.update { s -> s.copy(nightFrameCount = if (frames > 0) MultiFrameConfig.normalizeDenoiseFrameCount(frames) else 0) }
     }
 
+    fun setNightHoldMs(holdMs: Int) {
+        _state.update { s -> s.copy(nightHoldMs = holdMs.coerceIn(0, NightCapturePlanner.MAX_HOLD_MS)) }
+    }
+
     // The front camera's still JPEG and capture size are part of the session, so a change to either reopens it.
     private fun updateFrontSession(reason: String, change: (CameraState) -> CameraState) {
         val session = { s: CameraState -> s.frontStillJpeg to s.activeFrontPhotoResolutionCapMp }
@@ -11596,8 +11658,10 @@ class Camera2Controller(private val context: Context) {
         ) }
     }
 
-    fun setUseJpgMaxHdrComposition(enabled: Boolean) {
-        _state.update { s -> s.copy(useJpgMaxHdrComposition = enabled) }
+    /** Photo mode HDR ratio: above 1 the shot is bracketed, its frames at most log2(ratio) EV from normal. */
+    fun setPhotoHdrRatio(ratio: Float) {
+        val r = RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(ratio)
+        _state.update { s -> s.copy(photoHdrRatio = r, useJpgMaxHdrComposition = r > RawSceneExposureMath.MIN_CONFIGURED_MAX_HDR_RATIO) }
     }
 
     fun setHdrPlusBracketExposureEnabled(enabled: Boolean) {
@@ -12026,6 +12090,7 @@ class Camera2Controller(private val context: Context) {
             isoRange = state.getIsoRange(),
             exposureRangeNs = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
             fast = state.nightFast,
+            holdMs = state.nightHoldMs,
         )
         PLog.i(
             TAG,
@@ -12168,7 +12233,11 @@ class Camera2Controller(private val context: Context) {
 
     private fun buildHdrBracketEvOffsets(zeroEvFrameCount: Int): List<Float> {
         val zeroCount = zeroEvFrameCount.coerceAtLeast(1)
-        val (shortEv, longEv) = HdrBracketConfig.adaptiveEvs(_state.value.histogram)
+        val (adaptiveShort, adaptiveLong) = HdrBracketConfig.adaptiveEvs(_state.value.histogram)
+        // The HDR ratio caps how far the dark and bright frames go; the histogram still picks within it.
+        val maxEv = log2(_state.value.photoHdrRatio)
+        val shortEv = adaptiveShort.coerceAtLeast(-maxEv)
+        val longEv = adaptiveLong.coerceAtMost(maxEv)
         return buildList {
             add(0f)
             add(longEv)
@@ -12363,7 +12432,9 @@ class Camera2Controller(private val context: Context) {
                 !requestUsesManualExposure &&
                 !useMultiFrameTorch &&
                 !state.isLivePhotoEnabled &&
-                (preferManualExposureLock || !aeLockAvailable)
+                (preferManualExposureLock || !aeLockAvailable ||
+                    // A darker burst needs manual exposure; AE lock alone would keep the clipped highlights.
+                    (!state.isHdrPlusBracketExposureEnabled && MultiFrameExposurePlanner.clipsHighlights(state.histogram)))
             if (shouldSwitchToManualExposure) {
                 val lockedIso = baseResult?.get(CaptureResult.SENSOR_SENSITIVITY)
                 val lockedExposure = baseResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
@@ -12396,6 +12467,7 @@ class Camera2Controller(private val context: Context) {
                             exposureTimeLowerNs = state.getShutterSpeedRange().lower,
                         )
                     darker?.let {
+                        activePhotoCapture?.takeIf { keepRawCompanionJpeg }?.normalJpegExposure = fittedIso to lockedExposure
                         PLog.i(
                             TAG,
                             "RAW burst highlight underexposure: clipped=${"%.3f".format(it.clippedFraction)} " +

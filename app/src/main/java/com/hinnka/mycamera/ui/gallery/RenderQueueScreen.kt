@@ -32,7 +32,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.unit.dp
 import com.hinnka.mycamera.R
 import androidx.compose.foundation.Canvas
@@ -47,11 +52,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.ui.camera.ModeAmber
-import com.hinnka.mycamera.ui.camera.ViewfinderTextShadow
 import com.hinnka.mycamera.ui.components.SonySecondary
 import com.hinnka.mycamera.ui.components.SonyText
 import com.hinnka.mycamera.ui.components.SonyTrack
@@ -490,7 +493,7 @@ fun RenderQueuePhotoChip(
     if (!processing && job == null) {
         if (processingInCamera) {
             val spinner = @Composable { CircularProgressIndicator(Modifier.size(24.dp), color = SonyText, strokeWidth = 2.5.dp) }
-            if (vertical) ProcessingColumn(modifier, spinner, stringResource(R.string.camera))
+            if (vertical) ProcessingColumn(modifier, spinner, stringResource(R.string.processing_chip_saving))
             else ProcessingLine(modifier, spinner, stringResource(R.string.processing_chip_in_camera))
         }
         return
@@ -501,6 +504,7 @@ fun RenderQueuePhotoChip(
         if (!pause) RenderQueue.start(context)
         pauseAsked++
     }
+    val renderNow = stringResource(R.string.viewer_proc_render_now)
     val icon: @Composable () -> Unit
     val text: String
     var detail: String? = null
@@ -567,9 +571,9 @@ fun RenderQueuePhotoChip(
                 val ordinal = MessageFormat("{0,ordinal}", context.resources.configuration.locales[0]).format(arrayOf(position))
                 detail = stringResource(R.string.viewer_proc_in_line, ordinal)
                 val next = stringResource(R.string.viewer_proc_next)
-                button = stringResource(R.string.viewer_proc_render_now) to {
+                button = renderNow to {
                     scope.launch {
-                        RenderQueue.renderNext(context, photoId)
+                        RenderQueue.renderNow(context, photoId)
                         reload++
                     }
                     android.widget.Toast.makeText(context, next, android.widget.Toast.LENGTH_SHORT).show()
@@ -580,19 +584,18 @@ fun RenderQueuePhotoChip(
     val description = stringResource(R.string.render_chip_description, listOfNotNull(text, detail).joinToString(" · "))
     if (vertical) {
         ProcessingColumn(modifier, icon, columnText ?: text, failed) {
-            button?.let { (label, action) -> RoundIconButton(buttonIcon, label, action.takeUnless { ghost }) }
-            RoundIconButton(AppIcons.ClockLine, description, onClick.takeUnless { ghost })
+            // "Render now" is too wide for the 56 dp column; "Render" says the same there.
+            val render = stringResource(R.string.viewer_proc_render)
+            button?.let { (label, action) ->
+                LabelledButton(buttonIcon, if (label == renderNow) render else label, action.takeUnless { ghost }, ColumnButtonWidth, label)
+            }
+            LabelledButton(AppIcons.ClockLine, stringResource(R.string.viewer_proc_queue), onClick.takeUnless { ghost }, ColumnButtonWidth, description)
         }
         return
     }
     ProcessingLine(modifier, icon, text, detail, failed) {
-        button?.let { (label, action) -> ViewerPill(onClick = action.takeUnless { ghost }, text = label) }
-        ViewerPill(
-            onClick = onClick.takeUnless { ghost },
-            text = stringResource(R.string.viewer_proc_queue),
-            trailing = AppIcons.ChevronRightLine,
-            description = description,
-        )
+        button?.let { (label, action) -> LabelledButton(buttonIcon, label, action.takeUnless { ghost }) }
+        LabelledButton(AppIcons.ClockLine, stringResource(R.string.viewer_proc_queue), onClick.takeUnless { ghost }, description = description)
     }
 }
 
@@ -616,7 +619,7 @@ private fun ProcessingLine(
     ) {
         Box(Modifier.size(ProcessingIconSize), contentAlignment = Alignment.Center) { icon() }
         Column(Modifier.weight(1f)) {
-            val shadow = TextStyle(shadow = ViewfinderTextShadow)
+            val shadow = TextStyle(shadow = RowHalo)
             Text(text, color = if (error) MaterialTheme.colorScheme.error else SonyText, fontSize = 14.sp, lineHeight = 17.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = shadow)
             if (detail != null) {
@@ -645,30 +648,60 @@ private fun ProcessingColumn(
         Box(Modifier.size(ProcessingIconSize), contentAlignment = Alignment.Center) { icon() }
         Text(text, color = if (error) MaterialTheme.colorScheme.error else SonyText, fontSize = 11.5.sp, lineHeight = 14.sp,
             fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            style = TextStyle(shadow = ViewfinderTextShadow), modifier = Modifier.padding(bottom = 6.dp))
+            style = TextStyle(shadow = RowHalo), modifier = Modifier.padding(bottom = 6.dp))
         buttons()
     }
 }
 
-/** A 44 dp round button with an [icon] only; [description] names it for TalkBack. Null [onClick] takes no touches. */
+/**
+ * A button in the viewer action row's style: an icon over its [label], [width] wide and 56 dp high. [description]
+ * names it for TalkBack. Null [onClick] takes no touches.
+ */
 @Composable
-private fun RoundIconButton(icon: ImageVector, description: String, onClick: (() -> Unit)?) {
+private fun LabelledButton(
+    icon: ImageVector,
+    label: String,
+    onClick: (() -> Unit)?,
+    width: Dp = 64.dp,
+    description: String = label,
+) {
     Box(
         Modifier
-            .size(44.dp)
-            .clip(CircleShape)
-            .background(com.hinnka.mycamera.ui.components.SonyDivider)
+            .size(width, 56.dp)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .semantics { contentDescription = description },
+            .clearAndSetSemantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = null, tint = SonyText, modifier = Modifier.size(20.dp))
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) { HaloIcon(icon, SonyText) }
+            Spacer(Modifier.height(5.dp))
+            Text(label, color = SonyText, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, softWrap = false,
+                style = TextStyle(shadow = RowHalo), modifier = Modifier.height(14.dp))
+        }
     }
 }
 
+private val ColumnButtonWidth = 56.dp
+
 @Composable
-private fun LineStateIcon(icon: ImageVector, tint: Color) {
-    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+private fun LineStateIcon(icon: ImageVector, tint: Color) = HaloIcon(icon, tint)
+
+/**
+ * The processing row sits over the photo with no fade behind it (only the action row below has one), so its
+ * text and icons carry a heavier dark halo than the viewfinder's.
+ */
+private val RowHalo = Shadow(color = Color.Black, offset = Offset.Zero, blurRadius = 8f)
+private val HaloOffsets = listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1)
+
+/** A 24 dp line icon with a 1 dp dark outline drawn around it. */
+@Composable
+private fun HaloIcon(icon: ImageVector, tint: Color) {
+    Box {
+        for ((dx, dy) in HaloOffsets) {
+            Icon(icon, null, tint = Color.Black.copy(alpha = 0.75f), modifier = Modifier.offset(dx.dp, dy.dp).size(24.dp))
+        }
+        Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
+    }
 }
 
 /** The render's share done as an orange arc over a dark track. */

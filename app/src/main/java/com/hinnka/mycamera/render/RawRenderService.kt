@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.render
 
+import com.hinnka.mycamera.raw.ViewfinderToneGuide
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
@@ -73,7 +74,24 @@ class RawRenderService : Service() {
                 broadcast(photoId, currentStage)
             }
         }
+        // Gives the GPU to a shot, or to a photo asked for with Render now, at once; the queue renders this photo
+        // again (from its checkpoint) afterwards.
+        val cameraWatcher = scope.launch {
+            while (isActive) {
+                val why = when {
+                    RenderQueue.cameraHoldOn(this@RawRenderService) -> "camera is shooting"
+                    RenderQueue.givesWayTo(this@RawRenderService, photoId) -> "another photo was asked for now"
+                    else -> null
+                }
+                if (why != null) {
+                    PLog.w(TAG, "Stopping the render of $photoId: $why")
+                    Process.killProcess(Process.myPid())
+                }
+                delay(CAMERA_CHECK_INTERVAL_MS)
+            }
+        }
         val result = render(photoId)
+        cameraWatcher.cancel()
         memoryTicker.cancel()
         broadcast(photoId, result)
         PLog.i(TAG, "Render of $photoId ${result.name.lowercase()}; ending the render process")
@@ -112,10 +130,9 @@ class RawRenderService : Service() {
                 ?: checkNotNull(GalleryManager.loadMetadata(this, photoId)) { "No metadata for $photoId" }
             if (checkpoint != null) {
                 PLog.w(TAG, "Resuming $photoId from its RAW render checkpoint; RAW render skipped, JPEG kept=$jpegSaved")
-            } else {
-                viewfinder = RenderJob.viewfinderFile(this, photoId).takeIf { it.isFile }
-                    ?.let { BitmapFactory.decodeFile(it.absolutePath) }
             }
+            viewfinder = RenderJob.viewfinderFile(this, photoId).takeIf { it.isFile }
+                ?.let { BitmapFactory.decodeFile(it.absolutePath) }
             // The callbacks below add to what is on disk, so each write keeps the other's flag.
             var current = job.copy(rawRendered = checkpoint != null)
             broadcast(photoId, if (checkpoint != null) Stage.RESUMED else Stage.RENDERING)
@@ -133,8 +150,13 @@ class RawRenderService : Service() {
                 chromaNoiseReductionValue = job.chromaNoiseReductionValue,
                 photoQuality = job.photoQuality,
                 shouldAutoSave = job.shouldAutoSave && !job.exported,
-                captureExposureInputs = job.exposureInputs(viewfinder),
+                captureExposureInputs = if (job.mergedBurst) null else job.exposureInputs(viewfinder),
+                // A merged burst's first render only: later edits keep the user's own exposure.
+                viewfinderGuide = viewfinder.takeIf { job.mergedBurst },
+                viewfinderGuideStrength = ViewfinderToneGuide.strengthForHdrRatio(job.maxHdrRatio),
                 rawNoiseProfileId = job.rawNoiseProfileId,
+                mergeSharpenTuningSnr = job.mergeSharpenTuningSnr,
+                mergeSharpenAttenuationScale = job.mergeSharpenAttenuationScale,
                 onJpegSaved = {
                     if (RenderJob.write(this, current.copy(jpegDone = true))) {
                         current = current.copy(jpegDone = true)
@@ -258,6 +280,8 @@ class RawRenderService : Service() {
         /** Total PSS of the render process in kB, an Int. */
         const val EXTRA_PSS_KB = "com.hinnka.mycamera.render.extra.PSS_KB"
         private const val MEMORY_REPORT_INTERVAL_MS = 2_000L
+        /** A stack's GPU merge starts about 0.5 s after the press; the render is gone before that. */
+        private const val CAMERA_CHECK_INTERVAL_MS = 200L
 
         // One job per process lifetime: the process exits after it.
         private val renderClaimed = AtomicBoolean(false)

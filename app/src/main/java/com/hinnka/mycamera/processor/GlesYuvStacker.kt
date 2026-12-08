@@ -299,6 +299,8 @@ class GlesYuvStacker(
     // compare against unaligned side frames with `adb shell setprop debug.photon.yuv_stack.hdr_align off`.
     private val hdrSideAlignEnabled = !(RawStackRuntimeDebug.enabled &&
         SystemPropertiesUtil.get("debug.photon.yuv_stack.hdr_align")?.trim()?.lowercase() == "off")
+    private val hdrSpatialMerge = RawStackRuntimeDebug.enabled &&
+        SystemPropertiesUtil.get("debug.photon.yuv_stack.hdr_merge")?.trim()?.lowercase() == "spatial"
     // The reference frame counts fully; each other frame adds its mean merge weight.
     private var mergedWeightSum = 1.0
 
@@ -398,8 +400,9 @@ class GlesYuvStacker(
             return null
         }
 
-        sabreMode = false
-        timing.start("mode=HDR input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
+        // The 0 EV frames merge as a plain Sabre stack; the bright and dark frames only borrow its alignment.
+        sabreMode = !hdrSpatialMerge
+        timing.start("mode=HDR-${if (sabreMode) "Sabre" else "Spatial"} input=${width}x$height output=${gpuOutputWidth}x$gpuOutputHeight frames=${frames.size} format=${formatName(inputFormat)} alignment=compute-rg16f-sparse2 inputPreference=hardwarebuffer fallbackUpload=ring2")
         var succeeded = false
         val startTime = System.currentTimeMillis()
         val originalThreadPriority = GlesGpuScheduler.lowerCurrentThreadPriority(TAG)
@@ -426,8 +429,14 @@ class GlesYuvStacker(
             val curPyramid = timing.cpu("allocate.currentPyramid") { createPyramid(linearSampling = true) }
             prepareGuideAndPyramid(refY, refCbCr, referenceGuideTexture, refPyramid, 1.0f)
             val referenceAlignmentProducts = buildReferenceAlignmentProducts(refPyramid)
-            clearAccumulator()
-            accumulateFrame(refY, refCbCr, isReference = true, currentToReferenceScale = 1.0f)
+            if (sabreMode) {
+                prepareSabreNoiseAndCovariance(refY, refCbCr, referenceGuideTexture, referenceGuideNoiseTexture)
+                clearSabreAccumulators()
+                accumulateSabreFrame(refY, refCbCr, isReference = true)
+            } else {
+                clearAccumulator()
+                accumulateFrame(refY, refCbCr, isReference = true, currentToReferenceScale = 1.0f)
+            }
             timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
 
             for ((index, frame) in frames.withIndex()) {
@@ -445,20 +454,16 @@ class GlesYuvStacker(
                 )
 
                 when (frame.role) {
-                    HdrFrameRole.ZERO_EV -> {
-                        prepareSpatialTemporalFrame(
-                            referencePyramid = refPyramid,
-                            currentPyramid = curPyramid,
-                            referenceAlignmentProducts = referenceAlignmentProducts,
-                            currentToReferenceScale = currentToReferenceScale,
-                        )
-                        if (logFrameWeights) logFrameWeight("HDR frame $index")
-                        accumulateFrame(
-                            curY,
-                            curCbCr,
-                            isReference = false,
-                            currentToReferenceScale = currentToReferenceScale,
-                        )
+                    HdrFrameRole.ZERO_EV -> if (!sabreMode) {
+                        prepareSpatialTemporalFrame(refPyramid, curPyramid, referenceAlignmentProducts, currentToReferenceScale)
+                        accumulateFrame(curY, curCbCr, isReference = false, currentToReferenceScale = currentToReferenceScale)
+                    } else {
+                        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, curPyramid, 1.0f)
+                        val alignment = alignPyramids(refPyramid, curPyramid, referenceAlignmentProducts)
+                        mergeAlignmentTexture = alignment.texture
+                        prepareSabreNoiseAndCovariance(curY, curCbCr, currentGuideTexture, currentGuideNoiseTexture)
+                        renderSabreRejection(alignment)
+                        accumulateSabreFrame(curY, curCbCr, isReference = false)
                     }
                     HdrFrameRole.HIGH_EV, HdrFrameRole.LOW_EV -> {
                         val high = frame.role == HdrFrameRole.HIGH_EV
@@ -476,6 +481,8 @@ class GlesYuvStacker(
                             targetTexture = if (high) hdrHighTexture else hdrLowTexture,
                             label = if (high) "renderHdrHighTexture" else "renderHdrLowTexture",
                             alignment = alignment,
+                            // The bright frame at the 0 EV level; the dark frame keeps its own for the highlights.
+                            exposureGain = if (high) currentToReferenceScale else 1f,
                         )
                         alignment?.let { freeTexturesEarly(it.texture) }
                         if (high) hasHighFrame = true else hasLowFrame = true
@@ -489,6 +496,7 @@ class GlesYuvStacker(
                 return null
             }
             timing.frame("output")
+            if (sabreMode && outputUpscaleEnabled) resolveSabreAccumulator()
             renderAccumulatorToTexture(
                 accumulatorTexture = currentAccumulatorTexture,
                 targetTexture = hdrZeroTexture,
@@ -496,8 +504,9 @@ class GlesYuvStacker(
                 label = "renderHdrZeroTexture",
             )
             // The stack is now in hdrZeroTexture; free its full-size inputs before the fusion pyramid.
-            freeTexturesEarly(accumulatorTexture, refY, refCbCr, curY, curCbCr)
+            freeTexturesEarly(accumulatorTexture, lumaAccumulatorTexture, chromaAccumulatorTexture, refY, refCbCr, curY, curCbCr)
             accumulatorTexture = 0; currentAccumulatorTexture = 0
+            lumaAccumulatorTexture = 0; chromaAccumulatorTexture = 0
             refY = 0; refCbCr = 0; curY = 0; curCbCr = 0
             renderMertensFusionToOutput(
                 inputTextures = intArrayOf(hdrZeroTexture, hdrHighTexture, hdrLowTexture),
@@ -2360,8 +2369,9 @@ class GlesYuvStacker(
     ): Alignment {
         // First pass unscaled, only to measure the side frame's brightness distribution.
         prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, currentPyramid, 1.0f)
+        val referenceGray = readGrayLevel(referencePyramid[GRAY_MATCH_LEVEL])
         val lut = matchGrayHistogram(
-            reference = readGrayLevel(referencePyramid[GRAY_MATCH_LEVEL]),
+            reference = referenceGray,
             current = readGrayLevel(currentPyramid[GRAY_MATCH_LEVEL]),
         )
         val lutTexture = createFloatTexture(lut.size, 1, GLES30.GL_R32F, GLES30.GL_RED, lut, GLES30.GL_NEAREST)
@@ -2373,9 +2383,9 @@ class GlesYuvStacker(
             referenceAlignmentProducts,
             normalizeAllLevels = true,
         )
-        val smoothed = medianSmoothFlow(
-            readFlowGrid(alignment), alignment.gridWidth, alignment.gridHeight, SIDE_FLOW_MEDIAN_RADIUS,
-        )
+        val flow = readFlowGrid(alignment)
+        useSceneShiftOnFlatTiles(flow, alignment, referenceGray, referencePyramid[GRAY_MATCH_LEVEL], referencePyramid[0])
+        val smoothed = medianSmoothFlow(flow, alignment.gridWidth, alignment.gridHeight, SIDE_FLOW_MEDIAN_RADIUS)
         if (RawStackRuntimeDebug.enabled) {
             logFlowStats(smoothed, alignment.gridWidth * alignment.gridHeight, role, currentToReferenceScale)
         }
@@ -2452,6 +2462,43 @@ class GlesYuvStacker(
     }
 
     /**
+     * Tiles where the reference is flat, such as a monitor clipped white in the 0 EV frame, give the side frame
+     * nothing to match: their flow is noise, and warping by it smeared the dark frame's text. They take the
+     * median flow of the tiles that have detail instead (hand shake moves the whole frame alike).
+     */
+    private fun useSceneShiftOnFlatTiles(
+        flow: FloatArray,
+        alignment: Alignment,
+        referenceGray: IntArray,
+        grayLevel: TextureLevel,
+        guideLevel: TextureLevel,
+    ) {
+        val count = alignment.gridWidth * alignment.gridHeight
+        val flat = BooleanArray(count)
+        val sx = grayLevel.width.toFloat() / guideLevel.width
+        val sy = grayLevel.height.toFloat() / guideLevel.height
+        for (ty in 0 until alignment.gridHeight) for (tx in 0 until alignment.gridWidth) {
+            val x0 = (tx * alignment.tileStride * sx).toInt().coerceIn(0, grayLevel.width - 1)
+            val y0 = (ty * alignment.tileStride * sy).toInt().coerceIn(0, grayLevel.height - 1)
+            val x1 = ((tx + 1) * alignment.tileStride * sx).toInt().coerceIn(x0 + 1, grayLevel.width)
+            val y1 = ((ty + 1) * alignment.tileStride * sy).toInt().coerceIn(y0 + 1, grayLevel.height)
+            var lo = Int.MAX_VALUE
+            var hi = Int.MIN_VALUE
+            for (y in y0 until y1) for (x in x0 until x1) {
+                val v = referenceGray[y * grayLevel.width + x]
+                if (v < lo) lo = v
+                if (v > hi) hi = v
+            }
+            flat[ty * alignment.gridWidth + tx] = hi - lo < FLAT_TILE_GRAY_RANGE
+        }
+        val detailed = (0 until count).filter { !flat[it] }
+        for (c in 0..1) {
+            val shift = detailed.map { flow[it * 4 + c] }.sorted().let { if (it.isEmpty()) 0f else it[it.size / 2] }
+            for (i in 0 until count) if (flat[i]) flow[i * 4 + c] = shift
+        }
+    }
+
+    /**
      * Median of each flow component over a (2r+1)^2 tile window. Hand shake moves the whole frame smoothly,
      * while single tiles jitter by a pixel or two in flat or noisy areas; sampled as is, that jitter breaks
      * thin lines into offset 16-pixel pieces.
@@ -2501,6 +2548,7 @@ class GlesYuvStacker(
         targetTexture: Int,
         label: String,
         alignment: Alignment?,
+        exposureGain: Float,
     ) {
         val program = if (outputUpscaleEnabled) lanczosFrameOutputProgram else alignedFrameOutputProgram
         bindFramebufferOutput(targetTexture, label)
@@ -2512,6 +2560,7 @@ class GlesYuvStacker(
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uUseAlignment"), if (alignment != null) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uInputSize"), width, height)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uIsP010"), if (highPrecisionInput) 1 else 0)
+        GLES31.glUniform1f(GLES31.glGetUniformLocation(program, "uSideExposureGain"), exposureGain)
         val transform = if (outputUpscaleEnabled) computeOutputResampleTransform() else computeRenderTransform()
         GLES31.glUniform3f(
             GLES31.glGetUniformLocation(program, "uTransformX"),
@@ -2542,7 +2591,8 @@ class GlesYuvStacker(
         }
         val fusionWidth = gpuOutputWidth
         val fusionHeight = gpuOutputHeight
-        val maxLevel = (ln(min(fusionWidth, fusionHeight).toFloat()) / ln(2f)).toInt().coerceAtLeast(0)
+        // Stops at about 8 px: coarser levels blend a large flat highlight with the 0 EV frame's clipped white.
+        val maxLevel = (ln(min(fusionWidth, fusionHeight) / 8f) / ln(2f)).toInt().coerceAtLeast(0)
         val exposureScales = normalizeMertensExposureProducts(exposureProducts)
         val resultPyramid = ArrayList<MertensRenderTarget>(maxLevel + 1)
         var currentImages = inputTextures.map { MertensTextureLevel(fusionWidth, fusionHeight, it, owned = false) }
@@ -2680,9 +2730,6 @@ class GlesYuvStacker(
         bindTexture(mertensWeightProgram, "uImage", 0, imageTexture)
         bindTexture(mertensWeightProgram, "uReferenceImage", 1, referenceTexture)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(mertensWeightProgram, "uImageSize"), target.width, target.height)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uContrastWeight"), DEFAULT_MERTENS_CONTRAST_WEIGHT)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uSaturationWeight"), DEFAULT_MERTENS_SATURATION_WEIGHT)
-        GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uExposureWeight"), DEFAULT_MERTENS_EXPOSURE_WEIGHT)
         GLES31.glUniform1f(GLES31.glGetUniformLocation(mertensWeightProgram, "uExposureScale"), exposureScale)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(mertensWeightProgram, "uUseDeghostMask"), if (useDeghostMask) 1 else 0)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
@@ -3344,6 +3391,8 @@ class GlesYuvStacker(
         private const val GRAY_LUT_SIZE = 1024
         // 5x5 tiles of 16 px: smooth enough for thin lines, local enough for rotation and parallax.
         private const val SIDE_FLOW_MEDIAN_RADIUS = 2
+        // 2 % of the Fixed14 grey range: a tile whose reference varies less has nothing to align to.
+        private const val FLAT_TILE_GRAY_RANGE = 328
         private val ALIGN_LEVEL_TILE_STRIDES = intArrayOf(32, 32, 16, 8)
         private const val NOISE_ALPHA = 0.005f
         private const val NOISE_BETA = 0.001f
@@ -3362,9 +3411,6 @@ class GlesYuvStacker(
         private const val REJECTION_FILTER_COLOR_SIGMA_BOOST = 500f
         private const val REJECTION_FILTER_MAX_RADIUS = 3
         private const val REJECTION_CLIPPED_THRESHOLD = 3f
-        private const val DEFAULT_MERTENS_CONTRAST_WEIGHT = 1.0f
-        private const val DEFAULT_MERTENS_SATURATION_WEIGHT = 1.0f
-        private const val DEFAULT_MERTENS_EXPOSURE_WEIGHT = 1.0f
 
         fun supportsImageFormat(format: Int): Boolean {
             return format == ImageFormat.YUV_420_888 || format == ImageFormat.YCBCR_P010
@@ -3918,6 +3964,7 @@ class GlesYuvStacker(
             out vec4 fragColor;
 
             ${GlesYuvSpatialShaders.interpolatedFlow.prependIndent("            ")}
+            ${GlesYuvSpatialShaders.toReferenceExposure.prependIndent("            ")}
 
             vec3 sampleYcc(vec2 pixel) {
                 vec2 uv = (pixel + vec2(0.5)) / vec2(uInputSize);
@@ -3963,10 +4010,11 @@ class GlesYuvStacker(
                 ivec2 outP = ivec2(gl_FragCoord.xy);
                 vec2 maxInput = vec2(float(uInputSize.x - 1), float(uInputSize.y - 1));
                 vec2 source = referencePixel(outP);
-                if (uUseAlignment != 0) source += interpolatedFlow(uAlignment, source);
+                // Whole pixels: a bilinear read at a fractional shift halved thin text strokes.
+                if (uUseAlignment != 0) source = floor(source + interpolatedFlow(uAlignment, source) + vec2(0.5));
                 source = clamp(source, vec2(0.0), maxInput);
                 vec3 ycc = sampleYcc(source);
-                fragColor = vec4(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0)), 1.0);
+                fragColor = vec4(toReferenceExposure(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0))), 1.0);
             }
         """.trimIndent()
 
@@ -4019,9 +4067,6 @@ class GlesYuvStacker(
             uniform sampler2D uImage;
             uniform sampler2D uReferenceImage;
             uniform ivec2 uImageSize;
-            uniform float uContrastWeight;
-            uniform float uSaturationWeight;
-            uniform float uExposureWeight;
             uniform float uExposureScale;
             uniform int uUseDeghostMask;
 
@@ -4032,13 +4077,6 @@ class GlesYuvStacker(
                 if (m < 0) m = -m;
                 m = m - (m / period) * period;
                 return m >= size ? period - m : m;
-            }
-
-            float grayAt(ivec2 coord) {
-                int x = reflect101(coord.x, uImageSize.x);
-                int y = reflect101(coord.y, uImageSize.y);
-                vec3 rgb = texelFetch(uImage, ivec2(x, y), 0).rgb;
-                return dot(rgb, vec3(0.299, 0.587, 0.114));
             }
 
             float luma(vec3 rgb) {
@@ -4100,7 +4138,8 @@ class GlesYuvStacker(
                 int y = reflect101(coord.y, uImageSize.y);
                 vec3 side = texelFetch(uImage, ivec2(x, y), 0).rgb;
                 vec3 reference = texelFetch(uReferenceImage, ivec2(x, y), 0).rgb;
-                float scale = clamp(uExposureScale, 0.03125, 32.0);
+                // The bright frame arrives already brought to the reference exposure.
+                float scale = uExposureScale > 1.0 ? 1.0 : clamp(uExposureScale, 0.03125, 32.0);
 
                 float sideLuma = luma(side);
                 float referenceLuma = luma(reference);
@@ -4137,36 +4176,31 @@ class GlesYuvStacker(
             void main() {
                 ivec2 coord = ivec2(gl_FragCoord.xy);
                 vec3 rgb = texelFetch(uImage, coord, 0).rgb;
-                float center = grayAt(coord);
-                float contrast = abs(
-                    grayAt(coord + ivec2(-1, 0)) +
-                    grayAt(coord + ivec2(1, 0)) +
-                    grayAt(coord + ivec2(0, -1)) +
-                    grayAt(coord + ivec2(0, 1)) -
-                    center * 4.0
-                );
-
-                float mean = (rgb.r + rgb.g + rgb.b) / 3.0;
-                vec3 deviation = rgb - vec3(mean);
-                float saturation = sqrt(dot(deviation, deviation));
-
                 vec3 expoDelta = rgb - vec3(0.5);
                 vec3 expo = exp(-(expoDelta * expoDelta) / 0.08);
                 float wellExposedness = expo.r * expo.g * expo.b;
 
-                float qualityWeight =
-                    pow(max(contrast, 0.0), uContrastWeight) *
-                    pow(max(saturation, 0.0), uSaturationWeight) *
-                    pow(max(wellExposedness, 0.0), uExposureWeight);
-                float admissibility = highlightValidity(rgb) * computeDeghostAlpha(coord);
+                // The 0 EV and bright frames give way to the dark frame well before they clip: their flat
+                // near-white areas otherwise outweigh its detail (bracketed photos kept the 0 EV frame's blown
+                // highlights while the dark frame had them). Only the dark frame keeps the clip-only gate.
+                float highlight = uExposureScale < 0.99
+                    ? highlightValidity(rgb)
+                    : 1.0 - smoothstep(0.88, 0.96, max3(rgb));
+                float admissibility = highlight * computeDeghostAlpha(coord);
+                // The 0 EV input is a clean multi-frame stack, the side frames single noisy frames, so a
+                // contrast weight (noise reads as detail) let them win everywhere: shadows came from the
+                // bright frame and the photo looked flat and too bright. The 0 EV frame now leads; the bright
+                // frame only fills its deep shadows and the dark frame only its near-clipped highlights.
+                vec3 reference = texelFetch(uReferenceImage, coord, 0).rgb;
+                if (uExposureScale > 1.01) admissibility *= 1.0 - smoothstep(0.03, 0.10, luma(reference));
+                if (uExposureScale < 0.99) admissibility *= smoothstep(0.80, 0.95, max3(reference));
+                float priority = abs(uExposureScale - 1.0) < 0.01 ? 4.0 : 1.0;
+                float qualityWeight = wellExposedness * priority;
 
-                // Store independent weight tiers. Flat or neutral regions have no
-                // contrast/saturation and therefore no quality weight; the next
-                // pass can then fall back to well-exposedness without assigning an
-                // equal share to clipped frames. The final tier preserves a valid
-                // deterministic choice if all quality metrics become too small.
+                // Weight tiers: the next pass falls back to admissibility alone when
+                // every well-exposedness weight is too small to normalise.
                 float primaryWeight = qualityWeight * admissibility;
-                float fallbackWeight = wellExposedness * admissibility;
+                float fallbackWeight = wellExposedness * priority * admissibility;
                 fragColor = vec4(primaryWeight, fallbackWeight, admissibility, 1.0);
             }
         """.trimIndent()
@@ -4197,10 +4231,9 @@ class GlesYuvStacker(
                         if (admissibleSum > 1e-6) {
                             weights = vec3(raw0.b, raw1.b, raw2.b) / admissibleSum;
                         } else {
-                            // No exposure contains recoverable highlight data.
-                            // Preserve the denoised zero-EV reference instead of
-                            // averaging equally with clipped side frames.
-                            weights = vec3(1.0, 0.0, 0.0);
+                            // Every exposure is past its highlight gate: the dark frame is the
+                            // least clipped (one channel at the top while its luma is far below).
+                            weights = vec3(0.0, 0.0, 1.0);
                         }
                     }
                 }

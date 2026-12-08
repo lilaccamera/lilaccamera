@@ -263,6 +263,7 @@ add_library(my-native-lib SHARED
     gles_gpu_timer_query_jni.cpp
     gles_hardware_buffer_jni.cpp
     raw_signal_stats_jni.cpp
+    viewfinder_tone_guide_jni.cpp
     raw_packed_unpack.cpp
     raw_packed_unpack_jni.cpp
     mgc_strength_map_scaler.cpp

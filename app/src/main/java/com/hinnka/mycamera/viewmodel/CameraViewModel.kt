@@ -256,7 +256,8 @@ private fun resolveEffectiveRawAutoExposure(
 private fun rawProcessingMetadataProperties(
     userPrefs: UserPreferences?,
 ): Map<String, String> =
-    RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true)
+    RawDigitalZoomResampling.captureProperties(userPrefs?.rawDigitalZoomResamplingEnabled == true) +
+        listOfNotNull(userPrefs?.let { MediaMetadata.RAW_HDR_RATIO_LIMIT to it.mlAeMaxHdrRatio.toString() })
 
 private fun withZslFrames(properties: Map<String, String>, framesBeforePress: Int): Map<String, String> =
     if (framesBeforePress > 0) properties + (MediaMetadata.ZSL_FRAMES_BEFORE_PRESS to framesBeforePress.toString()) else properties
@@ -1864,6 +1865,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             userPreferencesRepository.flow { it.saveLocation }.collect { applyLocationTracking(it) }
         }
+        // Pro shots render in :render; here the RAW renderer only meters and profiles before the DNG, yet keeps
+        // its full-size textures (the GPU held 756 MB after 3 Pro bursts), so a bracket merge after Pro got the app
+        // killed. Leaving Pro frees them once no shot is left to save; the next Pro shot sets the renderer up again.
+        viewModelScope.launch {
+            state.map { it.useRaw }.distinctUntilChanged().collectLatest { useRaw ->
+                if (useRaw) return@collectLatest
+                while (RenderQueue.shotsInCamera > 0) delay(500)
+                RawDemosaicProcessor.getInstance().releaseOnGlThread()
+            }
+        }
         cameraController.onVideoStoppedForHeat = { gauge ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 videoHeatStop = gauge
@@ -2249,8 +2260,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     cameraController.setHdrPlusMergeMode(it.hdrPlusMergeMode)
                 }
                 cameraController.setRawTuningFrameCounts(it.rawTuningConfiguration)
-                if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
-                    cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
+                if (currentCameraState.photoHdrRatio != it.photoHdrRatio) {
+                    cameraController.setPhotoHdrRatio(it.photoHdrRatio)
                 }
                 if (
                     currentCameraState.hdrPlusBracketExposureEnabled !=
@@ -2309,6 +2320,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setFrontAccurateColour(it.frontAccurateColour)
                 cameraController.setNightFast(it.nightFast)
                 cameraController.setNightFrameCount(it.nightFrameCount)
+                cameraController.setNightHoldMs(it.nightHoldMs)
                 cameraController.keepRawCompanionJpeg = it.saveCameraJpeg
                 cameraController.setVideoCodec(it.videoCodec)
                 multipleExposureState = multipleExposureState.copy(enabled = it.useMultipleExposure)
@@ -2525,7 +2537,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setRawTuningFrameCounts(prefs.rawTuningConfiguration)
-                cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
+                cameraController.setPhotoHdrRatio(prefs.photoHdrRatio)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
                 )
@@ -2999,6 +3011,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.setFrontAccurateColour(prefs.frontAccurateColour)
         cameraController.setNightFast(prefs.nightFast)
         cameraController.setNightFrameCount(prefs.nightFrameCount)
+        cameraController.setNightHoldMs(prefs.nightHoldMs)
         cameraController.setUseP010(prefs.useP010)
         cameraController.setZeroShutterLag(prefs.zeroShutterLag)
         cameraController.setUseP3ColorSpace(prefs.useP3ColorSpace)
@@ -3875,7 +3888,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /** 0 = Auto: the count is chosen with the shutter time at the press. */
     fun setNightFrameCount(frames: Int) {
         cameraController.setNightFrameCount(frames)
-        userPreferencesRepository.updateAsync { nightFrameCount = state.value.nightFrameCount }
+        // A frame count set by hand replaces a hold time.
+        cameraController.setNightHoldMs(0)
+        userPreferencesRepository.updateAsync { nightFrameCount = state.value.nightFrameCount; nightHoldMs = 0 }
+    }
+
+    /** Night hold time in ms, which sets the frame count at the press; 0 = Auto. */
+    fun setNightHoldMs(holdMs: Int) {
+        cameraController.setNightHoldMs(holdMs)
+        cameraController.setNightFrameCount(0)
+        userPreferencesRepository.updateAsync { nightHoldMs = state.value.nightHoldMs; nightFrameCount = 0 }
+    }
+
+    fun setPhotoHdrRatio(ratio: Float) {
+        cameraController.setPhotoHdrRatio(ratio)
+        userPreferencesRepository.updateAsync { photoHdrRatio = state.value.photoHdrRatio }
     }
 
     /** Depth blur needs the depth model; without it the choice is explained and offered for download. */
@@ -3978,13 +4005,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun submitPhotoCaptureNow() {
         val settings = snapshotCaptureSettings()
+        // At the press: onAccepted comes only after a bracket's side frames, when its merge may already run.
+        // shortcut: a press the camera refuses holds renders up to 60 s; fine while refusals stay rare.
+        RenderQueue.holdForShot(getApplication())
         cameraController.capture(
             cameraId = settings.cameraId,
             rawTuningConfiguration = settings.preferences.rawTuningConfiguration,
             photoCaptureOptions = settings.preferences.photoCaptureOptions,
         ) { id ->
-            // Only Pro: a RAW capture beside a render got renders killed; Photo mode stacking never did.
-            if (settings.state.useRaw && settings.state.isRawSupported) RenderQueue.holdForProShot(getApplication())
+            RenderQueue.shotAccepted(getApplication(), settings.photoId)
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             if (captureForCaller != null) callerPhotoIds += settings.photoId
@@ -7168,6 +7197,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         useSuperResolution = useSuperRes,
                         colorSpace = colorSpace
                     )
+                    // The merge is done: brackets and renders need not wait for the save.
+                    RenderQueue.shotFreed(getApplication(), photoId)
                     val outputBitmap = fusedBitmap ?: return@withContext
 
                     GalleryManager.saveBitmapPhoto(

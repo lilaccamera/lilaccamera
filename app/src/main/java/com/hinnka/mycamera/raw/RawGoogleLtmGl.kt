@@ -232,6 +232,11 @@ internal class RawGoogleLtmGl(private val timing: VideoRenderTiming? = null) {
                 vec3 shortRgb = texelFetch(uShort, p, 0).rgb * 0.0000610500647;
                 float weight = clamp(4.0 * maxRgb(shortRgb) - 1.0, 0.0, 1.0);
                 vec3 anchored = mix(processed, max(processed, shortRgb), weight);
+                // Near the sensor's clip there is no detail left to compress: a short gain below one would
+                // only turn white into grey, so those areas are lifted to white, keeping their hue.
+                float shortWhite = texelFetch(uExposure, ivec2(0), 0).r;
+                float clipped = shortWhite > 0.0 ? smoothstep(0.80, 0.98, maxRgb(shortRgb) / shortWhite) : 0.0;
+                anchored *= mix(1.0, 1.0 / max(maxRgb(anchored), 1e-4), clipped);
                 // Preserve the Q12 RGB quantization before computing the inverse-ACR3 luminance.
                 return floor(clamp(anchored, 0.0, 1.0) * 4095.0 + 0.5) / 4095.0;
             }
@@ -251,7 +256,8 @@ internal class RawGoogleLtmGl(private val timing: VideoRenderTiming? = null) {
                     int lower = min(int(index), uCurveLast - 1);
                     float y0 = curve(lower);
                     float y = y0 + (curve(lower + 1) - y0) * (index - float(lower));
-                    gain = clamp(y / sourceLuma / uBaselineGain, 1.0 / 4096.0, 4096.0);
+                    // The rendered pixel is clipped to camera white, so its luma never passes 1 like this one can.
+                    gain = clamp(y / min(sourceLuma, 1.0) / uBaselineGain, 1.0 / 4096.0, 4096.0);
                 }
                 vec4 packedGain = vec4(gain, 0.0, 0.0, valid ? 1.0 : 0.0);
                 if (all(equal(p, ivec2(0))) && valid) {

@@ -121,6 +121,13 @@ internal object MultiFrameExposurePlanner {
         )
     }
 
+    /** True when [planHighlightUnderexposure] would darken a burst for this viewfinder. */
+    fun clipsHighlights(viewfinderHistogram: IntArray?): Boolean {
+        val histogram = viewfinderHistogram?.takeIf { it.size == 256 } ?: return false
+        val total = histogram.sum().takeIf { it > 0 } ?: return false
+        return (CLIPPED_LUMA..255).sumOf { histogram[it] }.toFloat() / total >= CLIP_STEPS.first().first
+    }
+
     private const val CLIPPED_LUMA = 250
     // Share of the viewfinder at white -> EV to darken; HDR+ caps its own underexposure near 3 EV.
     private val CLIP_STEPS = listOf(0.005f to 1.0, 0.02f to 2.0, 0.05f to 3.0)
