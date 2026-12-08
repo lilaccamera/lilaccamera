@@ -1,6 +1,7 @@
 // ViewfinderToneGuide's numeric work: picks the viewfinder orientation that matches the render,
 // derives a cell grid of brightness gains from both frames, and scales the render by it in place,
-// never brightening where the blurred viewfinder luma nears its clip.
+// never brightening where the blurred viewfinder luma nears its clip; then gives the render the viewfinder's
+// saturation and a local-contrast boost.
 #include <algorithm>
 #include <android/bitmap.h>
 #include <cmath>
@@ -21,6 +22,12 @@ constexpr int kBroadPasses = 8;
 constexpr float kBlackPercentile = .01f;
 constexpr float kToeKnee = .25f;
 constexpr float kMaxBlack = .08f;
+// Finishing: texture below about kBaseRadius quarter-resolution pixels (edge-aware, so bright edges do not halo) is
+// boosted by kDetailAmount in log brightness, and saturation is raised up to kMaxSaturation to match the viewfinder.
+constexpr int kBaseRadius = 6;
+constexpr float kBaseEdge = .04f;
+constexpr float kDetailAmount = .8f;
+constexpr float kMaxSaturation = 2.f;
 
 /** The [q] quantile of [values], which it reorders. */
 float Percentile(std::vector<float>& values, float q) {
@@ -152,6 +159,168 @@ void ScaleRows(uint8_t* pixels, const AndroidBitmapInfo& info, const std::vector
   }
 }
 
+/** Box mean of radius [r] over a [w] x [h] image, edges clamped. */
+std::vector<float> BoxMean(const std::vector<float>& a, int w, int h, int r) {
+  std::vector<float> tmp(a.size()), out(a.size());
+  const float n = 2.f * r + 1.f;
+  for (int y = 0; y < h; ++y) {
+    const float* row = &a[static_cast<size_t>(y) * w];
+    float sum = 0;
+    for (int x = -r - 1; x < r; ++x) sum += row[std::clamp(x, 0, w - 1)];
+    for (int x = 0; x < w; ++x) {
+      sum += row[std::min(x + r, w - 1)] - row[std::max(x - r - 1, 0)];
+      tmp[static_cast<size_t>(y) * w + x] = sum / n;
+    }
+  }
+  for (int x = 0; x < w; ++x) {
+    float sum = 0;
+    for (int y = -r - 1; y < r; ++y) sum += tmp[static_cast<size_t>(std::clamp(y, 0, h - 1)) * w + x];
+    for (int y = 0; y < h; ++y) {
+      sum += tmp[static_cast<size_t>(std::min(y + r, h - 1)) * w + x] - tmp[static_cast<size_t>(std::max(y - r - 1, 0)) * w + x];
+      out[static_cast<size_t>(y) * w + x] = sum / n;
+    }
+  }
+  return out;
+}
+
+/** Mean of chroma (max - min) over luma for mid-tone pixels: a saturation measure in display codes. */
+struct SaturationSum {
+  double sum = 0;
+  int count = 0;
+  void Add(float r, float g, float b) {
+    const float l = Luma(r, g, b);
+    if (l <= .06f || l >= .9f) return;
+    sum += (std::max({r, g, b}) - std::min({r, g, b})) / l;
+    count++;
+  }
+  float Mean() const { return count > 0 ? static_cast<float>(sum / count) : 0.f; }
+};
+
+/** Saturation of a viewfinder candidate (RGBA_8888), 0 when it cannot be read. */
+float ViewfinderSaturation(JNIEnv* env, jobject bitmap) {
+  AndroidBitmapInfo info;
+  void* pixels = nullptr;
+  if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+      info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+      AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    return 0.f;
+  }
+  SaturationSum s;
+  for (uint32_t y = 0; y < info.height; ++y) {
+    const uint8_t* row = static_cast<uint8_t*>(pixels) + static_cast<size_t>(y) * info.stride;
+    for (uint32_t x = 0; x < info.width; ++x) s.Add(row[x * 4] / 255.f, row[x * 4 + 1] / 255.f, row[x * 4 + 2] / 255.f);
+  }
+  AndroidBitmap_unlockPixels(env, bitmap);
+  return s.Mean();
+}
+
+/** A render pixel's colour in display codes, and back; [linear] half floats hold linear light. */
+template <typename Pixel>
+void ReadCodes(const Pixel* p, bool linear, float* c) {
+  for (int i = 0; i < 3; ++i) {
+    if constexpr (sizeof(Pixel) == 1) {
+      c[i] = p[i] / 255.f;
+    } else {
+      const float v = static_cast<float>(p[i]);
+      c[i] = linear ? std::pow(std::max(v, 0.f), 1.f / 2.2f) : v;
+    }
+  }
+}
+
+template <typename Pixel>
+void WriteCodes(Pixel* p, bool linear, const float* c) {
+  for (int i = 0; i < 3; ++i) {
+    if constexpr (sizeof(Pixel) == 1) {
+      p[i] = static_cast<uint8_t>(std::clamp(c[i] * 255.f + .5f, 0.f, 255.f));
+    } else {
+      const float v = std::max(c[i], 0.f);
+      p[i] = static_cast<__fp16>(linear ? std::pow(v, 2.2f) : v);
+    }
+  }
+}
+
+/**
+ * Boosts texture against an edge-aware quarter-resolution base and raises saturation toward [target_saturation]
+ * (a SaturationSum mean; 0 leaves it). Returns the saturation factor used.
+ */
+template <typename Pixel>
+float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, float target_saturation) {
+  const int w = static_cast<int>(info.width);
+  const int h = static_cast<int>(info.height);
+  const int qw = std::max(w / 4, 1), qh = std::max(h / 4, 1);
+  std::vector<float> q(static_cast<size_t>(qw) * qh);
+  SaturationSum render_sat;
+  for (int qy = 0; qy < qh; ++qy) {
+    for (int qx = 0; qx < qw; ++qx) {
+      float sum[3] = {0, 0, 0};
+      int n = 0;
+      for (int y = qy * 4; y < std::min(qy * 4 + 4, h); ++y) {
+        const auto* row = reinterpret_cast<const Pixel*>(pixels + static_cast<size_t>(y) * info.stride);
+        for (int x = qx * 4; x < std::min(qx * 4 + 4, w); ++x) {
+          float c[3];
+          ReadCodes(row + x * 4, linear, c);
+          for (int i = 0; i < 3; ++i) sum[i] += c[i];
+          n++;
+        }
+      }
+      for (float& v : sum) v /= std::max(n, 1);
+      render_sat.Add(sum[0], sum[1], sum[2]);
+      q[static_cast<size_t>(qy) * qw + qx] = std::log(std::max(Luma(sum[0], sum[1], sum[2]), 1.f / 255.f));
+    }
+  }
+  // Guided filter of the log luma by itself: smooth inside regions, steps kept at strong edges.
+  std::vector<float> qq(q.size());
+  for (size_t i = 0; i < q.size(); ++i) qq[i] = q[i] * q[i];
+  const auto mean = BoxMean(q, qw, qh, kBaseRadius);
+  const auto mean_sq = BoxMean(qq, qw, qh, kBaseRadius);
+  std::vector<float> a(q.size()), b(q.size());
+  for (size_t i = 0; i < q.size(); ++i) {
+    const float var = std::max(mean_sq[i] - mean[i] * mean[i], 0.f);
+    a[i] = var / (var + kBaseEdge);
+    b[i] = mean[i] - a[i] * mean[i];
+  }
+  const auto ma = BoxMean(a, qw, qh, kBaseRadius);
+  const auto mb = BoxMean(b, qw, qh, kBaseRadius);
+  std::vector<float> base(q.size());
+  for (size_t i = 0; i < q.size(); ++i) base[i] = ma[i] * q[i] + mb[i];
+
+  const float measured = render_sat.Mean();
+  const float saturation = measured > 0.f && target_saturation > 0.f
+      ? std::clamp(target_saturation / measured, 1.f, kMaxSaturation) : 1.f;
+  std::vector<int> bx0(w);
+  std::vector<float> bfx(w);
+  for (int x = 0; x < w; ++x) {
+    const float fx = std::clamp((x + .5f) / 4.f - .5f, 0.f, static_cast<float>(qw - 1));
+    bx0[x] = static_cast<int>(fx);
+    bfx[x] = fx - bx0[x];
+  }
+  for (int y = 0; y < h; ++y) {
+    const float fy = std::clamp((y + .5f) / 4.f - .5f, 0.f, static_cast<float>(qh - 1));
+    const int y0 = static_cast<int>(fy);
+    const int y1 = std::min(y0 + 1, qh - 1);
+    const float ty = fy - y0;
+    const float* r0 = &base[static_cast<size_t>(y0) * qw];
+    const float* r1 = &base[static_cast<size_t>(y1) * qw];
+    auto* row = reinterpret_cast<Pixel*>(pixels + static_cast<size_t>(y) * info.stride);
+    for (int x = 0; x < w; ++x) {
+      const int x0 = bx0[x];
+      const int x1 = std::min(x0 + 1, qw - 1);
+      const float tx = bfx[x];
+      const float base_log = (r0[x0] * (1 - tx) + r0[x1] * tx) * (1 - ty) + (r1[x0] * (1 - tx) + r1[x1] * tx) * ty;
+      float c[3];
+      ReadCodes(row + x * 4, linear, c);
+      const float l = std::max(Luma(c[0], c[1], c[2]), 1.f / 255.f);
+      // No boost near black (noise) or near white (would clip).
+      const float weight = std::clamp((l - .02f) / .06f, 0.f, 1.f) * std::clamp((.97f - l) / .1f, 0.f, 1.f);
+      const float k = weight > 0.f ? std::exp(weight * kDetailAmount * (std::log(l) - base_log)) : 1.f;
+      const float lk = l * k;
+      for (float& v : c) v = lk + saturation * (v * k - lk);
+      WriteCodes(row + x * 4, linear, c);
+    }
+  }
+  return saturation;
+}
+
 /** Luma of a viewfinder candidate (RGBA_8888), or empty when it cannot be read. */
 std::vector<float> ViewfinderLuma(JNIEnv* env, jobject bitmap, int* vw, int* vh) {
   AndroidBitmapInfo info;
@@ -169,7 +338,7 @@ std::vector<float> ViewfinderLuma(JNIEnv* env, jobject bitmap, int* vw, int* vh)
 }  // namespace
 
 /**
- * Returns {applied, candidate index, correlation, gain min, gain max}, or null when the render
+ * Returns {applied, candidate index, correlation, gain min, gain max, black, saturation}, or null when the render
  * cannot be locked. [linear]: the render's half floats hold linear light, not display codes. [strength]: the
  * fraction of the way (in log brightness) the render moves toward the viewfinder; gain min/max are reported in full.
  */
@@ -186,7 +355,7 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
   void* locked = nullptr;
   if (AndroidBitmap_lockPixels(env, render, &locked) != ANDROID_BITMAP_RESULT_SUCCESS) return nullptr;
   auto* pixels = static_cast<uint8_t*>(locked);
-  float result[6] = {0, -1, -1, 1, 1, 0};
+  float result[7] = {0, -1, -1, 1, 1, 0, 1};
 
   int sw = 0, sh = 0;
   const auto render_samples = SampleLuma(info, pixels, kSampleStep, linear, &sw, &sh);
@@ -306,12 +475,18 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
         }
       });
     }
+    jobject chosen = env->GetObjectArrayElement(candidates, static_cast<jsize>(result[1]));
+    const float vf_saturation = ViewfinderSaturation(env, chosen);
+    env->DeleteLocalRef(chosen);
+    result[6] = info.format == ANDROID_BITMAP_FORMAT_RGBA_F16
+        ? Finish<__fp16>(pixels, info, linear, vf_saturation)
+        : Finish<uint8_t>(pixels, info, linear, vf_saturation);
     result[0] = 1;
     result[3] = lo;
     result[4] = hi;
   }
   AndroidBitmap_unlockPixels(env, render);
-  jfloatArray out = env->NewFloatArray(6);
-  if (out) env->SetFloatArrayRegion(out, 0, 6, result);
+  jfloatArray out = env->NewFloatArray(7);
+  if (out) env->SetFloatArrayRegion(out, 0, 7, result);
   return out;
 }
