@@ -977,6 +977,9 @@ class Camera2Controller(private val context: Context) {
         val acquiredTimestamps = mutableSetOf<Long>()
         val frames = sortedMapOf<Long, CapturedPhotoFrame>()
         var companionJpegTaken = false
+        // Set when the burst is shot darker than the viewfinder: the camera JPEG then comes from one extra
+        // frame at this viewfinder exposure (ISO, ns), so it shows the scene as framed.
+        var normalJpegExposure: Pair<Int, Long>? = null
         // Stream shots take their frames from the viewfinder stream instead of capture requests.
         var fromStream = false
         var zslFramesBeforePress = 0
@@ -1264,7 +1267,7 @@ class Camera2Controller(private val context: Context) {
         shot.timestamps.add(timestamp)
         photoCaptureByTimestamp[timestamp] = shot
         // The camera JPEG often arrives after the shot is delivered and unmapped, so its shot is kept apart.
-        if (keepRawCompanionJpeg && !shot.continuousBurst && !shot.companionJpegTaken) {
+        if (keepRawCompanionJpeg && !shot.continuousBurst && !shot.companionJpegTaken && shot.normalJpegExposure == null) {
             shot.companionJpegTaken = true
             synchronized(companionJpegShotIds) {
                 companionJpegShotIds[timestamp] = shot.id
@@ -1375,6 +1378,41 @@ class Camera2Controller(private val context: Context) {
             }
             shot.timeout = timeout
             cameraHandler?.postDelayed(timeout, CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS)
+        }
+    }
+
+    /** One JPEG-only frame at the viewfinder's exposure after a darker Pro burst; it becomes the camera JPEG. */
+    private fun captureNormalExposureJpeg(shot: PhotoCaptureContext, session: CameraCaptureSession) {
+        val (iso, exposureNs) = shot.normalJpegExposure ?: return
+        val device = cameraDevice
+        if (shot.failed || rawCompanionJpegReader == null || device == null || session !== captureSession) {
+            PLog.w(TAG, "Normal-exposure camera JPEG skipped for shot ${shot.id}")
+            return
+        }
+        try {
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                // As a RAW still, so the camera JPEG target is added the same way as beside the burst frames.
+                applyBaseCameraSettings(this, isCapture = true, isRawCapture = true, currentState = shot.state)
+                setAePrecaptureTriggerIfSupported(this, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                copyStillFocusSettingsFromPreview(this)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
+                if (shot.state.awbMode != CameraMetadata.CONTROL_AWB_MODE_OFF) set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }.build()
+            session.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                    synchronized(companionJpegShotIds) { companionJpegShotIds[timestamp] = shot.id }
+                    PLog.i(TAG, "Normal-exposure camera JPEG for shot ${shot.id}: ISO$iso ${exposureNs}ns")
+                }
+
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    PLog.w(TAG, "Normal-exposure camera JPEG failed for shot ${shot.id}: ${failure.reason}")
+                }
+            }, cameraHandler)
+        } catch (e: Exception) {
+            PLog.e(TAG, "Normal-exposure camera JPEG request failed for shot ${shot.id}", e)
         }
     }
 
@@ -1672,6 +1710,7 @@ class Camera2Controller(private val context: Context) {
                 frameNumber: Long,
             ) {
                 finishPhotoCaptureSequence(shot, successful = true)
+                captureNormalExposureJpeg(shot, session)
             }
 
             override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
@@ -12415,6 +12454,7 @@ class Camera2Controller(private val context: Context) {
                             exposureTimeLowerNs = state.getShutterSpeedRange().lower,
                         )
                     darker?.let {
+                        activePhotoCapture?.takeIf { keepRawCompanionJpeg }?.normalJpegExposure = fittedIso to lockedExposure
                         PLog.i(
                             TAG,
                             "RAW burst highlight underexposure: clipped=${"%.3f".format(it.clippedFraction)} " +
