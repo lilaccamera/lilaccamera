@@ -12233,9 +12233,19 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    // Debug builds can compare against the unflushed queue with `adb shell setprop debug.lilac.bracket_flush off`.
-    private fun hdrBracketFlushEnabled(): Boolean = !(BuildConfig.DEBUG &&
-        SystemPropertiesUtil.get("debug.lilac.bracket_flush")?.trim()?.lowercase() == "off")
+    /**
+     * Debug builds can compare with `adb shell setprop debug.lilac.bracket_flush off` (or `on`).
+     * lilac: off by default. Aborting the queue mid-shot and re-sending the viewfinder request made Sony's HAL
+     * fault on the GPU while the merge ran, which can freeze the whole phone; the flush saved only about 0.2 s there.
+     */
+    private fun hdrBracketFlushEnabled(): Boolean {
+        val override = if (BuildConfig.DEBUG) SystemPropertiesUtil.get("debug.lilac.bracket_flush")?.trim()?.lowercase() else null
+        return when (override) {
+            "off" -> false
+            "on" -> true
+            else -> !IS_LILAC
+        }
+    }
 
     private fun buildHdrBracketEvOffsets(zeroEvFrameCount: Int): List<Float> {
         val zeroCount = zeroEvFrameCount.coerceAtLeast(1)
