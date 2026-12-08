@@ -8,11 +8,11 @@ Pro shoots **RAW**: the sensor's own data, before Sony's processing and noise re
 
 Pro needs RAW from the camera. On the XZ1 Compact that comes from the raw19 shim in sunplex07's LineageOS 23.2 for lilac. Without it the mode dial has no Pro.
 
-## HDR+ frames
+## HDR+ frames { #hdr-frames }
 
 Like Photo mode, Pro can merge several frames. Lilac calls it **HDR+**: it is the pipeline of Google's camera app (GCam), with GCam's merge, learned exposure and HDRNet tone mapping (see [what comes from GCam](../index.md#gcams-multi-frame-processing)). The idea: merging many frames removes noise, so the photo can be exposed darker to keep the highlights, and the shadows are lifted back afterwards. It has nothing to do with Sony's HDR.
 
-**HDR+ frames** in quick settings sets how many RAW frames one press takes: 1 to 20, default 8 on a new install. One frame means a single RAW shot.
+**Denoise frames** in quick settings sets how many RAW frames one press takes: 1 to 20, default 8 on a new install. One frame means a single RAW shot. How strong the HDR look is comes from the separate [HDR ratio](hdr.md#the-hdr-ratio-slider), so with it at Off the frames only lower noise.
 
 Merging RAW is cleaner than merging Photo mode's frames: RAW is linear, Lilac knows this sensor's noise, and the processing runs once on the merged frame. Why: [Pro: stacking RAW](how-pictures-are-made.md#pro-stacking-raw).
 
@@ -28,7 +28,7 @@ Each RAW frame is a full-size still, so frames come about 0.44 s apart: 3 frames
 
 ## Photo or Pro
 
-| | Photo (Multi-frame) | Pro (HDR+ frames) |
+| | Photo (Denoise frames) | Pro (Denoise frames) |
 |---|---|---|
 | Merges | Sony's finished frames | RAW frames, before Sony's processing |
 | Size | Full, 12 MP or 8 MP | always full, 19 MP |
