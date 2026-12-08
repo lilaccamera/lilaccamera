@@ -80,6 +80,6 @@ adb shell "dumpsys package io.github.lilaccamera.sonybridge | grep -E 'privateFl
 adb shell service check cacao
 ```
 
-Expected: the path is under `/system/priv-app/LilacSonyBridge/`, the flags include `PRIVILEGED`, the permission `com.sonymobile.permission.IMAGE_PROCESSOR` is listed, and `Service cacao: found`. On a debug-capable build, `bridge.sh check` from the release runs the same checks, looks for the shim, and reports the bridge's interface version, whether it passes on photo and video requests, and which Lilac it serves.
+Expected: the path is under `/system/priv-app/LilacSonyBridge/`, the flags include `PRIVILEGED`, the permission shows `com.sonymobile.permission.IMAGE_PROCESSOR: granted=true` (listed without `granted=true` means another package on the ROM declares it at plain `signature` level; declare it `signature|privileged` and allowlist the bridge in a privapp-permissions file), and `Service cacao: found`. On a debug-capable build, `bridge.sh check` from the release runs the same checks, looks for the shim, and reports the bridge's interface version, whether it passes on photo and video requests, and which Lilac it serves.
 
 Then in Lilac: Video mode, swipe down on the picture, and the **Slow-mo** switch is there.
