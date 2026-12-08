@@ -2317,6 +2317,8 @@ fun CameraScreen(
             val topEdgeHistogram = state.histogram.takeIf { isPhotoStyleMode && showHistogram }
             val recordingLine = isVideoMode && state.videoRecordingState.isRecording
             val recordingSecondsLeft = rememberRecordingSecondsLeft(recordingLine, state.videoConfig)
+            val storageLow = recordingSecondsLeft?.let { it < SPACE_LOW_SECONDS } == true
+            LaunchedEffect(storageLow) { viewModel.setRecordingStorageLow(storageLow) }
             AnimatedVisibility(
                 visible = activePanel != ActivePanel.SETTINGS && activePanel != ActivePanel.FILTERS &&
                     !everydayRowShown && (recordingLine || topEdgeMarks.isNotEmpty() || topEdgeHistogram != null),

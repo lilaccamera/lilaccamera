@@ -1757,6 +1757,7 @@
     <string name="render_queue_memory">Memory: %1$d MB used · %2$d MB free</string>
     <string name="render_queue_memory_free">Memory: %1$d MB free</string>
     <string name="render_failed_channel">Photo processing problems</string>
+    <string name="notification_led_channel">Camera light</string>
     <string name="render_failed_text">Nothing is lost: the RAW file is kept. You can try again from the gallery.</string>
     <plurals name="render_failed_title">
         <item quantity="one">Couldn’t process %1$d photo</item>

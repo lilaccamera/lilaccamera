@@ -23,6 +23,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.hinnka.mycamera.R
+import com.hinnka.mycamera.utils.NotificationLed
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.utils.RenderProcess
 import kotlinx.coroutines.CompletableDeferred
@@ -48,6 +49,7 @@ class RenderQueueService : Service() {
     // Main thread: start commands, stage broadcasts and the loop's stop decision never interleave.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loop: Job? = null
+    private val led by lazy { NotificationLed(this, NotificationLed.QUEUE_ID) }
     private var lastStartId = 0
     private var rescanRequested = false
     private var done = 0
@@ -112,6 +114,13 @@ class RenderQueueService : Service() {
         ContextCompat.registerReceiver(
             this, statusRequestReceiver, IntentFilter(RenderQueue.ACTION_REQUEST_STATUS), ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        // The processing light shows only while the app itself cannot be seen.
+        scope.launch {
+            while (true) {
+                led.show(if (loop?.isActive == true && !NotificationLed.appInView(this@RenderQueueService)) NotificationLed.Light.PROCESSING else null)
+                delay(LED_CHECK_MS)
+            }
+        }
         // Every scan in this process (the loop's own, one per start command, a skip) updates the set, so a
         // photo taken mid-render counts at once instead of after the current photo.
         scope.launch {
@@ -171,6 +180,7 @@ class RenderQueueService : Service() {
     override fun onDestroy() {
         RenderQueue.publishStatus(this, RenderQueue.Status())
         scope.cancel()
+        led.show(null)
         unregisterReceiver(stageReceiver)
         unregisterReceiver(statusRequestReceiver)
         super.onDestroy()
@@ -549,6 +559,7 @@ class RenderQueueService : Service() {
         /** Skips the photo in [RawRenderService.EXTRA_PHOTO_ID], ending its render if it runs ([RenderQueue.skip]). */
         const val ACTION_SKIP = "com.hinnka.mycamera.render.action.SKIP"
         private const val STATUS_INTERVAL_MS = 1_000L
+        private const val LED_CHECK_MS = 2_000L
         private const val MAX_ATTEMPTS = 3
         private const val MAX_LOW_MEMORY_RETRIES = 5
         // Measured on a 4 GB phone: renders that started with 200-330 MB free were killed, ones that
@@ -607,7 +618,7 @@ class RenderQueueService : Service() {
                     FAILED_CHANNEL_ID,
                     context.getString(R.string.render_failed_channel),
                     NotificationManager.IMPORTANCE_DEFAULT,
-                )
+                ).apply { enableLights(true) } // only takes effect when the channel is first created
             )
             val text = context.getString(R.string.render_failed_text)
             val notification = NotificationCompat.Builder(context, FAILED_CHANNEL_ID)
@@ -618,6 +629,8 @@ class RenderQueueService : Service() {
                 .setContentIntent(openAppIntent(context))
                 .setAutoCancel(true)
                 .setCategory(NotificationCompat.CATEGORY_ERROR)
+                // shortcut: the LED only blinks evenly, so "two short blinks" is one short blink a second.
+                .addExtras(NotificationLed.forcedLight(NotificationLed.AMBER, 150, 850))
                 .build()
             manager.notify(FAILED_NOTIFICATION_ID, notification)
         }

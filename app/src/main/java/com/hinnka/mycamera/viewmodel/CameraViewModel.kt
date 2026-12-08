@@ -690,6 +690,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private const val EYE_FOCUS_RETRY_INTERVAL_MS = 1_200L
         private const val PORTRAIT_FACE_MAX_AGE_MS = 1_500L
         private const val PORTRAIT_DEFAULT_APERTURE = 2.0f
+        /** A manual exposure this long or longer keeps the hold-still light on like a multi-frame shot. */
+        private const val LED_LONG_EXPOSURE_NS = 250_000_000L
     }
 
     private data class HdrBracketFrame(
@@ -1859,11 +1861,68 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     var videoHeatCoolFromC by mutableStateOf<Int?>(null)
         private set
     private var videoHeatJob: Job? = null
+    private val recordingStorageLow = MutableStateFlow(false)
+    private val stacksInFlight = MutableStateFlow(0)
+    private val appInView = MutableStateFlow(true)
+
+    /** The activity is started (seen) or stopped, which includes the screen going off. */
+    fun setAppInView(inView: Boolean) {
+        appInView.value = inView
+    }
+
+    /** The screen's storage reading while recording: nearly full or not. */
+    fun setRecordingStorageLow(low: Boolean) {
+        recordingStorageLow.value = low
+    }
+
+    /** Every camera state the notification LED could show now; the LED picks the most urgent. */
+    private fun cameraLights(s: CameraState, storageLow: Boolean): Set<NotificationLed.Light> = buildSet {
+        val video = s.videoRecordingState
+        if (video.isRecording) {
+            if (video.isHot) add(NotificationLed.Light.OVERHEATING)
+            if (storageLow) add(NotificationLed.Light.STORAGE_LOW)
+            if (s.slowMotion.burstPhase == com.hinnka.mycamera.slowmotion.BurstPhase.CAPTURING) {
+                add(NotificationLed.Light.SLOW_MOTION_BURST)
+            } else if (s.slowMotion.active) {
+                add(NotificationLed.Light.SLOW_MOTION_ARMED)
+            }
+            add(if (video.isPaused) NotificationLed.Light.RECORDING_PAUSED else NotificationLed.Light.RECORDING)
+        }
+        if (s.countdownValue > 0) {
+            add(if (s.countdownValue > 2) NotificationLed.Light.TIMER else NotificationLed.Light.TIMER_LAST_SECONDS)
+        } else if (s.isCapturing && s.photoCaptureProgress?.lastFrameArrived != true &&
+            (s.activeMultiFrameCount > 1 || (!s.isShutterSpeedAuto && s.shutterSpeed >= LED_LONG_EXPOSURE_NS))
+        ) {
+            // From the press until the last frame is in: "hold still until the light goes out".
+            add(NotificationLed.Light.HOLD_STILL)
+        }
+    }
     private var videoHeatClosedSurface: SurfaceTexture? = null
 
     init {
         viewModelScope.launch {
             userPreferencesRepository.flow { it.saveLocation }.collect { applyLocationTracking(it) }
+        }
+        viewModelScope.launch {
+            val led = NotificationLed(getApplication(), NotificationLed.CAMERA_ID)
+            try {
+                combine(state, recordingStorageLow, stacksInFlight, appInView) { s, storageLow, stacks, inView ->
+                    // Photo stacks still merging: the processing light, once the app is out of sight.
+                    val processing = if (stacks > 0 && !inView) setOf(NotificationLed.Light.PROCESSING) else emptySet()
+                    (cameraLights(s, storageLow) + processing) to (s.countdownValue == 1)
+                }
+                    .distinctUntilChanged()
+                    .collectLatest { (lights, lastTimerSecond) ->
+                        led.show(lights)
+                        // Like the self-timer lamp: dark for the last half second before the shot.
+                        if (lastTimerSecond) {
+                            delay(500)
+                            led.show(lights - NotificationLed.Light.TIMER_LAST_SECONDS)
+                        }
+                    }
+            } finally {
+                led.show(null)
+            }
         }
         // Pro shots render in :render; here the RAW renderer only meters and profiles before the DNG, yet keeps
         // its full-size textures (the GPU held 756 MB after 3 Pro bursts), so a bracket merge after Pro got the app
@@ -4140,11 +4199,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun processCapturedPhoto(photo: CapturedPhoto, settings: CaptureSettingsSnapshot) {
         val backStack = photo.frames.size > 1 && photo.state.getCurrentCameraInfo()?.lensType != LensType.FRONT
+        val stack = photo.frames.size > 1
         if (backStack) backStacksInFlight.update { it + 1 }
+        if (stack) stacksInFlight.update { it + 1 }
         try {
             processCapturedFrames(photo, settings)
         } finally {
             if (backStack) backStacksInFlight.update { it - 1 }
+            if (stack) stacksInFlight.update { it - 1 }
         }
     }
 

@@ -476,6 +476,7 @@ open class MainActivity : AppCompatActivity() {
         super.onStart()
         // Visible here, so the queue may start its foreground service.
         RenderQueue.start(this)
+        cameraViewModel.setAppInView(true)
     }
 
     override fun onResume() {
@@ -487,6 +488,7 @@ open class MainActivity : AppCompatActivity() {
         super.onStop()
         // Only a launch while locked shows over the lock screen; a camera left open does not come back over it.
         setShowWhenLocked(false)
+        cameraViewModel.setAppInView(false)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
