@@ -1958,6 +1958,13 @@
     <string name="quick_rendering">Rendering</string>
     <string name="quick_hdr_plus_frames">HDR+ frames</string>
     <string name="quick_hdr_ratio">HDR ratio</string>
+    <string name="quick_denoise_frames">Denoise frames</string>
+    <string name="quick_explain_denoise_frames">How many frames are merged to lower noise. More frames give a cleaner photo but take longer to process. They do not change the HDR look.</string>
+    <string name="quick_explain_hdr_ratio">How strongly bright and dark areas are evened out: higher lifts shadows and holds back highlights more. Off keeps the scene\'s own contrast, and the frames only lower noise.</string>
+    <string name="quick_explain_photo_hdr_ratio">How strongly bright and dark areas are evened out. Above Off, a darker and a brighter frame join the shot, at most this exposure ratio from the normal one, so skies and shadows keep detail. Off takes no extra frames.</string>
+    <string name="quick_night_hold">Hold time</string>
+    <string name="quick_night_hold_auto">Auto</string>
+    <string name="quick_explain_night_hold">How long to hold the phone still for one photo. Auto takes as many frames as the light needs. A set time takes as many frames as fit in it, up to 20.</string>
     <string name="quick_bitrate">Bitrate</string>
     <string name="quick_tab_shooting">Shooting</string>
     <string name="quick_tab_output">Output</string>

@@ -2260,8 +2260,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     cameraController.setHdrPlusMergeMode(it.hdrPlusMergeMode)
                 }
                 cameraController.setRawTuningFrameCounts(it.rawTuningConfiguration)
-                if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
-                    cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
+                if (currentCameraState.photoHdrRatio != it.photoHdrRatio) {
+                    cameraController.setPhotoHdrRatio(it.photoHdrRatio)
                 }
                 if (
                     currentCameraState.hdrPlusBracketExposureEnabled !=
@@ -2320,6 +2320,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setFrontAccurateColour(it.frontAccurateColour)
                 cameraController.setNightFast(it.nightFast)
                 cameraController.setNightFrameCount(it.nightFrameCount)
+                cameraController.setNightHoldMs(it.nightHoldMs)
                 cameraController.keepRawCompanionJpeg = it.saveCameraJpeg
                 cameraController.setVideoCodec(it.videoCodec)
                 multipleExposureState = multipleExposureState.copy(enabled = it.useMultipleExposure)
@@ -2536,7 +2537,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setRawTuningFrameCounts(prefs.rawTuningConfiguration)
-                cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
+                cameraController.setPhotoHdrRatio(prefs.photoHdrRatio)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
                 )
@@ -3010,6 +3011,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.setFrontAccurateColour(prefs.frontAccurateColour)
         cameraController.setNightFast(prefs.nightFast)
         cameraController.setNightFrameCount(prefs.nightFrameCount)
+        cameraController.setNightHoldMs(prefs.nightHoldMs)
         cameraController.setUseP010(prefs.useP010)
         cameraController.setZeroShutterLag(prefs.zeroShutterLag)
         cameraController.setUseP3ColorSpace(prefs.useP3ColorSpace)
@@ -3886,7 +3888,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     /** 0 = Auto: the count is chosen with the shutter time at the press. */
     fun setNightFrameCount(frames: Int) {
         cameraController.setNightFrameCount(frames)
-        userPreferencesRepository.updateAsync { nightFrameCount = state.value.nightFrameCount }
+        // A frame count set by hand replaces a hold time.
+        cameraController.setNightHoldMs(0)
+        userPreferencesRepository.updateAsync { nightFrameCount = state.value.nightFrameCount; nightHoldMs = 0 }
+    }
+
+    /** Night hold time in ms, which sets the frame count at the press; 0 = Auto. */
+    fun setNightHoldMs(holdMs: Int) {
+        cameraController.setNightHoldMs(holdMs)
+        cameraController.setNightFrameCount(0)
+        userPreferencesRepository.updateAsync { nightHoldMs = state.value.nightHoldMs; nightFrameCount = 0 }
+    }
+
+    fun setPhotoHdrRatio(ratio: Float) {
+        cameraController.setPhotoHdrRatio(ratio)
+        userPreferencesRepository.updateAsync { photoHdrRatio = state.value.photoHdrRatio }
     }
 
     /** Depth blur needs the depth model; without it the choice is explained and offered for download. */

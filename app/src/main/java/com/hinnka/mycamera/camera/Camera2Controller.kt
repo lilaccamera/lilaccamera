@@ -34,6 +34,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.hinnka.mycamera.data.RawTuningConfiguration
 import com.hinnka.mycamera.data.RawTuningOverride
 import com.hinnka.mycamera.raw.RawEnginePreviewSource
+import com.hinnka.mycamera.raw.RawSceneExposureMath
 import com.hinnka.mycamera.raw.RawCameraCalibration
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
@@ -99,6 +100,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -10554,6 +10556,10 @@ class Camera2Controller(private val context: Context) {
         _state.update { s -> s.copy(nightFrameCount = if (frames > 0) MultiFrameConfig.normalizeDenoiseFrameCount(frames) else 0) }
     }
 
+    fun setNightHoldMs(holdMs: Int) {
+        _state.update { s -> s.copy(nightHoldMs = holdMs.coerceIn(0, NightCapturePlanner.MAX_HOLD_MS)) }
+    }
+
     // The front camera's still JPEG and capture size are part of the session, so a change to either reopens it.
     private fun updateFrontSession(reason: String, change: (CameraState) -> CameraState) {
         val session = { s: CameraState -> s.frontStillJpeg to s.activeFrontPhotoResolutionCapMp }
@@ -11652,8 +11658,10 @@ class Camera2Controller(private val context: Context) {
         ) }
     }
 
-    fun setUseJpgMaxHdrComposition(enabled: Boolean) {
-        _state.update { s -> s.copy(useJpgMaxHdrComposition = enabled) }
+    /** Photo mode HDR ratio: above 1 the shot is bracketed, its frames at most log2(ratio) EV from normal. */
+    fun setPhotoHdrRatio(ratio: Float) {
+        val r = RawSceneExposureMath.normalizeConfiguredMaxHdrRatio(ratio)
+        _state.update { s -> s.copy(photoHdrRatio = r, useJpgMaxHdrComposition = r > RawSceneExposureMath.MIN_CONFIGURED_MAX_HDR_RATIO) }
     }
 
     fun setHdrPlusBracketExposureEnabled(enabled: Boolean) {
@@ -12082,6 +12090,7 @@ class Camera2Controller(private val context: Context) {
             isoRange = state.getIsoRange(),
             exposureRangeNs = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
             fast = state.nightFast,
+            holdMs = state.nightHoldMs,
         )
         PLog.i(
             TAG,
@@ -12224,7 +12233,11 @@ class Camera2Controller(private val context: Context) {
 
     private fun buildHdrBracketEvOffsets(zeroEvFrameCount: Int): List<Float> {
         val zeroCount = zeroEvFrameCount.coerceAtLeast(1)
-        val (shortEv, longEv) = HdrBracketConfig.adaptiveEvs(_state.value.histogram)
+        val (adaptiveShort, adaptiveLong) = HdrBracketConfig.adaptiveEvs(_state.value.histogram)
+        // The HDR ratio caps how far the dark and bright frames go; the histogram still picks within it.
+        val maxEv = log2(_state.value.photoHdrRatio)
+        val shortEv = adaptiveShort.coerceAtLeast(-maxEv)
+        val longEv = adaptiveLong.coerceAtMost(maxEv)
         return buildList {
             add(0f)
             add(longEv)

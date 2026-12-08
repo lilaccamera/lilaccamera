@@ -26,6 +26,9 @@ object NightCapturePlanner {
     const val AUTO_FRAMES = 12
     // shortcut: Auto stays within the 12 frames tested at 12 MP on lilac; raise after a memory test at 16-20.
     private const val AUTO_MIN_FRAMES = 6
+    /** Hold time set by hand: 0.5 to 5 s (20 frames at 1/4 s); its frame count stays within the 20 Photo mode merges. */
+    const val MIN_HOLD_MS = 500
+    const val MAX_HOLD_MS = 5000
 
     private const val NS_PER_S = 1_000_000_000.0
     private const val MIN_SHUTTER_NS = 1_000_000_000L / 30
@@ -43,6 +46,7 @@ object NightCapturePlanner {
      * @param angularSpeedRadS root-mean-square rotation speed just before the shot.
      * @param focalLengthPx focal length in pixels of the captured frame.
      * @param frames the frame count set by hand, or 0 for Auto: enough frames to make up the light.
+     * @param holdMs how long the burst may take, set by hand (overrides [frames]), or 0.
      * @param fast 1/30 s frames whatever the steadiness, for shaky hands or moving subjects.
      */
     fun plan(
@@ -54,6 +58,7 @@ object NightCapturePlanner {
         isoRange: Range<Int>,
         exposureRangeNs: Range<Long>?,
         fast: Boolean = false,
+        holdMs: Int = 0,
     ): NightCapturePlan {
         // As bright as auto exposure.
         val target = aeIso.toDouble() * aeExposureNs
@@ -69,7 +74,11 @@ object NightCapturePlanner {
         // so up to sqrt(N) the result is no noisier than one frame at the higher ISO (3.5x at 12 frames).
         // Auto takes just enough frames for the brightening the scene needs.
         val neededGain = (target / (iso.toDouble() * shutter)).toFloat()
-        val count = if (frames > 0) frames else autoFrames(neededGain)
+        val count = when {
+            holdMs > 0 -> (holdMs * 1_000_000L / shutter).toInt().coerceIn(MultiFrameConfig.MIN_DENOISE_FRAME_COUNT, MultiFrameConfig.MAX_FRAME_COUNT)
+            frames > 0 -> frames
+            else -> autoFrames(neededGain)
+        }
         val maxGain = sqrt(count.toFloat()).coerceIn(1f, MAX_BRIGHTEN_GAIN)
         val gain = neededGain.coerceIn(1f, maxGain)
         return NightCapturePlan(count, iso, shutter, gain)
