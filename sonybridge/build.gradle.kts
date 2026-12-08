@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.lilaccamera.sonybridge"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {
@@ -40,7 +40,8 @@ android {
         release {
             // The Sony-named classes are bound by name from the ROM's native library: no shrinking or renaming.
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            // Without RELEASE_* properties the APK comes out unsigned, for signing by hand with apksigner.
+            signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile != null }
         }
     }
 
