@@ -10,21 +10,21 @@ A bright window and a dark room can be seven stops apart: one is 128 times brigh
 
 A window that is white in a frame stays white, however many frames you merge: merging lowers noise, but it cannot bring back what was never recorded. So Lilac changes the exposure before it shoots, in two different ways:
 
-- **Photo mode: [exposure bracketing](#exposure-bracketing).** Next to the normal frames it takes one darker and one brighter frame, and fuses the three.
+- **Photo mode: [exposure bracketing](#exposure-bracketing).** With the HDR ratio above Off, it takes one darker and one brighter frame next to the normal frames, and fuses them.
 - **Pro: [the darker burst](#the-darker-burst).** Every frame of the RAW burst is shot darker, and the merge averages the noise away.
 
 Which one to use, and why they differ: [Bracketing or a darker burst](#bracketing-or-a-darker-burst).
 
 ## Exposure bracketing { #exposure-bracketing }
 
-**Bracketing** is a Photo mode setting: the multi-frame stack gets two extra shots at other exposures, so bright skies and dark shadows both keep detail. It is on by default for new installs.
+Photo mode brackets whenever its **HDR ratio** is above Off: the shot gets two extra frames at other exposures, so bright skies and dark shadows both keep detail. The ratio starts at 8× on new installs.
 
-Switch it with **Bracketing** in quick settings (Shooting tab, next to Multi-frame), or in Settings › Photo. When it cannot be used, the row says why (see [When it is off](#when-it-is-off)).
+Set it with **HDR ratio** in quick settings (Shooting tab, under Denoise frames); Off takes no extra frames. The **Bracketing** switch in Settings › Photo sets the same thing to 8× or Off. When bracketing cannot be used, the row says why (see [When it is off](#when-it-is-off)).
 
 ### What one press does
 
 1. Lilac looks at the viewfinder and picks how far to go: the more of it is white, the darker the dark frame; the more of it is black, the brighter the bright frame.
-2. It shoots the normal frames (the Multi-frame count, 5 by default), one darker frame and one brighter frame. With 5 frames that is 7 shots.
+2. It shoots the normal frames (the Denoise frames count, 5 by default), one darker frame and one brighter frame. With 5 frames that is 7 shots. With Denoise frames off it takes one normal frame, so 3 shots.
 3. The normal frames are stacked, as in any Photo shot, which lowers their noise.
 4. The stack, the dark frame and the bright frame are fused: for each part of the picture, the fusion takes the frame where it is best exposed. Windows come from the dark frame, shadows from the bright one, the rest from the stack.
 
@@ -35,13 +35,15 @@ Switch it with **Bracketing** in quick settings (Shooting tab, next to Multi-fra
 | 2 to 5 % | 2 stops | 15 to 30 % | 2.5 stops |
 | 5 % or more | 2.5 stops | 30 % or more | 3 stops |
 
+The HDR ratio caps both: neither frame goes more than log2 of the ratio in stops from the normal one. So 2× allows 1 stop, 4× 2 stops and 8× 3 stops; below 2× the frames move less than a stop.
+
 The bright frame is not allowed a long shutter, so it is not blurred by shake: its shutter stays at 1/100 s or shorter, and ISO makes up the rest. Hold the phone very steady and it may go longer.
 
 ### When it is off
 
 - **Back camera only.** The front camera has no manual exposure, so its extra frames would come out the same as the others.
-- **Needs Multi-frame.** With Multi-frame off there is no stack to add to.
-- **12 MP or 8 MP, not full size.** A bracketed stack at 19 MP runs a 4 GB phone out of memory, so at full size the row reads "12 MP or less" and the switch does nothing. Photo mode starts at 12 MP.
+- **HDR ratio Off.** Off takes no extra frames. Denoise frames off does not stop it: the normal frame is then fused with the dark and bright frames alone.
+- **12 MP or 8 MP, not full size.** A bracketed stack at 19 MP runs a 4 GB phone out of memory, so at full size the HDR ratio row reads "12 MP or less" and no bracket is taken. Photo mode starts at 12 MP.
 - **Photo mode only.** Night plans its own frames, and Pro uses [the darker burst](#the-darker-burst).
 
 If you go back from the gallery to the camera while a stack is still being fused, Lilac asks first ("Photo still processing"): opening the camera now may run the phone out of memory. The photo is safe either way. Stay in the gallery, go to the home screen, or open the camera anyway.
@@ -89,16 +91,17 @@ It happens by itself when:
 
 ## The HDR ratio slider
 
-**HDR ratio** in Pro's quick settings, just under HDR+ frames: 1× to 20×, default 8×. Double-tap it to go back to 8×.
+**HDR ratio** in Pro's quick settings, just under Denoise frames: Off, then 1.5× to 20×, default 8×. Double-tap it to go back to 8×. Photo mode has its own HDR ratio, which sets how far its [bracket frames](#exposure-bracketing) go.
 
-It is a **limit**, not a strength. Lilac's tone mapping uses Google's learned auto-exposure to decide how many times brighter the shadows may be made than the highlights. The slider caps that ratio.
+In Pro it sets how strong the HDR look is:
 
-- The scene often wants less than the cap. Then raising it changes nothing.
-- Lowering it gives a gentler lift: darker shadows, a more ordinary-looking photo. 4× or 2.5× look like a regular photo.
-- When the cap bites, the difference is shared: shadows are lifted less and highlights brought down less.
-- A big face in the frame lowers the cap, to no less than 6×.
+- **Off:** the burst only lowers noise. The photo keeps the viewfinder's tones and contrast.
+- **Above Off:** the photo keeps more of the merge's own tone mapping, with lifted shadows and held-back highlights, instead of the viewfinder's tones. Local contrast grows up to 8×, so the lift does not look flat, and from 2× to 20× the shadows are also lifted, as grey so their colour noise does not grow.
+- 8× gives a light HDR look and 20× a strong one.
 
-The value in force is saved with each photo, so it applies to new shots. The same setting is **HDR Ratio limit** in Settings.
+It is also a **limit** on Lilac's tone mapping, which uses Google's learned auto-exposure to decide how many times brighter the shadows may be made than the highlights. The scene often wants less than the limit. When the limit bites, shadows are lifted less and highlights brought down less. A big face in the frame lowers the limit, to no less than 6×.
+
+The value set when you press the shutter is saved with each photo, so it applies to new shots. The same setting is **HDR Ratio limit** in Settings.
 
 ## What the photo used
 

@@ -10,13 +10,13 @@ Photo mode is for everyday shots. It can merge several frames into one photo to 
 
 Photo mode merges a quick burst of frames into one photo with much less noise, which Lilac calls **stacking**. It stacks the camera's processed YUV frames, so it works on every ROM and with moving people, but it starts from Sony's processing. How it works, and how it differs from Pro's RAW stacking: [How a picture is made](how-pictures-are-made.md#how-stacking-works).
 
-It is on by default, at 5 frames. Change it with **Multi-frame** in quick settings: Off, or 3 to 20 frames. Picking a count turns it on. **5 to 10 frames** give most of the gain; why more frames help less and less: [How many frames](how-pictures-are-made.md#how-many-frames). A stacked photo shows **Stacked · N frames** in the gallery.
+It is on by default, at 5 frames. Change it with **Denoise frames** in quick settings: Off, or 3 to 20 frames. Picking a count turns it on. **5 to 10 frames** give most of the gain; why more frames help less and less: [How many frames](how-pictures-are-made.md#how-many-frames). A stacked photo shows **Stacked · N frames** in the gallery.
 
 **Camera JPEG** in quick settings keeps an extra version of each stacked or Pro shot to compare against. For a Photo stack it is the reference frame before stacking; for Pro it is Sony's own JPEG of the first frame. In the gallery it shows as **Built-in camera**.
 
-### Bracketing: a brighter and a darker frame
+### HDR ratio: a brighter and a darker frame
 
-**Bracketing** (quick settings, on by default on the back camera) adds one darker and one brighter frame to the stack, so a bright sky or window keeps its detail and the shadows are not lost. It needs Multi-frame and 12 MP or less. How it works, and how it differs from Pro's darker burst: [Exposure bracketing](hdr.md#exposure-bracketing).
+**HDR ratio** (quick settings, 8× by default on the back camera) adds one darker and one brighter frame to the stack, so a bright sky or window keeps its detail and the shadows are not lost. The ratio caps how far those frames go, and Off takes none. It needs 12 MP or less. Portrait uses Photo's Denoise frames and HDR ratio. How it works, and how it differs from Pro's darker burst: [Exposure bracketing](hdr.md#exposure-bracketing).
 
 ### Getting the best results
 
@@ -36,7 +36,7 @@ The back sensor has 19 MP (5056 × 3792). 12 MP (4000 × 3000) is the default, b
 - **Faster viewfinder and focus.** A full-size stream puts the sensor in its slowest mode, 10 frames a second. At 12 MP the viewfinder runs about twice as fast, and focus is about 1.7 times faster, because focusing is counted in frames.
 - **Less memory.** A 19 MP frame takes 29 MB, a 12 MP frame 12 MB, so a stack needs less than half the memory; see [memory on a 4 GB phone](how-pictures-are-made.md#memory-on-a-4-gb-phone).
 - **Shorter bursts,** so less shake.
-- **Bracketing fits.** A bracketed stack at full size runs out of memory, so Bracketing needs 12 MP or less.
+- **Bracketing fits.** A bracketed stack at full size runs out of memory, so the HDR ratio's extra frames need 12 MP or less.
 - The extra pixels carry little real detail: the lens and Sony's noise reduction limit what reaches them.
 
 ### Front camera: 2 MP is the default, keep it
@@ -71,7 +71,7 @@ With Fast, saved photos still get a correction that removes the cast from the sh
 
 Night is for dim scenes. It always stacks, and brightens the result.
 
-- **Frames:** Auto picks 6 to 12 frames from how much light is missing and how steady you are. Set 4 to 20 by hand with **Frames** among the manual values.
+- **Frames:** Auto picks 6 to 12 frames from how much light is missing and how steady you are. Set 4 to 20 by hand with **Frames** among the manual values, or set **Hold time** in quick settings: Auto, or 0.5 to 5 s, and Night takes as many frames as fit in that time, up to 20.
 - **Before the shot** the bottom of the picture shows a plan such as "12 frames · hold 1.5 s".
 - **On press** it shows "Hold still" while it measures shake for half a second, then the plan it chose, such as "12 × 1/15 s · hold still".
 - **Brightening:** up to 3.5 times, never more than the square root of the frame count, so more frames allow more brightening without more noise.
