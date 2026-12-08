@@ -110,7 +110,7 @@ Open a Pro photo, then its info. The **HDR · ratio 6.8×** row expands to:
 - **Ratio used:** what the tone mapping applied.
 - **Scene wanted:** what the scene asked for before the limit.
 - **Ratio limit:** your HDR ratio when the photo was taken.
-- **Viewfinder match:** how far the brightness was pulled toward the viewfinder picture. Merged bursts keep their own brightness, so this is near 0.
+- **Viewfinder match:** only on Pro photos from older versions of Lilac: how far their brightness was pulled toward the viewfinder picture. New photos do not show it; merged bursts now take the viewfinder's large-scale brightness, with the HDR ratio setting how much of their own tone mapping they keep.
 
 If "Scene wanted" is above "Ratio limit", the slider made a difference.
 
