@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.raw
 
+import kotlin.math.pow
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.graphics.Matrix
@@ -16,11 +17,15 @@ object ViewfinderToneGuide {
     private const val GRID_X = 24
 
     /**
-     * The HDR ratio as the guide's strength: up to 4 the render takes the viewfinder's brightness fully, above it
-     * keeps more of its own shadow lift and highlight compression (8: half way, 20: a fifth of the guide).
+     * The HDR ratio as the guide's strength: at 1 (HDR off) the render takes the viewfinder's brightness fully, above
+     * it keeps more of its own shadow lift and highlight compression (8: half way, 20: a fifth of the guide), smoothly
+     * in between. cpp/viewfinder_tone_guide_jni.cpp inverts this.
      */
-    fun strengthForHdrRatio(ratio: Float?): Float =
-        if (ratio == null || !ratio.isFinite()) 1f else (4f / ratio).coerceIn(0.2f, 1f)
+    fun strengthForHdrRatio(ratio: Float?): Float {
+        if (ratio == null || !ratio.isFinite()) return 1f
+        val r = ratio.coerceIn(1f, 20f)
+        return if (r <= 8f) r.pow(-1f / 3f) else 4f / r
+    }
 
     /**
      * Applies the guide to [render] in place, moving it [strength] (0 to 1, in log brightness) of the way to the

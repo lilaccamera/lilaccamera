@@ -28,7 +28,8 @@ constexpr int kBaseRadius = 6;
 constexpr float kBaseEdge = .04f;
 constexpr float kDetailAmount = .8f;
 // Clarity: structure between kBaseRadius and kBroadRadius quarter-resolution pixels (the curtain folds, the wall's
-// shading) is boosted by kClarity in log brightness, so a render with lifted shadows keeps its depth.
+// shading) is boosted by up to kClarity in log brightness, so a render with lifted shadows keeps its depth. It
+// grows with the HDR ratio: none at 1 (HDR off), full from 8.
 constexpr int kBroadRadius = 32;
 constexpr float kClarity = .5f;
 constexpr float kMaxSaturation = 2.f;
@@ -275,11 +276,13 @@ void WriteCodes(Pixel* p, bool linear, const float* c) {
 
 /**
  * Matches the shadows' colour balance to [vf] band by band, boosts texture against an edge-aware
- * quarter-resolution base, raises saturation toward the viewfinder's and lifts shadows by [lift].
+ * quarter-resolution base (plus [clarity] of broad structure), raises saturation toward the viewfinder's and lifts
+ * shadows by [lift].
  * Returns the saturation factor used.
  */
 template <typename Pixel>
-float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, const ViewfinderColour& vf, float lift) {
+float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, const ViewfinderColour& vf, float lift,
+             float clarity) {
   const int w = static_cast<int>(info.width);
   const int h = static_cast<int>(info.height);
   const int qw = std::max(w / 4, 1), qh = std::max(h / 4, 1);
@@ -341,7 +344,7 @@ float Finish(uint8_t* pixels, const AndroidBitmapInfo& info, bool linear, const 
   const auto broad = guided(kBroadRadius);
   // One upsampled field: detail boost and clarity both act on log luma, so their offsets add.
   std::vector<float> base(q.size());
-  for (size_t i = 0; i < q.size(); ++i) base[i] = fine[i] - kClarity / kDetailAmount * (fine[i] - broad[i]);
+  for (size_t i = 0; i < q.size(); ++i) base[i] = fine[i] - clarity / kDetailAmount * (fine[i] - broad[i]);
 
   const float measured = render_sat.Mean();
   const float saturation = measured > 0.f && vf.saturation > 0.f
@@ -587,13 +590,16 @@ Java_com_hinnka_mycamera_raw_ViewfinderToneGuide_guideNative(
     jobject chosen = env->GetObjectArrayElement(candidates, static_cast<jsize>(result[1]));
     const auto vf_colour = ReadViewfinderColour(env, chosen);
     env->DeleteLocalRef(chosen);
-    // The strength is 4 / HDR ratio (ViewfinderToneGuide.strengthForHdrRatio): ratios above 2 lift shadows.
-    const float ratio = 4.f / std::max(strength, .01f);
+    // Back to the HDR ratio (inverse of ViewfinderToneGuide.strengthForHdrRatio: ratio^(-1/3) up to 8, 4 / ratio
+    // above): ratios above 2 lift shadows.
+    const float s = std::clamp(strength, .2f, 1.f);
+    const float ratio = s >= .5f ? 1.f / (s * s * s) : 4.f / s;
     const float lift = kMaxLift * std::clamp((ratio - 2.f) / 18.f, 0.f, 1.f);
+    const float clarity = kClarity * std::clamp((ratio - 1.f) / 7.f, 0.f, 1.f);
     result[7] = lift;
     result[6] = info.format == ANDROID_BITMAP_FORMAT_RGBA_F16
-        ? Finish<__fp16>(pixels, info, linear, vf_colour, lift)
-        : Finish<uint8_t>(pixels, info, linear, vf_colour, lift);
+        ? Finish<__fp16>(pixels, info, linear, vf_colour, lift, clarity)
+        : Finish<uint8_t>(pixels, info, linear, vf_colour, lift, clarity);
     result[0] = 1;
     result[3] = lo;
     result[4] = hi;

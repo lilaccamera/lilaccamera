@@ -1544,7 +1544,9 @@ private fun HdrRatioSlider(limit: Float, onLimitChange: (Float) -> Unit) {
     }
     val shown = dragged ?: limit
     QuickSlider(
-        text = String.format(Locale.getDefault(), "%.1f×", shown),
+        // 1× leaves no room for highlights: tones follow the viewfinder and the burst only lowers noise.
+        text = if (shown <= min) stringResource(R.string.quick_frames_off)
+            else String.format(Locale.getDefault(), "%.1f×", shown),
         fraction = (shown - min) / (max - min),
         onFraction = { f ->
             val value = ((min + f * (max - min)) * 2f).roundToInt() / 2f
