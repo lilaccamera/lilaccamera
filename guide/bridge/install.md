@@ -79,6 +79,23 @@ From the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/la
 
 4. In Lilac, switch to Video and swipe down on the picture: a **Slow-mo** switch appears. See [slow motion](../user/video.md#slow-motion). The new frame rates and stabilisers appear in the everyday row.
 
+## With a recovery zip
+
+**What it does:** installs the bridge and lets it use Sony's slow-motion service. ROM builds from 20261206 give that permission to Sony's Camera only, so on those you need the zip; `bridge.sh install` alone is not enough.
+
+**What it changes**, all in `/system`:
+
+- **Adds** the bridge: `priv-app/LilacSonyBridge`.
+- **Replaces** the ROM's `app/ImageProcessorPermission` with Lilac's copy, which gives the permission to Sony's Camera **and** the bridge. Sony's Camera keeps working.
+- **Saves** the ROM's copy in `etc/lilac-backup`, for removal.
+- **Adds** `addon.d/70-lilac-sonybridge.sh`, so ROM updates keep all this.
+
+Lilac itself stays an ordinary app.
+
+**Install:** download `LilacSonyBridge-install.zip` and `LilacSonyBridge-uninstall.zip` from the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/latest). In LineageOS recovery, flash the install zip (Apply update). At **Signature verification failed**, choose **Install anyway**. Reboot, then run the checks in step 3 of [Install](#install).
+
+**Remove:** flash `LilacSonyBridge-uninstall.zip` the same way and reboot. It puts the ROM's own package back and deletes everything above.
+
 ## Without adb: a root file browser
 
 If you have root on the phone but not rooted adb, you can do by hand what `bridge.sh install` does. This has not been tried on the phone.

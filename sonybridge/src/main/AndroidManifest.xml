@@ -1,11 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Sony's photo service (cacao) checks this permission when a client connects; nothing on the ROM declares it.
-         Signature level, so only this app (and anything signed with its key) can hold it. -->
-    <permission
-        android:name="com.sonymobile.permission.IMAGE_PROCESSOR"
-        android:protectionLevel="signature" />
+    <!-- Sony's photo service (cacao) checks this permission when a client connects. The package
+         com.sonymobile.imageprocessor.permission declares it; the recovery zip puts in one signed with this app's key. -->
     <uses-permission android:name="com.sonymobile.permission.IMAGE_PROCESSOR" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 

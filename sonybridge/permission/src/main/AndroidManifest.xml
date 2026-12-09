@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Sony's photo service (cacao) checks this permission. Signature level for packages signed with this package's
+         key (the Lilac Sony Bridge), and known signer for the ROM's platform key, which signs Sony's Camera. -->
+    <permission
+        android:name="com.sonymobile.permission.IMAGE_PROCESSOR"
+        android:knownCerts="c287e416ee078bd5c68d148a767901d95afe4de7fd7d4b10a5f567a2f8ac850f"
+        android:protectionLevel="signature|knownSigner" />
+
+    <application
+        android:allowBackup="false"
+        android:hasCode="false"
+        android:label="Image processor" />
+</manifest>

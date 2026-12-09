@@ -15,12 +15,12 @@ ordinary app, and they decide the design:
 2. The photo service accepts only callers in the SELinux domains `priv_app`, `platform_app`, `system_app`,
    `system_server` and a few media domains. Calls from an ordinary app are denied, and so is the service's call
    back into an ordinary app. **The video encoder surface therefore has to live in the privileged process.**
-3. The service checks the permission `com.sonymobile.permission.IMAGE_PROCESSOR`. Up to build 20261116 nothing on the
-   ROM declares it, so the bridge declares it itself at `signature` level. From 20261206 the ROM's own
-   `com.sonymobile.imageprocessor.permission` (`/system/app/ImageProcessorPermission`) declares it at `signature`
-   level under the ROM's platform key; the first declaration wins, so the bridge is no longer granted it and the
-   service refuses it. The bridge needs the ROM to declare the permission `signature|privileged` and to list the
-   bridge in a privapp-permissions file.
+3. The service checks the permission `com.sonymobile.permission.IMAGE_PROCESSOR`. From build 20261206 the ROM's
+   `com.sonymobile.imageprocessor.permission` (`/system/app/ImageProcessorPermission`, platform key) declares it at
+   plain `signature` level, so only Sony's Camera holds it. The bridge only asks for it: the recovery zip (below)
+   puts in its place a package of the same name, `:sonypermission` (`permission/`), signed with the bridge's key, that declares it
+   `signature|knownSigner` with the ROM's platform certificate as known signer. The bridge gets it by signature,
+   Sony's Camera as a known signer; no privileged flag, so no privapp allowlist entry.
 
 ## How Lilac and the bridge work together
 
@@ -124,6 +124,24 @@ Lilac builds. Any other Lilac is refused.
 Install a Lilac build beside the others for testing with `-PdebugIdSuffix=slowmo`
 (`io.github.lilaccamera.debug.slowmo`); the debug-signed bridge serves it.
 
+## Recovery zip (LineageOS recovery)
+
+What it does, what it changes and how to remove it: user guide, `guide/bridge/install.md`. The release workflow
+attaches both zips to every published release. By hand:
+
+```bash
+./gradlew :sonybridge:assembleRelease :sonypermission:assembleRelease   # unsigned without RELEASE_* properties
+# sign both with apksigner and the release key, then:
+sonybridge/tools/make-zips.sh LilacSonyBridge.apk ImageProcessorPermission.apk   # -> sonybridge/build/zip/
+```
+
+- `make-zips.sh` refuses APKs not signed with one and the same key, and stamps the build time into the zip.
+- `zip/common.sh` mounts system at `/mnt/system` like the ROM's own installer. It writes files as root, 644 (folders
+  and the addon.d script 755), label `system_file`, dated with that stamp: Android keeps its cached copy of an app
+  whose folder is older than the cache entry, and recovery's clock may read 1970.
+- The ROM's package is backed up on the phone at the first install only; the zip carries no file of the ROM's.
+  addon.d refreshes the backup after a ROM update. Without `etc/lilac-backup`, uninstall leaves the package alone.
+
 ## Test tools (debug builds, Lilac in the foreground in video mode)
 
 - `tools/slowmo-test.sh`: one recording through the debug broadcast, then `ffprobe` checks of the file.
@@ -155,7 +173,7 @@ The experiments for a second burst (re-arm variants) were run with a temporary d
 | `enterSuperSlow` blocks for tens of seconds, then the mode is stopped | A camera device was open when the mode was changed, or the camera provider is stuck from an earlier failure. Close all camera apps; if it persists, reboot the phone (restarting `cacaoserver` does not clear the provider's state). |
 | `UnsatisfiedLinkError` / "not accessible for the namespace" | The bridge is not installed under `/system/priv-app`. |
 | `avc: denied { find } for name=cacao` | The bridge runs as an ordinary app (installed under `/system/app` or normally). |
-| `Permission failure: com.sonymobile.permission.IMAGE_PROCESSOR` | Another package declares the permission first: on ROM builds from 20261206, `com.sonymobile.imageprocessor.permission` (check with `adb shell dumpsys package permissions`, `sourcePackage=`); the Sony route stays off until the ROM makes it `signature|privileged` and allowlists the bridge. Otherwise the bridge's manifest lost the permission lines. |
+| `Permission failure: com.sonymobile.permission.IMAGE_PROCESSOR` | The package that declares the permission is not signed with the bridge's key: the ROM's own `com.sonymobile.imageprocessor.permission` is in place (the recovery zip is not installed, or a ROM update ran without its addon.d script), or nothing declares it (ROMs up to 20261116; install the zip). Check with `adb shell dumpsys package permission com.sonymobile.permission.IMAGE_PROCESSOR`. |
 | Bind refused, "not allowed to use the Sony bridge" | Lilac's package is not `io.github.lilaccamera[.*]`, or its certificate is not pinned (a release bridge refuses debug-signed Lilac builds). |
 | Other apps do not list Lilac | `bridge.sh check` shows the forwarder off: Lilac is missing, not signed with a pinned certificate, or a system app (then it is listed itself). |
 | Everything returns 0 but no frames | The video recording was not started before the trigger, or the mode was stopped by a timeout. |

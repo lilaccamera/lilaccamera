@@ -23,5 +23,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PhotonCamera"
-include(":app", ":sonybridge")
+include(":app", ":sonybridge", ":sonypermission")
+// The bridge's permission package lives with the bridge, apart from the app.
+project(":sonypermission").projectDir = file("sonybridge/permission")
  
