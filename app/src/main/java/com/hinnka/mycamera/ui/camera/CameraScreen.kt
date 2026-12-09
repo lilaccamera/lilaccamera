@@ -1719,6 +1719,7 @@ fun CameraScreen(
                     val currentCameraId = state.currentCameraId
                     val subjectOverlay by viewModel.subjectOverlay.collectAsState()
                     val smileScore by viewModel.smileScore.collectAsState()
+                    val smileShots by viewModel.smileShotCount.collectAsState()
                     val faceCheckReason by viewModel.faceCheckReason.collectAsState()
                     val calibrationOffset by viewModel.getCameraOrientationOffset(currentCameraId)
                         .collectAsState(initial = 0)
@@ -1770,6 +1771,7 @@ fun CameraScreen(
                                 subjectOverlay = subjectOverlay,
                                 smileScore = smileScore?.score,
                                 smileThreshold = viewModel.smileThreshold,
+                                smileShots = smileShots,
                                 previewMeteringPoint = state.previewMeteringPoint,
                                 previewMeteringMode = state.previewMeteringMode,
                                 previewMeteringUsesEye = state.previewMeteringUsesEye,
@@ -2317,6 +2319,8 @@ fun CameraScreen(
             val topEdgeHistogram = state.histogram.takeIf { isPhotoStyleMode && showHistogram }
             val recordingLine = isVideoMode && state.videoRecordingState.isRecording
             val recordingSecondsLeft = rememberRecordingSecondsLeft(recordingLine, state.videoConfig)
+            val storageLow = recordingSecondsLeft?.let { it < SPACE_LOW_SECONDS } == true
+            LaunchedEffect(storageLow) { viewModel.setRecordingStorageLow(storageLow) }
             AnimatedVisibility(
                 visible = activePanel != ActivePanel.SETTINGS && activePanel != ActivePanel.FILTERS &&
                     !everydayRowShown && (recordingLine || topEdgeMarks.isNotEmpty() || topEdgeHistogram != null),

@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -690,6 +691,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private const val EYE_FOCUS_RETRY_INTERVAL_MS = 1_200L
         private const val PORTRAIT_FACE_MAX_AGE_MS = 1_500L
         private const val PORTRAIT_DEFAULT_APERTURE = 2.0f
+        /** A manual exposure this long or longer keeps the hold-still light on like a multi-frame shot. */
+        private const val LED_LONG_EXPOSURE_NS = 250_000_000L
+        // The shot flash: white for 400 ms, then the LED's own off phase until the meter returns (see SMILE_SHOT).
+        private const val SMILE_FLASH_MS = 700L
+        private const val SMILE_METER_STEPS = 8
+        // At most about 3 light updates a second, under Android's limit; a full ramp takes 2.4 s.
+        private const val SMILE_METER_TICK_MS = 300L
+        private const val SMILE_METER_SMOOTHING = 0.35f
+        private const val SMILE_METER_FADE = 0.9f
     }
 
     private data class HdrBracketFrame(
@@ -1859,11 +1869,99 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     var videoHeatCoolFromC by mutableStateOf<Int?>(null)
         private set
     private var videoHeatJob: Job? = null
+    private val recordingStorageLow = MutableStateFlow(false)
+    /** Counts smile shots, and when the light's flash for the last one ends. */
+    private val smileShots = MutableStateFlow(0)
+    /** Counts smile shots, for the screen's smile gauge. */
+    val smileShotCount: StateFlow<Int> get() = smileShots
+    private var smileFlashUntil = 0L
+    private val stacksInFlight = MutableStateFlow(0)
+    private val appInView = MutableStateFlow(true)
+
+    /** The activity is started (seen) or stopped, which includes the screen going off. */
+    fun setAppInView(inView: Boolean) {
+        appInView.value = inView
+    }
+
+    /** The screen's storage reading while recording: nearly full or not. */
+    fun setRecordingStorageLow(low: Boolean) {
+        recordingStorageLow.value = low
+    }
+
+    /** Every camera state the notification LED could show now; the LED picks the most urgent. */
+    private fun cameraLights(s: CameraState, storageLow: Boolean): Set<NotificationLed.Light> = buildSet {
+        val video = s.videoRecordingState
+        if (video.isRecording) {
+            if (video.isHot) add(NotificationLed.Light.OVERHEATING)
+            if (storageLow) add(NotificationLed.Light.STORAGE_LOW)
+            if (s.slowMotion.burstPhase == com.hinnka.mycamera.slowmotion.BurstPhase.CAPTURING) {
+                add(NotificationLed.Light.SLOW_MOTION_BURST)
+            } else if (s.slowMotion.active) {
+                add(NotificationLed.Light.SLOW_MOTION_ARMED)
+            }
+            add(if (video.isPaused) NotificationLed.Light.RECORDING_PAUSED else NotificationLed.Light.RECORDING)
+        }
+        if (s.countdownValue > 0) {
+            add(if (s.countdownValue > 2) NotificationLed.Light.TIMER else NotificationLed.Light.TIMER_LAST_SECONDS)
+        } else if (s.isCapturing && s.photoCaptureProgress?.lastFrameArrived != true &&
+            (s.activeMultiFrameCount > 1 || (!s.isShutterSpeedAuto && s.shutterSpeed >= LED_LONG_EXPOSURE_NS))
+        ) {
+            // From the press until the last frame is in: "hold still until the light goes out".
+            add(NotificationLed.Light.HOLD_STILL)
+        }
+    }
     private var videoHeatClosedSurface: SurfaceTexture? = null
 
     init {
         viewModelScope.launch {
             userPreferencesRepository.flow { it.saveLocation }.collect { applyLocationTracking(it) }
+        }
+        viewModelScope.launch {
+            val led = NotificationLed(getApplication(), NotificationLed.CAMERA_ID)
+            try {
+                // The smile meter, 0 to 1; null when the smile shutter is not waiting. The score jumps from frame to
+                // frame and each light update is a visible step, so it is smoothed, then moves one step per tick: a ramp.
+                val smileMeter = snapshotFlow { smileThreshold.takeIf { smileWaiting && it > 0 } }.flatMapLatest { threshold ->
+                    if (threshold == null) flowOf<Float?>(null) else flow<Float?> {
+                        var smoothed = 0f
+                        var step = 0
+                        while (true) {
+                            val score = cameraController.smileScore.value?.score
+                            // No face this moment: fade slowly instead of dropping to dark.
+                            smoothed = if (score == null) smoothed * SMILE_METER_FADE
+                            else smoothed + ((score.toFloat() / threshold).coerceIn(0f, 1f) - smoothed) * SMILE_METER_SMOOTHING
+                            step += ((smoothed * SMILE_METER_STEPS).roundToInt() - step).coerceIn(-1, 1)
+                            emit(step / SMILE_METER_STEPS.toFloat())
+                            delay(SMILE_METER_TICK_MS)
+                        }
+                    }
+                }.distinctUntilChanged()
+                combine(state, recordingStorageLow, stacksInFlight, appInView, combine(smileMeter, smileShots, ::Pair)) {
+                        s, storageLow, stacks, inView, (meter, _) ->
+                    // Photo stacks still merging: the processing light, once the app is out of sight.
+                    val processing = if (stacks > 0 && !inView) setOf(NotificationLed.Light.PROCESSING) else emptySet()
+                    val smile = if (meter != null) setOf(NotificationLed.Light.SMILE_METER) else emptySet()
+                    Triple(cameraLights(s, storageLow) + processing + smile, s.countdownValue == 1, meter ?: 0f)
+                }
+                    .distinctUntilChanged()
+                    .collectLatest { (lights, lastTimerSecond, meter) ->
+                        // Dim but visible at no smile, full at the shot; squared, as the eye sees small steps at the dark end.
+                        val brightness = 0.06f + 0.94f * meter * meter
+                        val flashLeftMs = smileFlashUntil - SystemClock.elapsedRealtime()
+                        if (flashLeftMs > 0) {
+                            led.show(lights + NotificationLed.Light.SMILE_SHOT, brightness)
+                            delay(flashLeftMs)
+                        }
+                        led.show(lights, brightness)
+                        // Like the self-timer lamp: dark for the last half second before the shot.
+                        if (lastTimerSecond) {
+                            delay(500)
+                            led.show(lights - NotificationLed.Light.TIMER_LAST_SECONDS, brightness)
+                        }
+                    }
+            } finally {
+                led.show(null)
+            }
         }
         // Pro shots render in :render; here the RAW renderer only meters and profiles before the DNG, yet keeps
         // its full-size textures (the GPU held 756 MB after 3 Pro bursts), so a bracket merge after Pro got the app
@@ -3785,6 +3883,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         lastShotMs = now
                         staleUpTo = smile.frame
                         PLog.i(TAG, "smile shot: score=${smile.score} threshold=$smileThreshold frame=${smile.frame}")
+                        smileFlashUntil = now + SMILE_FLASH_MS
+                        smileShots.update { it + 1 }
                         submitPhotoCapture()
                     }
                 }
@@ -4140,11 +4240,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun processCapturedPhoto(photo: CapturedPhoto, settings: CaptureSettingsSnapshot) {
         val backStack = photo.frames.size > 1 && photo.state.getCurrentCameraInfo()?.lensType != LensType.FRONT
+        val stack = photo.frames.size > 1
         if (backStack) backStacksInFlight.update { it + 1 }
+        if (stack) stacksInFlight.update { it + 1 }
         try {
             processCapturedFrames(photo, settings)
         } finally {
             if (backStack) backStacksInFlight.update { it - 1 }
+            if (stack) stacksInFlight.update { it - 1 }
         }
     }
 

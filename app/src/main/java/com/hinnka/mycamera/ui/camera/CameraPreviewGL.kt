@@ -81,6 +81,7 @@ fun CameraPreviewGL(
     subjectOverlay: SubjectOverlay = SubjectOverlay(),
     smileScore: Int? = null,
     smileThreshold: Int = 0,
+    smileShots: Int = 0,
     meteringCircleMode: MeteringMode = MeteringMode.SYSTEM_DEFAULT,
     previewMeteringPoint: Pair<Float, Float>?,
     previewMeteringMode: MeteringMode,
@@ -397,7 +398,7 @@ fun CameraPreviewGL(
                 )
             }
 
-            SubjectFrames(subjectOverlay, Modifier.fillMaxSize(), smileScore, smileThreshold)
+            SubjectFrames(subjectOverlay, Modifier.fillMaxSize(), smileScore, smileThreshold, smileShots)
 
             // 对焦指示器
             FocusIndicator(

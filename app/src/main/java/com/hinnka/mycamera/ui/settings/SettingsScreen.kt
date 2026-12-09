@@ -131,6 +131,7 @@ import com.hinnka.mycamera.BuildConfig
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.data.BackupCategory
 import com.hinnka.mycamera.data.BackupManager
+import com.hinnka.mycamera.utils.NotificationLed
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.GridStyle
 import com.hinnka.mycamera.camera.CameraInfo
@@ -598,6 +599,11 @@ fun SettingsScreen(
     var showCustomVendorKeysDialog by remember { mutableStateOf(false) }
     var backupOperation by remember { mutableStateOf<BackupOperation?>(null) }
     var showBackupSelectionDialog by rememberSaveable { mutableStateOf(false) }
+    var showLedDialog by rememberSaveable { mutableStateOf(false) }
+    val ledContext = androidx.compose.ui.platform.LocalContext.current
+    var ledFeatures by remember {
+        mutableStateOf(NotificationLed.Feature.entries.toSet() - NotificationLed.disabledFeatures(ledContext))
+    }
     var availableBackupCategories by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var selectedBackupCategories by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var pendingBackupCategories by rememberSaveable { mutableStateOf<List<String>?>(null) }
@@ -2477,6 +2483,20 @@ fun SettingsScreen(
 
                         SettingsRowDivider()
 
+                        SettingsAnchor(stringResource(R.string.notification_led_settings)) {
+                            NavigationSettingItem(
+                                title = stringResource(R.string.notification_led_settings),
+                                description = stringResource(
+                                    R.string.notification_led_settings_description,
+                                    ledFeatures.size,
+                                    NotificationLed.Feature.entries.size,
+                                ),
+                                onClick = { showLedDialog = true }
+                            )
+                        }
+
+                        SettingsRowDivider()
+
                         AppLanguageSetting()
 
                         SettingsRowDivider()
@@ -2859,6 +2879,17 @@ fun SettingsScreen(
                 selectedGroup = picked
             }
         }
+    }
+
+    if (showLedDialog) {
+        NotificationLedDialog(
+            enabled = ledFeatures,
+            onEnabledChange = {
+                ledFeatures = it
+                NotificationLed.setDisabledFeatures(context, NotificationLed.Feature.entries.toSet() - it)
+            },
+            onDismiss = { showLedDialog = false },
+        )
     }
 
     if (showBackupSelectionDialog) {

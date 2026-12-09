@@ -57,6 +57,8 @@ internal fun videoStabilizationModeLabel(mode: VideoStabilizationMode): String =
 
 private val HeatWarningColor = Color(0xFFFF8A3D)
 private val HeatStopColor = Color(0xFFFF5449)
+/** Recording seconds left below which the storage counts as nearly full. */
+internal const val SPACE_LOW_SECONDS = 120L
 
 /** Thermometer drawn in two colours: the outline and the reading inside it. */
 @Composable
@@ -184,7 +186,7 @@ internal fun SpaceLeftMark(secondsLeft: Long) {
         Text(
             if (secondsLeft >= 60) "${secondsLeft / 60}m" else "${secondsLeft}s",
             style = TopEdgeTextStyle.copy(fontFeatureSettings = "tnum"),
-            color = if (secondsLeft < 120) HeatStopColor else Color.White,
+            color = if (secondsLeft < SPACE_LOW_SECONDS) HeatStopColor else Color.White,
             maxLines = 1
         )
         Text(
