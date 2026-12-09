@@ -1872,6 +1872,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val recordingStorageLow = MutableStateFlow(false)
     /** Counts smile shots, and when the light's flash for the last one ends. */
     private val smileShots = MutableStateFlow(0)
+    /** Counts smile shots, for the screen's smile gauge. */
+    val smileShotCount: StateFlow<Int> get() = smileShots
     private var smileFlashUntil = 0L
     private val stacksInFlight = MutableStateFlow(0)
     private val appInView = MutableStateFlow(true)

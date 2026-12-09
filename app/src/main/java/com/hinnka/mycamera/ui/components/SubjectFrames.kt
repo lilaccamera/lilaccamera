@@ -11,6 +11,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -30,10 +35,17 @@ import com.hinnka.mycamera.camera.ViewRect
 /**
  * The camera's face frames and the tracked object's mark, as on a Sony Alpha: light squares, the main face brighter
  * and green once focus is on it, other faces faint. Faces hide while an object is tracked; they stay tappable.
- * With the smile shutter on ([smileThreshold] over 0) the main face's right edge is its smile gauge.
+ * With the smile shutter on ([smileThreshold] over 0) the main face's right edge is its smile gauge; [smileShots]
+ * counts the smile shots taken, which light its icon.
  */
 @Composable
-fun SubjectFrames(overlay: SubjectOverlay, modifier: Modifier = Modifier, smileScore: Int? = null, smileThreshold: Int = 0) {
+fun SubjectFrames(
+    overlay: SubjectOverlay,
+    modifier: Modifier = Modifier,
+    smileScore: Int? = null,
+    smileThreshold: Int = 0,
+    smileShots: Int = 0,
+) {
     // When tracking ends (lost, or the mark tapped again) the mark fades out where it was.
     val lastTracking = remember { arrayOfNulls<SubjectOverlay>(1) }
     if (overlay.tracking) lastTracking[0] = overlay
@@ -48,6 +60,7 @@ fun SubjectFrames(overlay: SubjectOverlay, modifier: Modifier = Modifier, smileS
                 focused = overlay.focused,
                 smile = if (main && smileThreshold > 0) (smileScore ?: 0) / 100f else null,
                 smileMark = smileThreshold / 100f,
+                smileShots = smileShots,
                 modifier = modifier,
             )
         }
@@ -55,13 +68,32 @@ fun SubjectFrames(overlay: SubjectOverlay, modifier: Modifier = Modifier, smileS
 }
 
 @Composable
-private fun FaceFrame(face: ViewRect, main: Boolean, focused: Boolean, smile: Float?, smileMark: Float, modifier: Modifier) {
+private fun FaceFrame(
+    face: ViewRect,
+    main: Boolean,
+    focused: Boolean,
+    smile: Float?,
+    smileMark: Float,
+    smileShots: Int,
+    modifier: Modifier,
+) {
     val appear = remember { Animatable(0f) }
     LaunchedEffect(Unit) { appear.animateTo(1f, tween(300)) }
     val rect = animatedRect(face)
     // Eased: the driver's score jumps a few points from frame to frame.
     val smileLevel by animateFloatAsState(smile ?: 0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessVeryLow), label = "smileLevel")
     val smileIcon = rememberVectorPainter(AppIcons.MoodSmileLine)
+    // The icon lights when a smile shot is taken, not when the jumpy score touches the mark: it stays lit while the
+    // photo saves, then for as long as the eased gauge stays at the mark.
+    var shotLit by remember { mutableStateOf(false) }
+    val shotsAtStart = remember { smileShots }
+    LaunchedEffect(smileShots) {
+        if (smileShots == shotsAtStart) return@LaunchedEffect
+        shotLit = true
+        delay(SMILE_SHOT_HOLD_MS)
+        snapshotFlow { smileLevel >= smileMark - SMILE_MARK_SLACK }.first { !it }
+        shotLit = false
+    }
     Canvas(modifier.fillMaxSize()) {
         val scale = 0.5f + 0.5f * appear.value
         val width = rect.width * size.width * scale
@@ -88,7 +120,7 @@ private fun FaceFrame(face: ViewRect, main: Boolean, focused: Boolean, smile: Fl
         val markY = bottom - height * smileMark
         edge(Offset(x, topLeft.y), Offset(x, markY - iconHalf))
         edge(Offset(x, markY + iconHalf), Offset(x, bottom))
-        val reached = smile >= smileMark
+        val reached = shotLit
         val fillColor = Color.White.copy(alpha = appear.value * (if (reached) 1f else 0.8f))
         val fillTop = bottom - height * smileLevel
         val fillWidth = 3.dp.toPx()
@@ -140,3 +172,7 @@ private fun animatedRect(target: ViewRect, spec: AnimationSpec<Float> = FrameSpr
     return ViewRect(left, top, right, bottom)
 }
 
+/** How long the smile icon stays lit after a shot, while the photo saves. */
+private const val SMILE_SHOT_HOLD_MS = 1_200L
+/** How far under the mark the eased gauge may sink before a lit icon goes out. */
+private const val SMILE_MARK_SLACK = 0.05f

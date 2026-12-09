@@ -1719,6 +1719,7 @@ fun CameraScreen(
                     val currentCameraId = state.currentCameraId
                     val subjectOverlay by viewModel.subjectOverlay.collectAsState()
                     val smileScore by viewModel.smileScore.collectAsState()
+                    val smileShots by viewModel.smileShotCount.collectAsState()
                     val faceCheckReason by viewModel.faceCheckReason.collectAsState()
                     val calibrationOffset by viewModel.getCameraOrientationOffset(currentCameraId)
                         .collectAsState(initial = 0)
@@ -1770,6 +1771,7 @@ fun CameraScreen(
                                 subjectOverlay = subjectOverlay,
                                 smileScore = smileScore?.score,
                                 smileThreshold = viewModel.smileThreshold,
+                                smileShots = smileShots,
                                 previewMeteringPoint = state.previewMeteringPoint,
                                 previewMeteringMode = state.previewMeteringMode,
                                 previewMeteringUsesEye = state.previewMeteringUsesEye,
