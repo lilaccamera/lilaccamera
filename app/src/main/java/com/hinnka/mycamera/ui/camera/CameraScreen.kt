@@ -4029,20 +4029,24 @@ private fun <T> nextOption(current: T, options: List<T>): T? {
     }
 }
 
+/** The clockwise angle the turning camera UI is drawn at, animated: 0 in portrait, -90 or 90 in landscape. */
+@Composable
+fun animatedUiRotation(): State<Float> {
+    val rotationDegrees = OrientationObserver.uiRotationDegrees
+    val targetDegrees = if (rotationDegrees != 0f) rotationDegrees - 180 else 0f
+    return animateFloatAsState(
+        targetValue = targetDegrees,
+        animationSpec = tween(durationMillis = 300),
+        label = "rotationAnimation"
+    )
+}
 
 fun Modifier.autoRotate(
     dx: Dp = 0.dp,
     dy: Dp = 0.dp,
     matchParentSize: Boolean = false
 ): Modifier = composed {
-    val rotationDegrees = OrientationObserver.uiRotationDegrees
-    val targetDegrees = if (rotationDegrees != 0f) rotationDegrees - 180 else 0f
-
-    val animatedDegrees by animateFloatAsState(
-        targetValue = targetDegrees,
-        animationSpec = tween(durationMillis = 300),
-        label = "rotationAnimation"
-    )
+    val animatedDegrees by animatedUiRotation()
 
     layout { measurable, constraints ->
         val rad = Math.toRadians(animatedDegrees.toDouble())
