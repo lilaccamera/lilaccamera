@@ -27,6 +27,7 @@ class NotificationLed(context: Context, private val id: Int) {
         HEAT(R.string.notification_led_heat),
         STORAGE(R.string.notification_led_storage),
         SELF_TIMER(R.string.notification_led_self_timer),
+        SMILE(R.string.notification_led_smile),
         HOLD_STILL(R.string.notification_led_hold_still),
         PROCESSING(R.string.notification_led_processing),
         RENDER_FAILED(R.string.notification_led_render_failed),
@@ -42,25 +43,33 @@ class NotificationLed(context: Context, private val id: Int) {
         RECORDING_PAUSED(0xFF300000.toInt(), 1, 0, Feature.RECORDING),
         TIMER(ORANGE, 500, 500, Feature.SELF_TIMER),
         TIMER_LAST_SECONDS(ORANGE, 125, 125, Feature.SELF_TIMER),
+        SMILE_SHOT(WHITE, 1, 0, Feature.SMILE),
         HOLD_STILL(WHITE, 1, 0, Feature.HOLD_STILL),
+        /** Its brightness follows the smile meter: the `meter` of [show]. */
+        SMILE_METER(GREEN, 1, 0, Feature.SMILE),
         PROCESSING(BLUE, 200, 2800, Feature.PROCESSING),
     }
 
     private val appContext = context.applicationContext
     private val manager = appContext.getSystemService(NotificationManager::class.java)
-    private var shown: Light? = null
+    private var shown: Pair<Light, Int>? = null
 
-    /** Shows the highest-priority light of [active] the user has not turned off, or turns the LED off. */
-    fun show(active: Collection<Light>) {
+    /**
+     * Shows the highest-priority light of [active] the user has not turned off, or turns the LED off.
+     * [meter] (0 to 1) sets the smile meter light's brightness.
+     */
+    fun show(active: Collection<Light>, meter: Float = 1f) {
         val off = disabledFeatures(appContext)
-        show(active.filter { it.feature !in off }.minByOrNull { it.ordinal })
+        show(active.filter { it.feature !in off }.minByOrNull { it.ordinal }, meter)
     }
 
-    fun show(light: Light?) {
+    fun show(light: Light?, meter: Float = 1f) {
         if (light != null && light.feature in disabledFeatures(appContext)) return show(null)
-        if (light == shown) return
-        shown = light
-        if (light == null) {
+        val color = light?.let { if (it == Light.SMILE_METER) dim(it.color, meter) else it.color }
+        val next = light?.let { it to color!! }
+        if (next == shown) return
+        shown = next
+        if (light == null || color == null) {
             manager.cancel(id)
             return
         }
@@ -69,7 +78,7 @@ class NotificationLed(context: Context, private val id: Int) {
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(appContext.getString(R.string.notification_led_channel))
             .setOngoing(true)
-        builder.addExtras(forcedLight(light.color, light.onMs, light.offMs))
+        builder.addExtras(forcedLight(color, light.onMs, light.offMs))
         manager.notify(id, builder.build())
     }
 
@@ -81,6 +90,14 @@ class NotificationLed(context: Context, private val id: Int) {
         const val MAGENTA = 0xFFFF00FF.toInt()
         const val WHITE = 0xFFFFFFFF.toInt()
         const val BLUE = 0xFF0000FF.toInt()
+        const val GREEN = 0xFF00FF00.toInt()
+
+        /** The light HAL scales each channel linearly, so a darker colour is a dimmer LED. */
+        private fun dim(color: Int, brightness: Float): Int {
+            val f = brightness.coerceIn(0f, 1f)
+            fun ch(shift: Int) = ((color shr shift and 0xFF) * f).toInt() shl shift
+            return (0xFF shl 24) or ch(16) or ch(8) or ch(0)
+        }
 
         /** LED notification ids: one per process, so the camera and the render queue never replace each other. */
         const val CAMERA_ID = 12050

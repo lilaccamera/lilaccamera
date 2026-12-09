@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -662,7 +663,7 @@ private fun CameraLutLook.photoColorRecipeEdits(): String? =
  * 相机 ViewModel
  * 使用 Camera2Controller 支持隐藏摄像头
  */
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
@@ -692,6 +693,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private const val PORTRAIT_DEFAULT_APERTURE = 2.0f
         /** A manual exposure this long or longer keeps the hold-still light on like a multi-frame shot. */
         private const val LED_LONG_EXPOSURE_NS = 250_000_000L
+        private const val SMILE_FLASH_MS = 150L
     }
 
     private data class HdrBracketFrame(
@@ -1862,6 +1864,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private set
     private var videoHeatJob: Job? = null
     private val recordingStorageLow = MutableStateFlow(false)
+    /** Counts smile shots, and when the light's flash for the last one ends. */
+    private val smileShots = MutableStateFlow(0)
+    private var smileFlashUntil = 0L
     private val stacksInFlight = MutableStateFlow(0)
     private val appInView = MutableStateFlow(true)
 
@@ -1906,18 +1911,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val led = NotificationLed(getApplication(), NotificationLed.CAMERA_ID)
             try {
-                combine(state, recordingStorageLow, stacksInFlight, appInView) { s, storageLow, stacks, inView ->
+                // The smile meter in 5 steps, read at most 4 times a second (Android drops faster light updates); null when the smile shutter is not waiting.
+                val smileMeter = combine(
+                    snapshotFlow { smileThreshold.takeIf { smileWaiting && it > 0 } },
+                    cameraController.smileScore.sample(250),
+                ) { threshold, smile ->
+                    threshold?.let { ((smile?.score ?: 0).toFloat() / it).coerceIn(0f, 1f).times(4).toInt() / 4f }
+                }.distinctUntilChanged()
+                combine(state, recordingStorageLow, stacksInFlight, appInView, combine(smileMeter, smileShots, ::Pair)) {
+                        s, storageLow, stacks, inView, (meter, _) ->
                     // Photo stacks still merging: the processing light, once the app is out of sight.
                     val processing = if (stacks > 0 && !inView) setOf(NotificationLed.Light.PROCESSING) else emptySet()
-                    (cameraLights(s, storageLow) + processing) to (s.countdownValue == 1)
+                    val smile = if (meter != null) setOf(NotificationLed.Light.SMILE_METER) else emptySet()
+                    Triple(cameraLights(s, storageLow) + processing + smile, s.countdownValue == 1, meter ?: 0f)
                 }
                     .distinctUntilChanged()
-                    .collectLatest { (lights, lastTimerSecond) ->
-                        led.show(lights)
+                    .collectLatest { (lights, lastTimerSecond, meter) ->
+                        // Dim but visible at no smile, full at the shot; squared, as the eye sees small steps at the dark end.
+                        val brightness = 0.06f + 0.94f * meter * meter
+                        val flashLeftMs = smileFlashUntil - SystemClock.elapsedRealtime()
+                        if (flashLeftMs > 0) {
+                            led.show(lights + NotificationLed.Light.SMILE_SHOT, brightness)
+                            delay(flashLeftMs)
+                        }
+                        led.show(lights, brightness)
                         // Like the self-timer lamp: dark for the last half second before the shot.
                         if (lastTimerSecond) {
                             delay(500)
-                            led.show(lights - NotificationLed.Light.TIMER_LAST_SECONDS)
+                            led.show(lights - NotificationLed.Light.TIMER_LAST_SECONDS, brightness)
                         }
                     }
             } finally {
@@ -3844,6 +3865,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         lastShotMs = now
                         staleUpTo = smile.frame
                         PLog.i(TAG, "smile shot: score=${smile.score} threshold=$smileThreshold frame=${smile.frame}")
+                        smileFlashUntil = now + SMILE_FLASH_MS
+                        smileShots.update { it + 1 }
                         submitPhotoCapture()
                     }
                 }

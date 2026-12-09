@@ -1766,6 +1766,7 @@
     <string name="notification_led_heat">Heat warning while recording (amber, fast)</string>
     <string name="notification_led_storage">Storage nearly full while recording (amber, slow)</string>
     <string name="notification_led_self_timer">Self-timer (orange)</string>
+    <string name="notification_led_smile">Smile shutter (green, brighter as the smile grows; white flash at each shot)</string>
     <string name="notification_led_hold_still">Hold still during multi-frame shots (white)</string>
     <string name="notification_led_processing">Processing while the app is closed (blue)</string>
     <string name="notification_led_render_failed">Processing failed (amber)</string>
