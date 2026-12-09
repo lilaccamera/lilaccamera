@@ -5527,14 +5527,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun previewFaceUprightRotation(): Int =
         Math.floorMod(OrientationObserver.captureRotationDegrees.toInt(), 360)
 
+    /**
+     * The preview frame has already been turned upright for the screen by the SurfaceTexture transform (front
+     * mirroring included), so the phone's rotation stands it upright for both lenses, as for video and Live Photo.
+     * Reversing it for the front camera turned landscape front thumbnails upside down.
+     */
     private fun capturePreviewThumbnailRotation(): Float {
-        val deviceRotation = OrientationObserver.captureRotationDegrees.toInt()
-        val lensFacing = cameraController.getLensFacing()
-        val baseRotation = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (360 - deviceRotation) % 360
-        } else {
-            deviceRotation
-        }
+        val baseRotation = OrientationObserver.captureRotationDegrees.toInt()
         val currentCameraId = cameraController.getCurrentCameraId()
         val orientationOffset = userPreferences.value.cameraOrientationOffsets[currentCameraId] ?: 0
         return ((baseRotation + orientationOffset) % 360).toFloat()

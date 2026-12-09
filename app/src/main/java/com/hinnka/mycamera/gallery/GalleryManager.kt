@@ -6067,10 +6067,16 @@ object GalleryManager {
     private fun viewfinderPreviewToCaptureRotationDegrees(
         rotation: Int,
         characteristics: CameraCharacteristics,
-    ): Int = Math.floorMod(
-        rotation - (characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0),
-        360,
-    )
+    ): Int {
+        val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        // The front camera's rotation is sensor minus phone rotation; the thumbnail turned by the phone rotation.
+        // shortcut: exact only without a per-camera orientation offset on the front camera, which this cannot see.
+        return if (characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) {
+            Math.floorMod(sensor - rotation, 360)
+        } else {
+            Math.floorMod(rotation - sensor, 360)
+        }
+    }
 
     suspend fun saveBitmapBurstPhoto(
         context: Context,
