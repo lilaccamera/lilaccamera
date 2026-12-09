@@ -43,7 +43,8 @@ class NotificationLed(context: Context, private val id: Int) {
         RECORDING_PAUSED(0xFF300000.toInt(), 1, 0, Feature.RECORDING),
         TIMER(ORANGE, 500, 500, Feature.SELF_TIMER),
         TIMER_LAST_SECONDS(ORANGE, 125, 125, Feature.SELF_TIMER),
-        SMILE_SHOT(WHITE, 1, 0, Feature.SMILE),
+        /** One bright flash, then dark: the hardware blink starts with its on phase and the meter is re-posted before the next. */
+        SMILE_SHOT(WHITE, 400, 10_000, Feature.SMILE),
         HOLD_STILL(WHITE, 1, 0, Feature.HOLD_STILL),
         /** Its brightness follows the smile meter: the `meter` of [show]. */
         SMILE_METER(GREEN, 1, 0, Feature.SMILE),

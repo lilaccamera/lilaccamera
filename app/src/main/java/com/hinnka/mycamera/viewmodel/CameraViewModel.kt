@@ -663,7 +663,7 @@ private fun CameraLutLook.photoColorRecipeEdits(): String? =
  * 相机 ViewModel
  * 使用 Camera2Controller 支持隐藏摄像头
  */
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
@@ -693,7 +693,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         private const val PORTRAIT_DEFAULT_APERTURE = 2.0f
         /** A manual exposure this long or longer keeps the hold-still light on like a multi-frame shot. */
         private const val LED_LONG_EXPOSURE_NS = 250_000_000L
-        private const val SMILE_FLASH_MS = 150L
+        // The shot flash: white for 400 ms, then the LED's own off phase until the meter returns (see SMILE_SHOT).
+        private const val SMILE_FLASH_MS = 700L
+        private const val SMILE_METER_STEPS = 8
+        // At most about 3 light updates a second, under Android's limit; a full ramp takes 2.4 s.
+        private const val SMILE_METER_TICK_MS = 300L
+        private const val SMILE_METER_SMOOTHING = 0.35f
+        private const val SMILE_METER_FADE = 0.9f
     }
 
     private data class HdrBracketFrame(
@@ -1911,12 +1917,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val led = NotificationLed(getApplication(), NotificationLed.CAMERA_ID)
             try {
-                // The smile meter in 5 steps, read at most 4 times a second (Android drops faster light updates); null when the smile shutter is not waiting.
-                val smileMeter = combine(
-                    snapshotFlow { smileThreshold.takeIf { smileWaiting && it > 0 } },
-                    cameraController.smileScore.sample(250),
-                ) { threshold, smile ->
-                    threshold?.let { ((smile?.score ?: 0).toFloat() / it).coerceIn(0f, 1f).times(4).toInt() / 4f }
+                // The smile meter, 0 to 1; null when the smile shutter is not waiting. The score jumps from frame to
+                // frame and each light update is a visible step, so it is smoothed, then moves one step per tick: a ramp.
+                val smileMeter = snapshotFlow { smileThreshold.takeIf { smileWaiting && it > 0 } }.flatMapLatest { threshold ->
+                    if (threshold == null) flowOf<Float?>(null) else flow<Float?> {
+                        var smoothed = 0f
+                        var step = 0
+                        while (true) {
+                            val score = cameraController.smileScore.value?.score
+                            // No face this moment: fade slowly instead of dropping to dark.
+                            smoothed = if (score == null) smoothed * SMILE_METER_FADE
+                            else smoothed + ((score.toFloat() / threshold).coerceIn(0f, 1f) - smoothed) * SMILE_METER_SMOOTHING
+                            step += ((smoothed * SMILE_METER_STEPS).roundToInt() - step).coerceIn(-1, 1)
+                            emit(step / SMILE_METER_STEPS.toFloat())
+                            delay(SMILE_METER_TICK_MS)
+                        }
+                    }
                 }.distinctUntilChanged()
                 combine(state, recordingStorageLow, stacksInFlight, appInView, combine(smileMeter, smileShots, ::Pair)) {
                         s, storageLow, stacks, inView, (meter, _) ->
