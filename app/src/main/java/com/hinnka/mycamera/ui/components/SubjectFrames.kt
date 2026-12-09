@@ -25,12 +25,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import com.hinnka.mycamera.ui.icons.AppIcons
 import androidx.compose.ui.unit.dp
 import com.hinnka.mycamera.camera.SubjectOverlay
 import com.hinnka.mycamera.camera.ViewRect
+import com.hinnka.mycamera.ui.camera.animatedUiRotation
+import kotlin.math.abs
+import kotlin.math.sin
 
 /**
  * The camera's face frames and the tracked object's mark, as on a Sony Alpha: light squares, the main face brighter
@@ -83,6 +87,7 @@ private fun FaceFrame(
     // Eased: the driver's score jumps a few points from frame to frame.
     val smileLevel by animateFloatAsState(smile ?: 0f, spring(dampingRatio = 1f, stiffness = Spring.StiffnessVeryLow), label = "smileLevel")
     val smileIcon = rememberVectorPainter(AppIcons.MoodSmileLine)
+    val turn by animatedUiRotation()
     // The icon lights when a smile shot is taken, not when the jumpy score touches the mark: it stays lit while the
     // photo saves, then for as long as the eased gauge stays at the mark.
     var shotLit by remember { mutableStateOf(false) }
@@ -108,27 +113,35 @@ private fun FaceFrame(
         }
         // The right edge is the smile gauge: it fills from the bottom with the score up to a smile icon sitting at the
         // level that takes a shot; fill and icon turn full white once it is reached. Neither line runs through the icon.
+        // Right and bottom are as the user holds the phone: the gauge is drawn turned with the rest of the UI.
+        val sideways = abs(sin(Math.toRadians(turn.toDouble()))) > 0.5
+        val gaugeWidth = if (sideways) height else width
+        val gaugeHeight = if (sideways) width else height
+        val center = topLeft + Offset(width / 2, height / 2)
+        val gaugeTopLeft = center - Offset(gaugeWidth / 2, gaugeHeight / 2)
         val frameColor = color.copy(alpha = alpha)
         val stroke = line.toPx()
-        val x = topLeft.x + width
-        val bottom = topLeft.y + height
+        val x = gaugeTopLeft.x + gaugeWidth
+        val bottom = gaugeTopLeft.y + gaugeHeight
         fun edge(from: Offset, to: Offset) = drawLine(frameColor, from, to, stroke, StrokeCap.Square)
-        edge(topLeft, Offset(x, topLeft.y))
-        edge(topLeft, Offset(topLeft.x, bottom))
-        edge(Offset(topLeft.x, bottom), Offset(x, bottom))
-        val iconHalf = 7.dp.toPx()
-        val markY = bottom - height * smileMark
-        edge(Offset(x, topLeft.y), Offset(x, markY - iconHalf))
-        edge(Offset(x, markY + iconHalf), Offset(x, bottom))
-        val reached = shotLit
-        val fillColor = Color.White.copy(alpha = appear.value * (if (reached) 1f else 0.8f))
-        val fillTop = bottom - height * smileLevel
-        val fillWidth = 3.dp.toPx()
-        if (fillTop < bottom) drawLine(fillColor, Offset(x, bottom), Offset(x, maxOf(fillTop, markY + iconHalf)), fillWidth)
-        if (fillTop < markY - iconHalf) drawLine(fillColor, Offset(x, markY - iconHalf), Offset(x, fillTop), fillWidth)
-        val iconColor = if (reached) Color.White.copy(alpha = appear.value) else frameColor
-        translate(x - iconHalf, markY - iconHalf) {
-            with(smileIcon) { draw(Size(2 * iconHalf, 2 * iconHalf), colorFilter = ColorFilter.tint(iconColor)) }
+        rotate(turn, center) {
+            edge(gaugeTopLeft, Offset(x, gaugeTopLeft.y))
+            edge(gaugeTopLeft, Offset(gaugeTopLeft.x, bottom))
+            edge(Offset(gaugeTopLeft.x, bottom), Offset(x, bottom))
+            val iconHalf = 7.dp.toPx()
+            val markY = bottom - gaugeHeight * smileMark
+            edge(Offset(x, gaugeTopLeft.y), Offset(x, markY - iconHalf))
+            edge(Offset(x, markY + iconHalf), Offset(x, bottom))
+            val reached = shotLit
+            val fillColor = Color.White.copy(alpha = appear.value * (if (reached) 1f else 0.8f))
+            val fillTop = bottom - gaugeHeight * smileLevel
+            val fillWidth = 3.dp.toPx()
+            if (fillTop < bottom) drawLine(fillColor, Offset(x, bottom), Offset(x, maxOf(fillTop, markY + iconHalf)), fillWidth)
+            if (fillTop < markY - iconHalf) drawLine(fillColor, Offset(x, markY - iconHalf), Offset(x, fillTop), fillWidth)
+            val iconColor = if (reached) Color.White.copy(alpha = appear.value) else frameColor
+            translate(x - iconHalf, markY - iconHalf) {
+                with(smileIcon) { draw(Size(2 * iconHalf, 2 * iconHalf), colorFilter = ColorFilter.tint(iconColor)) }
+            }
         }
     }
 }
