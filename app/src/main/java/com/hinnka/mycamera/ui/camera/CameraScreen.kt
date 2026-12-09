@@ -497,6 +497,8 @@ fun CameraScreen(
             state.isRawSupported
         )
     }
+    // Before anything below reads the dial's mode, so no frame pairs the new camera with the old slot layout.
+    modeLine.proAvailable = state.isRawSupported
     // Vertical swipes on the picture: up shows the manual values on its bottom edge, down drops the
     // everyday quick settings onto its top edge. Each swipe first closes what the other one opened.
     // Keyed by the mode chosen on the dial, not the one the camera reports: the camera only reports the

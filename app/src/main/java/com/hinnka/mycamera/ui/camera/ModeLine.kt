@@ -137,8 +137,23 @@ private fun smoothstep(k: Float) = k * k * (3f - 2f * k)
 /** Where the mode dial stands. Positions are dial indices; [nudge] is in pixels. */
 @Stable
 internal class ModeLineState(initial: CameraShootingMode, proAvailable: Boolean) {
-    /** Whether the dial has a Pro slot; kept current by [ModeLine]. */
-    internal var proAvailable = proAvailable
+    private var hasPro by mutableStateOf(proAvailable)
+    /**
+     * Whether the dial has a Pro slot. Slot indices shift when it changes (switching to a camera without RAW),
+     * so the positions move with it in the same snapshot: a stale index would read as the neighbouring mode.
+     */
+    internal var proAvailable: Boolean
+        get() = hasPro
+        set(value) {
+            if (value == hasPro) return
+            fun moved(slot: Int) = slotOfMark(markAt(slot, hasPro), value)
+            pos += moved(shown) - shown
+            shown = moved(shown)
+            mode = moved(mode)
+            rollTarget = moved(rollTarget)
+            pending = pending?.let(::moved)
+            hasPro = value
+        }
     /** The dial position under the shutter; fractional while it moves. */
     var pos by mutableFloatStateOf(initial.dialIndex(proAvailable).toFloat())
     /** The mode the shutter face and the name show: the nearest selectable detent. */
@@ -229,7 +244,6 @@ internal fun ModeLine(
     // The first mode, Night, and the last slot, Video.
     val lo = slotOfMark(NIGHT, proAvailable)
     val last = lastSlot(proAvailable)
-    state.proAvailable = proAvailable
     val currentLo by rememberUpdatedState(lo)
     val currentLast by rememberUpdatedState(last)
     val currentOnSelect by rememberUpdatedState(onSelect)
