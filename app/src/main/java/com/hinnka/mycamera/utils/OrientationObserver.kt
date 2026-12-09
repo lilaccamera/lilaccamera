@@ -76,9 +76,11 @@ object OrientationObserver {
             return
         }
 
+        // Each orientation is taken only within 30° of it; in the gaps between, the current one stays, so the UI turns
+        // only at a clearly upright or sideways hold and does not flip back and forth near 45°.
         // 右侧朝上（手机顺时针旋转90°）
         when (orientation) {
-            in 45..135 -> {
+            in 60..120 -> {
                 captureRotationDegrees = 90f
                 if (!isLandscape || rotationDegrees != 90f) {
                     isLandscape = true
@@ -87,7 +89,7 @@ object OrientationObserver {
                 }
             }
             // 左侧朝上（手机逆时针旋转90°）
-            in 225..315 -> {
+            in 240..300 -> {
                 captureRotationDegrees = 270f
                 if (!isLandscape || rotationDegrees != 270f) {
                     isLandscape = true
@@ -96,7 +98,7 @@ object OrientationObserver {
                 }
             }
             // 反向竖屏
-            in 135..225 -> {
+            in 150..210 -> {
                 captureRotationDegrees = 180f
                 if (isLandscape || rotationDegrees != 0f) {
                     isLandscape = false
@@ -105,7 +107,7 @@ object OrientationObserver {
                 }
             }
             // 竖屏
-            else -> {
+            in 0..30, in 330..359 -> {
                 captureRotationDegrees = 0f
                 if (isLandscape || rotationDegrees != 0f) {
                     isLandscape = false
