@@ -81,19 +81,20 @@ From the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/la
 
 ## With a recovery zip
 
-ROM builds from 20261206 ship their own `ImageProcessorPermission` package, which gives Sony's slow-motion permission to Sony's Camera only. On those, `bridge.sh install` alone is not enough: use the zip, which needs no adb and no root.
+**What it does:** installs the bridge and lets it use Sony's slow-motion service. ROM builds from 20261206 give that permission to Sony's Camera only, so on those you need the zip; `bridge.sh install` alone is not enough.
 
-**Install:** take a backup in recovery first (Backup, or note how to reflash your ROM). From the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/latest) of your Lilac, download `LilacSonyBridge-install.zip` and `LilacSonyBridge-uninstall.zip`. Flash the install zip from LineageOS recovery (Apply update › from ADB or from storage). Recovery says **Signature verification failed** because the zip is not signed with the ROM's key: choose **Install anyway**. Reboot, then run the checks in step 3 of [Install](#install).
+**What it changes**, all in `/system`:
 
-**What it changes**, all under `/system`:
+- **Adds** the bridge: `priv-app/LilacSonyBridge`.
+- **Replaces** the ROM's `app/ImageProcessorPermission` with Lilac's copy, which gives the permission to Sony's Camera **and** the bridge. Sony's Camera keeps working.
+- **Saves** the ROM's copy in `etc/lilac-backup`, for removal.
+- **Adds** `addon.d/70-lilac-sonybridge.sh`, so ROM updates keep all this.
 
-- **Adds** the bridge in `priv-app/LilacSonyBridge`.
-- **Replaces** `app/ImageProcessorPermission` with Lilac's copy: same package name, but it gives the permission to Sony's Camera **and** the bridge. Sony's Camera keeps working.
-- **Saves** the ROM's copy in `etc/lilac-backup`, on the phone; the zip contains no file of the ROM's.
-- **Adds** `addon.d/70-lilac-sonybridge.sh`, so a ROM update keeps both.
-- Lilac itself stays an ordinary app; the zip does not install it.
+Lilac itself stays an ordinary app.
 
-**Uninstall:** flash `LilacSonyBridge-uninstall.zip` the same way and reboot. It puts the ROM's own permission package back and removes the bridge, the backup and the addon.d script.
+**Install:** download `LilacSonyBridge-install.zip` and `LilacSonyBridge-uninstall.zip` from the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/latest). In LineageOS recovery, flash the install zip (Apply update). At **Signature verification failed**, choose **Install anyway**. Reboot, then run the checks in step 3 of [Install](#install).
+
+**Remove:** flash `LilacSonyBridge-uninstall.zip` the same way and reboot. It puts the ROM's own package back and deletes everything above.
 
 ## Without adb: a root file browser
 

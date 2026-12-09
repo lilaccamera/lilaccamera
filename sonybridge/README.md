@@ -126,35 +126,21 @@ Install a Lilac build beside the others for testing with `-PdebugIdSuffix=slowmo
 
 ## Recovery zip (LineageOS recovery)
 
-`tools/make-zips.sh` builds two flashable zips from release-signed APKs; the user guide (`guide/bridge/install.md`)
-covers flashing them. The release workflow (`.github/workflows/release.yml`) builds and attaches both zips to every
-published release; to build them by hand:
+What it does, what it changes and how to remove it: user guide, `guide/bridge/install.md`. The release workflow
+attaches both zips to every published release. By hand:
 
 ```bash
 ./gradlew :sonybridge:assembleRelease :sonypermission:assembleRelease   # unsigned without RELEASE_* properties
-BT=~/Library/Android/sdk/build-tools/36.0.0; KS=<release keystore>
-$BT/apksigner sign --ks $KS --ks-key-alias lilac --out LilacSonyBridge.apk sonybridge/build/outputs/apk/release/sonybridge-release-unsigned.apk
-$BT/apksigner sign --ks $KS --ks-key-alias lilac --out ImageProcessorPermission.apk sonypermission/build/outputs/apk/release/sonypermission-release-unsigned.apk
+# sign both with apksigner and the release key, then:
 sonybridge/tools/make-zips.sh LilacSonyBridge.apk ImageProcessorPermission.apk   # -> sonybridge/build/zip/
 ```
 
-The script refuses APKs that are not signed with one and the same key. `zip/` holds the pieces: `common.sh` (device
-check; mounts the system partition at `/mnt/system` the way the ROM's own installer does), `install.sh` and
-`uninstall.sh` (each becomes a zip's `update-binary` after `common.sh`), the addon.d script and the zip metadata
-recovery requires.
-
-What the install zip changes, all under `/system`, owned by root, mode 644 (folders 755, the addon.d script 755),
-label `system_file`:
-
-- `priv-app/LilacSonyBridge/LilacSonyBridge.apk`: the bridge (replaced if present).
-- `app/ImageProcessorPermission/ImageProcessorPermission.apk`: the `:sonypermission` package in place of the ROM's.
-- `etc/lilac-backup/ImageProcessorPermission.apk`: the ROM's copy, saved on the phone at the first install (a second
-  flash keeps it). The zip carries no file of the ROM's.
-- `addon.d/70-lilac-sonybridge.sh`: after a ROM update puts both APKs back and saves the update's new copy of the
-  ROM's package as the backup.
-
-The uninstall zip puts the backup back (or removes the package if the ROM had none), deletes the bridge, the backup
-and the addon.d script. If there is no `etc/lilac-backup`, it leaves the permission package alone.
+- `make-zips.sh` refuses APKs not signed with one and the same key, and stamps the build time into the zip.
+- `zip/common.sh` mounts system at `/mnt/system` like the ROM's own installer. It writes files as root, 644 (folders
+  and the addon.d script 755), label `system_file`, dated with that stamp: Android keeps its cached copy of an app
+  whose folder is older than the cache entry, and recovery's clock may read 1970.
+- The ROM's package is backed up on the phone at the first install only; the zip carries no file of the ROM's.
+  addon.d refreshes the backup after a ROM update. Without `etc/lilac-backup`, uninstall leaves the package alone.
 
 ## Test tools (debug builds, Lilac in the foreground in video mode)
 
