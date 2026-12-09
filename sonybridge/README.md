@@ -18,7 +18,7 @@ ordinary app, and they decide the design:
 3. The service checks the permission `com.sonymobile.permission.IMAGE_PROCESSOR`. From build 20261206 the ROM's
    `com.sonymobile.imageprocessor.permission` (`/system/app/ImageProcessorPermission`, platform key) declares it at
    plain `signature` level, so only Sony's Camera holds it. The bridge only asks for it: the recovery zip (below)
-   puts in its place a package of the same name, `:sonypermission`, signed with the bridge's key, that declares it
+   puts in its place a package of the same name, `:sonypermission` (`permission/`), signed with the bridge's key, that declares it
    `signature|knownSigner` with the ROM's platform certificate as known signer. The bridge gets it by signature,
    Sony's Camera as a known signer; no privileged flag, so no privapp allowlist entry.
 

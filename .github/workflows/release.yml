@@ -68,7 +68,7 @@ jobs:
           cp sonybridge/build/outputs/apk/release/sonybridge-release.apk out/LilacSonyBridge.apk
           cp sonybridge/tools/bridge.sh out/bridge.sh
           sonybridge/tools/make-zips.sh out/LilacSonyBridge.apk \
-            sonypermission/build/outputs/apk/release/sonypermission-release.apk out
+            sonybridge/permission/build/outputs/apk/release/sonypermission-release.apk out
 
       - env:
           GH_TOKEN: ${{ github.token }}
