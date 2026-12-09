@@ -14,12 +14,15 @@ import kotlin.math.abs
 
 object OrientationObserver {
     private const val TAG = "OrientationObserver"
-    private const val FLAT_AXIS_THRESHOLD = 7.5f
+    // About 30° from flat: tilted further, the angle is reliable. (7.5 ignored turns of a phone held up to 40° from flat.)
+    private const val FLAT_AXIS_THRESHOLD = 8.5f
 
     private var sensorManager: SensorManager? = null
     private var orientationListener: OrientationEventListener? = null
     private var gravityListener: SensorEventListener? = null
     private var isNearFlat by mutableStateOf(false)
+    // The listener reports only when the angle changes, so an angle that arrived while flat is applied on leaving flat.
+    private var lastOrientation = OrientationEventListener.ORIENTATION_UNKNOWN
 
     // 存储是否为横屏模式
     var isLandscape by mutableStateOf(false)
@@ -66,6 +69,7 @@ object OrientationObserver {
             return
         }
 
+        lastOrientation = orientation
         continuousOrientationDegrees = orientation.toFloat()
 
         if (isNearFlat) {
@@ -125,6 +129,7 @@ object OrientationObserver {
                 val nearFlat = abs(values[2]) > FLAT_AXIS_THRESHOLD
                 if (nearFlat != isNearFlat) {
                     isNearFlat = nearFlat
+                    if (!nearFlat) updateOrientation(lastOrientation)
 //                    PLog.d(
 //                        TAG,
 //                        "Flat state changed: isNearFlat=$isNearFlat, x=${values[0]}, y=${values[1]}, z=${values[2]}"
@@ -143,7 +148,8 @@ object OrientationObserver {
             )
         }
 
-        orientationListener = object : OrientationEventListener(context.applicationContext) {
+        // The default rate samples every 200 ms, which the turn waits on before its animation even starts.
+        orientationListener = object : OrientationEventListener(context.applicationContext, SensorManager.SENSOR_DELAY_UI) {
             override fun onOrientationChanged(orientation: Int) {
                 updateOrientation(orientation)
             }
