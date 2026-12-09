@@ -194,7 +194,8 @@ class RealtimeVideoRenderer(
         }
 
         check(!enhancedStabilizationEnabled || inputMode == VideoInputMode.YUV)
-        if (inputMode == VideoInputMode.OES) {
+        // External frames never reach a camera surface, so their orientation comes from the sensor, as for YUV.
+        if (inputMode == VideoInputMode.OES && !externalFrames) {
             cameraTextureId = GlUtils.createOESTexture()
             check(cameraTextureId != 0) { "Cannot create realtime video OES texture" }
             cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
