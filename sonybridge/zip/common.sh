@@ -30,4 +30,9 @@ put() {
   chmod 755 $(dirname $S/$2); chown 0:0 $(dirname $S/$2); chcon $CTX $(dirname $S/$2)
   cp -f $1 $S/$2 || die "could not write $S/$2"
   chmod $3 $S/$2; chown 0:0 $S/$2; chcon $CTX $S/$2
+  # Recovery's clock can read 1970, and Android keeps using its parse cache for an app whose folder is older than the
+  # cache entry (written at the first boot after that version appeared), so date the file and its folder with the
+  # zip's build time (UTC; STAMP is set by make-zips.sh). A zip built before the first boot after flashing the
+  # previous one would still lose.
+  touch -d $STAMP $S/$2 $(dirname $S/$2)
 }

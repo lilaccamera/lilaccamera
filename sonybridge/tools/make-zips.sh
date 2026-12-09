@@ -15,11 +15,12 @@ CB=$(cert "$BRIDGE"); CP=$(cert "$PERM")
 [ -n "$CB" ] && [ "$CB" = "$CP" ] || { echo "the two APKs must be signed with the same key (bridge ${CB:-unsigned}, permission ${CP:-unsigned})" >&2; exit 1; }
 echo "both signed by $CB"
 
+STAMP=$(date -u +%Y-%m-%dT%H:%M:%S)   # the date the zip gives the files it writes
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$OUT"
 zipdir() { # zipdir <name> <update-binary body>; the stage folder $T/$1 already holds its system files
   mkdir -p "$T/$1/META-INF/com/google/android" "$T/$1/META-INF/com/android"
-  { echo '#!/sbin/sh'; cat "$HERE/zip/common.sh" "$HERE/zip/$2"; } > "$T/$1/META-INF/com/google/android/update-binary"
+  { echo '#!/sbin/sh'; echo "STAMP=$STAMP"; cat "$HERE/zip/common.sh" "$HERE/zip/$2"; } > "$T/$1/META-INF/com/google/android/update-binary"
   cp "$HERE/zip/metadata" "$T/$1/META-INF/com/android/metadata"
   sh -n "$T/$1/META-INF/com/google/android/update-binary"
   rm -f "$OUT/$1.zip"; (cd "$T/$1" && zip -qrX "$OUT/$1.zip" .)
