@@ -31,7 +31,7 @@ When an app asks for a photo or a video (a messenger's camera button, a contact 
 
 - The entry shows only while a Lilac signed with this project's key is installed, and only while that Lilac is **not** itself a system app. A system Lilac is listed on its own.
 - After installing Lilac, **open it once**. That is when the bridge notices it.
-- If the entry is missing, run `bash bridge.sh check`: the forwarder line says `on` or `off`.
+- If the entry is missing, open Lilac once, then try again.
 
 ### More frame rates
 
@@ -71,47 +71,52 @@ From the [GitHub release](https://github.com/lilaccamera/lilaccamera/releases/la
 **What the zip changes**, all in `/system`, nothing in vendor files, SELinux settings or the bootloader:
 
 - **Adds** the bridge: `priv-app/LilacSonyBridge`.
-- **Replaces** the ROM's `app/ImageProcessorPermission` with Lilac's copy. It lets Sony's Camera **and** the bridge use Sony's slow-motion service; on its own the ROM allows only Sony's Camera. Sony's Camera keeps working.
+- **Replaces** the ROM's `app/ImageProcessorPermission` with Lilac's copy ([why](#why-the-permission-swap)). Sony's Camera keeps working.
 - **Saves** the ROM's copy in `etc/lilac-backup`, for removal.
 - **Adds** `addon.d/70-lilac-sonybridge.sh`, so ROM updates keep all this.
+
+<a id="why-the-permission-swap"></a>
+
+??? info "Why the zip swaps a permission package"
+    Sony's slow-motion service only answers apps that hold one permission. From LineageOS build 20261206, a small package in the ROM grants it only to apps signed with the ROM's key, which means Sony's Camera alone, so the bridge is turned away. Lilac's copy of that package grants it to apps signed with the ROM's key **or** this project's release key: Sony's Camera and the bridge, nothing else. Only privileged system apps can reach the service anyway.
 
 ## Remove
 
 Flash `LilacSonyBridge-uninstall.zip` the same way and reboot. It puts the ROM's own package back and deletes everything above. Lilac keeps working; the Slow-mo switch, the extra frame rates, Steady and Active, and the Lilac Camera entry for other apps disappear.
 
-## Legacy: the adb script
+??? note "Legacy: the adb script (ROM builds before December 2026)"
+    **Does not work on LineageOS builds from December 2026.**
 
-!!! danger "Does not work on LineageOS builds from December 2026"
     From build 20261206 on, the ROM lets only Sony's Camera use the slow-motion service, and the script cannot change that: use the recovery zip. The script only works on builds up to 20261116, with `LilacSonyBridge.apk` and `bridge.sh` from Lilac **0.3.0 or earlier**; newer bridges rely on the zip for that permission.
 
-You need **USB debugging** and **Rooted debugging** (Settings › System › Developer options; only on userdebug builds such as sunplex07's). The script writes to the system partition and **reboots the phone**. It adds one folder, `/system/priv-app/LilacSonyBridge`, and nothing else.
+    You need **USB debugging** and **Rooted debugging** (Settings › System › Developer options; only on userdebug builds such as sunplex07's). The script writes to the system partition and **reboots the phone**. It adds one folder, `/system/priv-app/LilacSonyBridge`, and nothing else.
 
-1. **Check the phone** (nothing is changed): `bash bridge.sh check`. It reports `cacao: found` (Sony's slow-motion service) and `raw19 shim: found` (the RAW shim Pro mode needs).
-2. **Install**, naming the downloaded APK: `bash bridge.sh install LilacSonyBridge.apk`. The script checks the phone again, copies the APK into place and reboots.
-3. **Check again** after the reboot: the package line shows `/system/priv-app/LilacSonyBridge/` and the flags `PRIVILEGED`; the request forwarder line says `on` once Lilac is installed and opened.
-4. **Undo:** `bash bridge.sh uninstall` deletes the folder and reboots.
+    1. **Check the phone** (nothing is changed): `bash bridge.sh check`. It reports `cacao: found` (Sony's slow-motion service) and `raw19 shim: found` (the RAW shim Pro mode needs).
+    2. **Install**, naming the downloaded APK: `bash bridge.sh install LilacSonyBridge.apk`. The script checks the phone again, copies the APK into place and reboots.
+    3. **Check again** after the reboot: the package line shows `/system/priv-app/LilacSonyBridge/` and the flags `PRIVILEGED`; the request forwarder line says `on` once Lilac is installed and opened.
+    4. **Undo:** `bash bridge.sh uninstall` deletes the folder and reboots.
 
-If you built from source, use `sonybridge/tools/bridge.sh` and your own `sonybridge-debug.apk` with a debug-signed Lilac.
+    If you built from source, use `sonybridge/tools/bridge.sh` and your own `sonybridge-debug.apk` with a debug-signed Lilac.
 
-### Without adb: a root file browser
+    **Without adb: a root file browser**
 
-If you have root on the phone but not rooted adb, you can do by hand what `bridge.sh install` does, with the same limits. This has not been tried on the phone.
+    If you have root on the phone but not rooted adb, you can do by hand what `bridge.sh install` does, with the same limits. This has not been tried on the phone.
 
-- **Prepare:** download `LilacSonyBridge.apk` as above. A copy of the bridge installed as a normal app hides the system copy, so uninstall it first if you have one (Settings › Apps).
-- **Check the ROM:** these files must exist, `/system/lib64/libcacao_client.so` and `/system/lib64/libimageprocessorjni.so` (Sony's slow-motion service) and `/vendor/lib/hw/camera.lilac-real.so` (the RAW shim, only for Pro).
-- **Unlock:** in the file browser, give it root and mount `/system` read-write (most have a switch for this).
-- **Place:** create the folder `/system/priv-app/LilacSonyBridge` and copy the APK into it under exactly the name `LilacSonyBridge.apk`.
-- **Permissions:** set the file's permissions to `rw-r--r--` (644), owned by root. The script also sets the SELinux label `u:object_r:system_file:s0`, which a file browser cannot; a file made inside that folder normally gets it anyway. If the bridge does not work after the reboot, check the label first (`ls -Z`).
-- **Reboot:** mount `/system` read-only again if the browser asks, then **reboot**. Android picks up system apps only at boot.
-- **Check:** run the checks in step 3 of the script with normal adb, or look for **Lilac Sony Bridge** in Settings › Apps with system apps shown. Then do step 4.
+    - **Prepare:** download `LilacSonyBridge.apk` as above. A copy of the bridge installed as a normal app hides the system copy, so uninstall it first if you have one (Settings › Apps).
+    - **Check the ROM:** these files must exist, `/system/lib64/libcacao_client.so` and `/system/lib64/libimageprocessorjni.so` (Sony's slow-motion service) and `/vendor/lib/hw/camera.lilac-real.so` (the RAW shim, only for Pro).
+    - **Unlock:** in the file browser, give it root and mount `/system` read-write (most have a switch for this).
+    - **Place:** create the folder `/system/priv-app/LilacSonyBridge` and copy the APK into it under exactly the name `LilacSonyBridge.apk`.
+    - **Permissions:** set the file's permissions to `rw-r--r--` (644), owned by root. The script also sets the SELinux label `u:object_r:system_file:s0`, which a file browser cannot; a file made inside that folder normally gets it anyway. If the bridge does not work after the reboot, check the label first (`ls -Z`).
+    - **Reboot:** mount `/system` read-only again if the browser asks, then **reboot**. Android picks up system apps only at boot.
+    - **Check:** run the checks in step 3 of the script with normal adb, or look for **Lilac Sony Bridge** in Settings › Apps with system apps shown. Then look for the Slow-mo switch as in step 3 of [Install](#install).
 
-### What the script's warnings mean
+    **What the script's warnings mean**
 
-**`cacao: missing … Slow motion will not work without it.`**
-:   The ROM does not have Sony's slow-motion service or its libraries. The bridge cannot help on this ROM; the script asks `Install anyway? [y/N]` and stops unless you type `y`.
+    **`cacao: missing … Slow motion will not work without it.`**
+    :   The ROM does not have Sony's slow-motion service or its libraries. The bridge cannot help on this ROM; the script asks `Install anyway? [y/N]` and stops unless you type `y`.
 
-**`raw19 shim: missing … Pro mode needs it for RAW.`**
-:   The ROM has no RAW shim. Slow motion does not need it, but Pro mode will not be available. Type `y` to install anyway.
+    **`raw19 shim: missing … Pro mode needs it for RAW.`**
+    :   The ROM has no RAW shim. Slow motion does not need it, but Pro mode will not be available. Type `y` to install anyway.
 
-**`Could not check the phone; nothing was changed.`**
-:   adb could not reach the phone. Check the cable, USB debugging and Rooted debugging, then try again. The script never reports "missing" when it simply could not check.
+    **`Could not check the phone; nothing was changed.`**
+    :   adb could not reach the phone. Check the cable, USB debugging and Rooted debugging, then try again. The script never reports "missing" when it simply could not check.

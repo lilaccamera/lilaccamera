@@ -71,7 +71,7 @@ The [user guide](https://lilaccamera.github.io/) explains what Lilac does differ
 
 - **How Lilac works:** [Sony camera features](https://lilaccamera.github.io/user/hardware/), [how a picture is made](https://lilaccamera.github.io/user/how-pictures-are-made/), [built for a small screen](https://lilaccamera.github.io/user/small-screen/), [focus and faces](https://lilaccamera.github.io/user/focus/), [optimizations and tweaks](https://lilaccamera.github.io/user/optimizations/)
 - **Using Lilac:** [getting started](https://lilaccamera.github.io/user/getting-started/), [Photo and Night](https://lilaccamera.github.io/user/photo-mode/), [Pro](https://lilaccamera.github.io/user/pro-mode/), [HDR](https://lilaccamera.github.io/user/hdr/), [Portrait](https://lilaccamera.github.io/user/portrait/), [Video](https://lilaccamera.github.io/user/video/), [Gallery and viewer](https://lilaccamera.github.io/user/gallery/), [Editor](https://lilaccamera.github.io/user/editor/), [Troubleshooting](https://lilaccamera.github.io/user/troubleshooting/)
-- **Testers and ROMs:** [Sony bridge](https://lilaccamera.github.io/bridge/install/) (recovery zip; the adb script only for ROM builds before December 2026), [ROM integration](https://lilaccamera.github.io/rom/integration/)
+- **Testers and ROMs:** [Sony bridge](https://lilaccamera.github.io/bridge/install/) (recovery zip), [ROM integration](https://lilaccamera.github.io/rom/integration/)
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -102,7 +102,7 @@ GitHub Actions builds and signs every release; nothing is uploaded by hand.
 1. **Set the version** in `app/build.gradle.kts`: raise `versionCode` by one (betas too, or the update will not install) and set `versionName`, for example `0.2.0` for a stable release or `0.2.0-beta.1` for a beta. Commit and push to `main`.
 2. **Draft a release** on GitHub with the tag `v` plus the version name (`v0.2.0`, `v0.2.0-beta.1`), targeting `main`. Tick **Set as a pre-release** for a beta, and only for a beta.
 3. **Publish it.** The *Release APKs* workflow attaches the files after about 15 minutes:
-    - a stable release: `LilacCamera.apk`, `LilacSonyBridge.apk`, `LilacSonyBridge-install.zip`, `LilacSonyBridge-uninstall.zip` and `bridge.sh`;
+    - a stable release: `LilacCamera.apk`, `LilacSonyBridge.apk`, `LilacSonyBridge-install.zip`, and `LilacSonyBridge-uninstall.zip`;
     - a pre-release: `LilacBeta.apk` and the same bridge files.
 
     It stops with an error if the tag does not match the version name, or if the pre-release tick does not match the version (a suffix means beta).
