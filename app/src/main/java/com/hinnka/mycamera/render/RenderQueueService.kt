@@ -629,8 +629,12 @@ class RenderQueueService : Service() {
                 .setContentIntent(openAppIntent(context))
                 .setAutoCancel(true)
                 .setCategory(NotificationCompat.CATEGORY_ERROR)
-                // shortcut: the LED only blinks evenly, so "two short blinks" is one short blink a second.
-                .addExtras(NotificationLed.forcedLight(NotificationLed.AMBER, 150, 850))
+                .apply {
+                    // shortcut: the LED only blinks evenly, so "two short blinks" is one short blink a second.
+                    if (NotificationLed.Feature.RENDER_FAILED !in NotificationLed.disabledFeatures(context)) {
+                        addExtras(NotificationLed.forcedLight(NotificationLed.AMBER, 150, 850))
+                    }
+                }
                 .build()
             manager.notify(FAILED_NOTIFICATION_ID, notification)
         }

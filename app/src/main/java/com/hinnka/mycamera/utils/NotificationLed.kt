@@ -20,28 +20,44 @@ import com.hinnka.mycamera.R
  */
 class NotificationLed(context: Context, private val id: Int) {
 
+    /** What the user can turn the light on or off for, in Settings. */
+    enum class Feature(val label: Int) {
+        RECORDING(R.string.notification_led_recording),
+        SLOW_MOTION(R.string.notification_led_slow_motion),
+        HEAT(R.string.notification_led_heat),
+        STORAGE(R.string.notification_led_storage),
+        SELF_TIMER(R.string.notification_led_self_timer),
+        HOLD_STILL(R.string.notification_led_hold_still),
+        PROCESSING(R.string.notification_led_processing),
+        RENDER_FAILED(R.string.notification_led_render_failed),
+    }
+
     /** In priority order: the first active light is the one shown. */
-    enum class Light(val color: Int, val onMs: Int, val offMs: Int) {
-        OVERHEATING(AMBER, 250, 250),
-        STORAGE_LOW(AMBER, 500, 1500),
-        SLOW_MOTION_BURST(MAGENTA, 125, 125),
-        SLOW_MOTION_ARMED(MAGENTA, 1, 0),
-        RECORDING(RED, 500, 1500),
-        RECORDING_PAUSED(0xFF300000.toInt(), 1, 0),
-        TIMER(ORANGE, 500, 500),
-        TIMER_LAST_SECONDS(ORANGE, 125, 125),
-        HOLD_STILL(WHITE, 1, 0),
-        PROCESSING(BLUE, 200, 2800),
+    enum class Light(val color: Int, val onMs: Int, val offMs: Int, val feature: Feature) {
+        OVERHEATING(AMBER, 250, 250, Feature.HEAT),
+        STORAGE_LOW(AMBER, 500, 1500, Feature.STORAGE),
+        SLOW_MOTION_BURST(MAGENTA, 125, 125, Feature.SLOW_MOTION),
+        SLOW_MOTION_ARMED(MAGENTA, 1, 0, Feature.SLOW_MOTION),
+        RECORDING(RED, 500, 1500, Feature.RECORDING),
+        RECORDING_PAUSED(0xFF300000.toInt(), 1, 0, Feature.RECORDING),
+        TIMER(ORANGE, 500, 500, Feature.SELF_TIMER),
+        TIMER_LAST_SECONDS(ORANGE, 125, 125, Feature.SELF_TIMER),
+        HOLD_STILL(WHITE, 1, 0, Feature.HOLD_STILL),
+        PROCESSING(BLUE, 200, 2800, Feature.PROCESSING),
     }
 
     private val appContext = context.applicationContext
     private val manager = appContext.getSystemService(NotificationManager::class.java)
     private var shown: Light? = null
 
-    /** Shows the highest-priority light of [active], or turns the LED off when none is. */
-    fun show(active: Collection<Light>) = show(active.minByOrNull { it.ordinal })
+    /** Shows the highest-priority light of [active] the user has not turned off, or turns the LED off. */
+    fun show(active: Collection<Light>) {
+        val off = disabledFeatures(appContext)
+        show(active.filter { it.feature !in off }.minByOrNull { it.ordinal })
+    }
 
     fun show(light: Light?) {
+        if (light != null && light.feature in disabledFeatures(appContext)) return show(null)
         if (light == shown) return
         shown = light
         if (light == null) {
@@ -82,6 +98,18 @@ class NotificationLed(context: Context, private val id: Int) {
                     lightColor = RED
                 }
             )
+        }
+
+        // A file, not the DataStore settings: the render queue's process reads it too.
+        private fun disabledFile(context: Context) = java.io.File(context.filesDir, "notification_led_off")
+
+        /** Features whose light the user turned off; all are on by default. */
+        fun disabledFeatures(context: Context): Set<Feature> =
+            runCatching { disabledFile(context).readLines() }.getOrDefault(emptyList())
+                .mapNotNull { name -> Feature.entries.firstOrNull { it.name == name } }.toSet()
+
+        fun setDisabledFeatures(context: Context, off: Set<Feature>) {
+            disabledFile(context).writeText(off.joinToString("\n") { it.name })
         }
 
         /** LineageOS's forced light; on 1 ms and off 0 ms is steady. */
