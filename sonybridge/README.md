@@ -102,7 +102,9 @@ frame, its stamp in the file and its arrival time (elapsed realtime). `SlowMotio
 - fill everything else with silent AAC frames. A hole in the sound track made the gallery's player stall where
   the burst starts, because players take the sound as their clock.
 
-## Installing the bridge (needs `adb root`, a userdebug ROM)
+## Installing the bridge with adb (legacy and development)
+
+Users install the bridge with the recovery zip (below). `bridge.sh` only pushes the bridge: from ROM build 20261206 the bridge also needs the zip's permission package, so on those builds the script alone gives no slow motion, 60/120 fps or Sony stabilisation (the request forwarder still works). It needs `adb root` (a userdebug ROM).
 
 ```bash
 ./gradlew :sonybridge:assembleDebug              # signed with the debug key; use assembleRelease for the release key
