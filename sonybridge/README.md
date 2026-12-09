@@ -127,7 +127,8 @@ Install a Lilac build beside the others for testing with `-PdebugIdSuffix=slowmo
 ## Recovery zip (LineageOS recovery)
 
 `tools/make-zips.sh` builds two flashable zips from release-signed APKs; the user guide (`guide/bridge/install.md`)
-covers flashing them.
+covers flashing them. The release workflow (`.github/workflows/release.yml`) builds and attaches both zips to every
+published release; to build them by hand:
 
 ```bash
 ./gradlew :sonybridge:assembleRelease :sonypermission:assembleRelease   # unsigned without RELEASE_* properties

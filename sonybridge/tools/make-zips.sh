@@ -17,7 +17,7 @@ echo "both signed by $CB"
 
 STAMP=$(date -u +%Y-%m-%dT%H:%M:%S)   # the date the zip gives the files it writes
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p "$OUT"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 zipdir() { # zipdir <name> <update-binary body>; the stage folder $T/$1 already holds its system files
   mkdir -p "$T/$1/META-INF/com/google/android" "$T/$1/META-INF/com/android"
   { echo '#!/sbin/sh'; echo "STAMP=$STAMP"; cat "$HERE/zip/common.sh" "$HERE/zip/$2"; } > "$T/$1/META-INF/com/google/android/update-binary"

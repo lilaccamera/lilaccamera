@@ -3,7 +3,8 @@ name: Release APKs
 # Builds Lilac and the slow-motion bridge for every published release and attaches them,
 # signed with the project's release key. A full release carries LilacCamera.apk
 # (io.github.lilaccamera, the one ROMs ship as it is); a pre-release carries LilacBeta.apk
-# (io.github.lilaccamera.beta, which installs beside it). Both carry the bridge and bridge.sh.
+# (io.github.lilaccamera.beta, which installs beside it). Both carry the bridge, bridge.sh and the bridge's
+# recovery zips (install and uninstall, built by sonybridge/tools/make-zips.sh).
 on:
   release:
     types: [published]
@@ -55,17 +56,19 @@ jobs:
           BETA: ${{ steps.kind.outputs.beta }}
         run: |
           if [ -z "$RELEASE_KEYSTORE" ]; then echo "::error::The RELEASE_KEYSTORE secret is missing"; exit 1; fi
-          # RELEASE_STORE_FILE resolves against :app's folder in :app and against the root in :sonybridge
+          # RELEASE_STORE_FILE resolves against :app's folder in :app and against the root in :sonybridge and :sonypermission
           printf '%s' "$RELEASE_KEYSTORE" | base64 --decode > release.keystore
           cp release.keystore app/release.keystore
           beta_flag=""; name=LilacCamera.apk
           if [ "$BETA" = true ]; then beta_flag=-Pbeta; name=LilacBeta.apk; fi
-          ./gradlew :app:assembleDefaultRelease :sonybridge:assembleRelease $beta_flag --console=plain
+          ./gradlew :app:assembleDefaultRelease :sonybridge:assembleRelease :sonypermission:assembleRelease $beta_flag --console=plain
           rm release.keystore app/release.keystore
           mkdir out
           cp app/build/outputs/apk/default/release/app-default-release.apk "out/$name"
           cp sonybridge/build/outputs/apk/release/sonybridge-release.apk out/LilacSonyBridge.apk
           cp sonybridge/tools/bridge.sh out/bridge.sh
+          sonybridge/tools/make-zips.sh out/LilacSonyBridge.apk \
+            sonypermission/build/outputs/apk/release/sonypermission-release.apk out
 
       - env:
           GH_TOKEN: ${{ github.token }}
