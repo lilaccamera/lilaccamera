@@ -1768,7 +1768,8 @@
     <string name="notification_led_self_timer">Self-timer (orange)</string>
     <string name="notification_led_smile">Smile shutter (green, brighter as the smile grows; white flash at each shot)</string>
     <string name="notification_led_hold_still">Hold still during multi-frame shots (white)</string>
-    <string name="notification_led_processing">Processing while the app is closed (blue)</string>
+    <string name="notification_led_processing">Processing while the app is closed (lilac, breathing)</string>
+    <string name="notification_led_gallery_processing">Processing while viewing photos (lilac, breathing)</string>
     <string name="notification_led_render_failed">Processing failed (amber)</string>
     <string name="render_failed_text">Nothing is lost: the RAW file is kept. You can try again from the gallery.</string>
     <plurals name="render_failed_title">

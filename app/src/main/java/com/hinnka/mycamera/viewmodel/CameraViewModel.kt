@@ -1877,10 +1877,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var smileFlashUntil = 0L
     private val stacksInFlight = MutableStateFlow(0)
     private val appInView = MutableStateFlow(true)
+    private val viewingPhotos = MutableStateFlow(false)
 
     /** The activity is started (seen) or stopped, which includes the screen going off. */
     fun setAppInView(inView: Boolean) {
         appInView.value = inView
+    }
+
+    /** The gallery or a photo is the screen shown, for the processing light while viewing photos. */
+    fun setViewingPhotos(viewing: Boolean) {
+        viewingPhotos.value = viewing
+    }
+
+    /** The processing light: Photo stacks merging here or Pro photos rendering in `:queue`. */
+    private val processingLights = combine(
+        stacksInFlight, RenderQueue.status.map { it.running }.distinctUntilChanged(), viewingPhotos, appInView,
+    ) { stacks, rendering, photos, inView ->
+        when {
+            // Out of sight; while `:queue` renders it shows this light itself.
+            !inView -> if (stacks > 0 && !rendering) setOf(NotificationLed.Light.PROCESSING) else emptySet()
+            photos && (stacks > 0 || rendering) -> setOf(NotificationLed.Light.PROCESSING_IN_GALLERY)
+            else -> emptySet()
+        }
     }
 
     /** The screen's storage reading while recording: nearly full or not. */
@@ -1936,10 +1954,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }.distinctUntilChanged()
-                combine(state, recordingStorageLow, stacksInFlight, appInView, combine(smileMeter, smileShots, ::Pair)) {
-                        s, storageLow, stacks, inView, (meter, _) ->
-                    // Photo stacks still merging: the processing light, once the app is out of sight.
-                    val processing = if (stacks > 0 && !inView) setOf(NotificationLed.Light.PROCESSING) else emptySet()
+                combine(state, recordingStorageLow, processingLights, combine(smileMeter, smileShots, ::Pair)) {
+                        s, storageLow, processing, (meter, _) ->
                     val smile = if (meter != null) setOf(NotificationLed.Light.SMILE_METER) else emptySet()
                     Triple(cameraLights(s, storageLow) + processing + smile, s.countdownValue == 1, meter ?: 0f)
                 }
