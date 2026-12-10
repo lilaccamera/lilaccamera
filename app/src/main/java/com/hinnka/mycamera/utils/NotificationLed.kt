@@ -118,12 +118,16 @@ class NotificationLed(context: Context, private val id: Int) {
         const val WHITE = 0xFFFFFFFF.toInt()
         const val BLUE = 0xFF0000FF.toInt()
         const val GREEN = 0xFF00FF00.toInt()
-        /** The app's name colour; little green, which the LED shows far brighter than red or blue. */
-        const val LILAC = 0xFFB048FF.toInt()
+        /** The app's name colour, red and blue only: any green turns the LED whitish. */
+        const val LILAC = 0xFF9000FF.toInt()
 
-        /** One breath is [BREATH_STEPS] ticks: 4 s, and 2.5 posts a second, within Android's 5 per app. */
-        private const val BREATH_TICK_MS = 400L
-        private const val BREATH_STEPS = 10
+        /**
+         * One breath is [BREATH_STEPS] ticks: 6 s at 4 posts a second. Android drops an app's posts above
+         * about 5 a second, including the render queue's progress notice, so smaller steps come from a
+         * slower breath rather than faster ticks.
+         */
+        private const val BREATH_TICK_MS = 250L
+        private const val BREATH_STEPS = 24
 
         /** Dim to full and back; squared, as the eye sees small steps at the dark end. */
         private fun breathLevel(step: Int): Float {
