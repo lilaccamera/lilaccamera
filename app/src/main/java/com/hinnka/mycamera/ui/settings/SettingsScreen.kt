@@ -723,6 +723,8 @@ fun SettingsScreen(
 
     val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
     val isHdrSettingsSupported = remember { Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !DeviceUtil.isHarmonyOS }
+    // MainActivity applies HDR Display only on a screen that reports HDR, so elsewhere the switch would do nothing.
+    val isScreenHdrSupported = isHdrSettingsSupported && androidx.compose.ui.platform.LocalConfiguration.current.isScreenHdr
     val isHeicExportSupported = remember { HeicExportEncoder.isSupported }
     val isJpeg444ExportSupported = remember { Jpeg444ExportEncoder.isSupported }
     val photoSavePathOptions = PhotoSavePath.entries.toList()
@@ -1182,10 +1184,8 @@ fun SettingsScreen(
                         if (!state.isP010Supported) add(R.string.settings_use_p010)
                         if (!state.isP3Supported) add(R.string.settings_use_p3_color_space)
                         if (availableRawNoiseProfiles.isEmpty()) add(R.string.raw_noise_profile_title)
-                        if (!isHdrSettingsSupported) {
-                            add(R.string.settings_ultra_hdr_gain_map)
-                            add(R.string.settings_screen_hdr)
-                        }
+                        if (!isHdrSettingsSupported) add(R.string.settings_ultra_hdr_gain_map)
+                        if (!isScreenHdrSupported) add(R.string.settings_screen_hdr)
                         if (mainCameraIdOptions.size <= 1) add(R.string.settings_main_camera_id)
                         if (macroCameraIdOptions.size <= 1) add(R.string.settings_macro_camera_id)
                         if (!AppUpdateManager.updatesEnabled) add(R.string.settings_check_update)
@@ -2718,7 +2718,7 @@ fun SettingsScreen(
                             }
                         )
 
-                        if (isHdrSettingsSupported) {
+                        if (isScreenHdrSupported) {
                             SettingsRowDivider()
 
                             SwitchSettingItem(
