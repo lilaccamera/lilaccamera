@@ -1189,6 +1189,13 @@ fun SettingsScreen(
                         if (mainCameraIdOptions.size <= 1) add(R.string.settings_main_camera_id)
                         if (macroCameraIdOptions.size <= 1) add(R.string.settings_macro_camera_id)
                         if (!AppUpdateManager.updatesEnabled) add(R.string.settings_check_update)
+                        if (com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings) {
+                            add(R.string.settings_add_isz_lens)
+                            add(R.string.settings_logical_multi_camera_discovery)
+                            add(R.string.settings_logical_camera_binding_whitelist)
+                            add(R.string.settings_custom_lens_ids)
+                            add(R.string.settings_lens_id_blacklist)
+                        }
                     },
                     offParents = buildSet {
                         if (!showGrid) add(R.string.settings_grid_lines)
@@ -1421,16 +1428,18 @@ fun SettingsScreen(
                             }
                         )
 
-                        SettingsRowDivider()
+                        if (!com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings) {
+                            SettingsRowDivider()
 
-                        NavigationSettingItem(
-                            title = stringResource(R.string.settings_add_isz_lens),
-                            description = stringResource(
-                                R.string.settings_add_isz_lens_description,
-                                iszLensConfigs.size
-                            ),
-                            onClick = { showAddIszLensDialog = true }
-                        )
+                            NavigationSettingItem(
+                                title = stringResource(R.string.settings_add_isz_lens),
+                                description = stringResource(
+                                    R.string.settings_add_isz_lens_description,
+                                    iszLensConfigs.size
+                                ),
+                                onClick = { showAddIszLensDialog = true }
+                            )
+                        }
 
                         SettingsRowDivider()
 
@@ -1460,44 +1469,50 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(24.dp))
 
+                    val hidesLensDiscovery = com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings
                     SettingsSection(
-                        title = stringResource(R.string.settings_focus_lens_group_lens_discovery)
+                        title = stringResource(
+                            if (hidesLensDiscovery) R.string.settings_focus_lens_group_camera2_extensions
+                            else R.string.settings_focus_lens_group_lens_discovery
+                        )
                     ) {
-                        SwitchSettingItem(
-                            title = stringResource(R.string.settings_logical_multi_camera_discovery),
-                            description = stringResource(R.string.settings_logical_multi_camera_discovery_description),
-                            checked = enableLogicalMultiCameraDiscovery,
-                            onCheckedChange = { enableLogicalMultiCameraDiscovery = it }
-                        )
+                        if (!hidesLensDiscovery) {
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_logical_multi_camera_discovery),
+                                description = stringResource(R.string.settings_logical_multi_camera_discovery_description),
+                                checked = enableLogicalMultiCameraDiscovery,
+                                onCheckedChange = { enableLogicalMultiCameraDiscovery = it }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_logical_camera_binding_whitelist),
-                            description = stringResource(R.string.settings_logical_camera_binding_whitelist_description),
-                            value = logicalCameraBindingWhitelist.joinToString(","),
-                            onValueChange = { viewModel.setLogicalCameraBindingWhitelist(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_logical_camera_binding_whitelist),
+                                description = stringResource(R.string.settings_logical_camera_binding_whitelist_description),
+                                value = logicalCameraBindingWhitelist.joinToString(","),
+                                onValueChange = { viewModel.setLogicalCameraBindingWhitelist(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_custom_lens_ids),
-                            description = stringResource(R.string.settings_custom_lens_ids_description),
-                            value = customLensIds.joinToString(","),
-                            onValueChange = { viewModel.setCustomLensIds(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_custom_lens_ids),
+                                description = stringResource(R.string.settings_custom_lens_ids_description),
+                                value = customLensIds.joinToString(","),
+                                onValueChange = { viewModel.setCustomLensIds(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_lens_id_blacklist),
-                            description = stringResource(R.string.settings_lens_id_blacklist_description),
-                            value = lensIdBlacklist.joinToString(","),
-                            onValueChange = { viewModel.setLensIdBlacklist(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_lens_id_blacklist),
+                                description = stringResource(R.string.settings_lens_id_blacklist_description),
+                                value = lensIdBlacklist.joinToString(","),
+                                onValueChange = { viewModel.setLensIdBlacklist(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
+                        }
 
                         NavigationSettingItem(
                             title = stringResource(R.string.settings_custom_vendor_keys),
