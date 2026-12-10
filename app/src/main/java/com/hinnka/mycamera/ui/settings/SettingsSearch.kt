@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.R
+import com.hinnka.mycamera.camera.DeviceQuirks
 import com.hinnka.mycamera.ui.icons.AppIcons
 
 /**
@@ -201,7 +202,9 @@ internal val SETTINGS_INDEX: List<SettingsEntry> = buildList {
             row(g, s, R.string.settings_logical_camera_binding_whitelist)
             row(g, s, R.string.settings_custom_lens_ids)
             row(g, s, R.string.settings_lens_id_blacklist)
-            row(g, s, R.string.settings_custom_vendor_keys)
+            // Alone under its own title where the discovery rows are hidden.
+            row(g, if (DeviceQuirks.hidesMultiLensSettings) R.string.settings_focus_lens_group_camera2_extensions else s,
+                R.string.settings_custom_vendor_keys)
         }
     }
     SettingsGroup.SETUP.let { g ->

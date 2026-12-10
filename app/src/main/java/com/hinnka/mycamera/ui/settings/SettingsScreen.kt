@@ -723,6 +723,8 @@ fun SettingsScreen(
 
     val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
     val isHdrSettingsSupported = remember { Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !DeviceUtil.isHarmonyOS }
+    // MainActivity applies HDR Display only on a screen that reports HDR, so elsewhere the switch would do nothing.
+    val isScreenHdrSupported = isHdrSettingsSupported && androidx.compose.ui.platform.LocalConfiguration.current.isScreenHdr
     val isHeicExportSupported = remember { HeicExportEncoder.isSupported }
     val isJpeg444ExportSupported = remember { Jpeg444ExportEncoder.isSupported }
     val photoSavePathOptions = PhotoSavePath.entries.toList()
@@ -1182,13 +1184,18 @@ fun SettingsScreen(
                         if (!state.isP010Supported) add(R.string.settings_use_p010)
                         if (!state.isP3Supported) add(R.string.settings_use_p3_color_space)
                         if (availableRawNoiseProfiles.isEmpty()) add(R.string.raw_noise_profile_title)
-                        if (!isHdrSettingsSupported) {
-                            add(R.string.settings_ultra_hdr_gain_map)
-                            add(R.string.settings_screen_hdr)
-                        }
+                        if (!isHdrSettingsSupported) add(R.string.settings_ultra_hdr_gain_map)
+                        if (!isScreenHdrSupported) add(R.string.settings_screen_hdr)
                         if (mainCameraIdOptions.size <= 1) add(R.string.settings_main_camera_id)
                         if (macroCameraIdOptions.size <= 1) add(R.string.settings_macro_camera_id)
                         if (!AppUpdateManager.updatesEnabled) add(R.string.settings_check_update)
+                        if (com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings) {
+                            add(R.string.settings_add_isz_lens)
+                            add(R.string.settings_logical_multi_camera_discovery)
+                            add(R.string.settings_logical_camera_binding_whitelist)
+                            add(R.string.settings_custom_lens_ids)
+                            add(R.string.settings_lens_id_blacklist)
+                        }
                     },
                     offParents = buildSet {
                         if (!showGrid) add(R.string.settings_grid_lines)
@@ -1421,16 +1428,18 @@ fun SettingsScreen(
                             }
                         )
 
-                        SettingsRowDivider()
+                        if (!com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings) {
+                            SettingsRowDivider()
 
-                        NavigationSettingItem(
-                            title = stringResource(R.string.settings_add_isz_lens),
-                            description = stringResource(
-                                R.string.settings_add_isz_lens_description,
-                                iszLensConfigs.size
-                            ),
-                            onClick = { showAddIszLensDialog = true }
-                        )
+                            NavigationSettingItem(
+                                title = stringResource(R.string.settings_add_isz_lens),
+                                description = stringResource(
+                                    R.string.settings_add_isz_lens_description,
+                                    iszLensConfigs.size
+                                ),
+                                onClick = { showAddIszLensDialog = true }
+                            )
+                        }
 
                         SettingsRowDivider()
 
@@ -1460,44 +1469,50 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(24.dp))
 
+                    val hidesLensDiscovery = com.hinnka.mycamera.camera.DeviceQuirks.hidesMultiLensSettings
                     SettingsSection(
-                        title = stringResource(R.string.settings_focus_lens_group_lens_discovery)
+                        title = stringResource(
+                            if (hidesLensDiscovery) R.string.settings_focus_lens_group_camera2_extensions
+                            else R.string.settings_focus_lens_group_lens_discovery
+                        )
                     ) {
-                        SwitchSettingItem(
-                            title = stringResource(R.string.settings_logical_multi_camera_discovery),
-                            description = stringResource(R.string.settings_logical_multi_camera_discovery_description),
-                            checked = enableLogicalMultiCameraDiscovery,
-                            onCheckedChange = { enableLogicalMultiCameraDiscovery = it }
-                        )
+                        if (!hidesLensDiscovery) {
+                            SwitchSettingItem(
+                                title = stringResource(R.string.settings_logical_multi_camera_discovery),
+                                description = stringResource(R.string.settings_logical_multi_camera_discovery_description),
+                                checked = enableLogicalMultiCameraDiscovery,
+                                onCheckedChange = { enableLogicalMultiCameraDiscovery = it }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_logical_camera_binding_whitelist),
-                            description = stringResource(R.string.settings_logical_camera_binding_whitelist_description),
-                            value = logicalCameraBindingWhitelist.joinToString(","),
-                            onValueChange = { viewModel.setLogicalCameraBindingWhitelist(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_logical_camera_binding_whitelist),
+                                description = stringResource(R.string.settings_logical_camera_binding_whitelist_description),
+                                value = logicalCameraBindingWhitelist.joinToString(","),
+                                onValueChange = { viewModel.setLogicalCameraBindingWhitelist(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_custom_lens_ids),
-                            description = stringResource(R.string.settings_custom_lens_ids_description),
-                            value = customLensIds.joinToString(","),
-                            onValueChange = { viewModel.setCustomLensIds(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_custom_lens_ids),
+                                description = stringResource(R.string.settings_custom_lens_ids_description),
+                                value = customLensIds.joinToString(","),
+                                onValueChange = { viewModel.setCustomLensIds(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
 
-                        TextInputSettingItem(
-                            title = stringResource(R.string.settings_lens_id_blacklist),
-                            description = stringResource(R.string.settings_lens_id_blacklist_description),
-                            value = lensIdBlacklist.joinToString(","),
-                            onValueChange = { viewModel.setLensIdBlacklist(it) }
-                        )
+                            TextInputSettingItem(
+                                title = stringResource(R.string.settings_lens_id_blacklist),
+                                description = stringResource(R.string.settings_lens_id_blacklist_description),
+                                value = lensIdBlacklist.joinToString(","),
+                                onValueChange = { viewModel.setLensIdBlacklist(it) }
+                            )
 
-                        SettingsRowDivider()
+                            SettingsRowDivider()
+                        }
 
                         NavigationSettingItem(
                             title = stringResource(R.string.settings_custom_vendor_keys),
@@ -1716,7 +1731,7 @@ fun SettingsScreen(
                                 NoiseReductionLevel.HIGH_QUALITY to stringResource(R.string.settings_nr_level_high_quality),
                                 NoiseReductionLevel.ZERO_SHUTTER_LAG to stringResource(R.string.settings_nr_level_zsl),
                                 NoiseReductionLevel.MINIMAL to stringResource(R.string.settings_nr_level_minimal)
-                            ),
+                            ).supportedLevels(videoNrLevel, state.availableNrModes, ::noiseReductionMode),
                             currentLevel = videoNrLevel,
                             onLevelSelected = { videoNrLevel = it }
                         )
@@ -1731,7 +1746,7 @@ fun SettingsScreen(
                                 1 to stringResource(R.string.settings_nr_level_fast),
                                 2 to stringResource(R.string.settings_nr_level_high_quality),
                                 3 to stringResource(R.string.settings_nr_level_zsl)
-                            ),
+                            ).supportedLevels(videoEdgeLevel, state.availableEdgeModes) { it },
                             currentLevel = videoEdgeLevel,
                             onLevelSelected = { videoEdgeLevel = it }
                         )
@@ -2024,7 +2039,7 @@ fun SettingsScreen(
                                 NoiseReductionLevel.HIGH_QUALITY to stringResource(R.string.settings_nr_level_high_quality),
                                 NoiseReductionLevel.ZERO_SHUTTER_LAG to stringResource(R.string.settings_nr_level_zsl),
                                 NoiseReductionLevel.MINIMAL to stringResource(R.string.settings_nr_level_minimal)
-                            ),
+                            ).supportedLevels(nrLevel, state.availableNrModes, ::noiseReductionMode),
                             currentLevel = nrLevel,
                             onLevelSelected = { nrLevel = it }
                         )
@@ -2039,7 +2054,7 @@ fun SettingsScreen(
                                 1 to stringResource(R.string.settings_nr_level_fast),
                                 2 to stringResource(R.string.settings_nr_level_high_quality),
                                 3 to stringResource(R.string.settings_nr_level_zsl)
-                            ),
+                            ).supportedLevels(edgeLevel, state.availableEdgeModes) { it },
                             currentLevel = edgeLevel,
                             onLevelSelected = { edgeLevel = it }
                         )
@@ -2703,7 +2718,7 @@ fun SettingsScreen(
                             }
                         )
 
-                        if (isHdrSettingsSupported) {
+                        if (isScreenHdrSupported) {
                             SettingsRowDivider()
 
                             SwitchSettingItem(
@@ -6308,4 +6323,18 @@ private fun FocalLengthChip(
             }
         }
     }
+}
+
+/**
+ * Drops the levels whose mode the open camera doesn't list: the request falls back to Fast for
+ * those. The saved level stays so a choice is always shown, and all show until a camera reports.
+ */
+private fun <T> List<Pair<Int, T>>.supportedLevels(current: Int, cameraModes: IntArray, toMode: (Int) -> Int) =
+    if (cameraModes.isEmpty()) this else filter { it.first == current || toMode(it.first) in cameraModes }
+
+/** The noise reduction level's camera mode; the two number ZSL and Minimal the other way round. */
+private fun noiseReductionMode(level: Int): Int = when (level) {
+    NoiseReductionLevel.ZERO_SHUTTER_LAG -> android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_ZERO_SHUTTER_LAG
+    NoiseReductionLevel.MINIMAL -> android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+    else -> level
 }
