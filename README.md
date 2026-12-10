@@ -19,7 +19,34 @@
   <a href="https://lilaccamera.github.io/rom/integration/">For ROM maintainers</a>
 </p>
 
-Lilac brings the best of two cameras to the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. From Google's camera app (GCam) it takes HDR+: each photo is merged from a burst of frames, for less noise, more detail and skies that keep their colour. From Sony's own camera app it brings back what custom ROMs lose: 960 fps super slow motion, SteadyShot and Intelligent Active stabilisation, subject tracking with face detection, laser autofocus and the two-stage camera key. It contains no Sony code: the calls Sony's camera app makes to the phone's camera system were traced, and Lilac makes the same calls to reach those features the same way. Its interface was designed from scratch for the 4.6-inch screen, taking its cues from Sony's current camera app.
+Lilac is a camera app for the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. It brings together the best of two cameras.
+
+<p align="center">
+  <img src="guide/images/readme-camera.svg" width="240" alt="Lilac's camera screen on the Xperia XZ1 Compact">
+  &nbsp;&nbsp;
+  <img src="guide/images/readme-editor.svg" width="240" alt="Lilac's photo editor on the Xperia XZ1 Compact">
+</p>
+
+### GCam's HDR+
+
+Each photo is merged from a burst of frames, the way Google's camera app does it: less noise, more detail, and skies that keep their colour. Photo, Night and Portrait do this on every ROM; Pro runs GCam's full HDR+ and HDRNet on RAW frames.
+
+### Sony's camera features
+
+Custom ROMs lose these with Sony's camera app. Lilac brings them back:
+
+- 960 fps super slow motion, and 60 and 120 fps video
+- SteadyShot and Intelligent Active stabilisation
+- Subject tracking with face detection, and laser autofocus
+- The two-stage camera key and smile shutter
+
+Lilac contains no Sony code: the calls Sony's camera app makes to the phone's camera system were traced, and Lilac makes the same calls to reach those features the same way.
+
+### Made for the 4.6-inch screen
+
+The camera, the gallery and the editor were designed from scratch for the XZ1 Compact's screen, taking their cues from Sony's current camera app.
+
+### What works where
 
 | What you get | Where it works |
 |---|---|
