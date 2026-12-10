@@ -56,6 +56,37 @@ The back sensor can record a very short burst at **960 frames a second** into it
 !!! note "Only tested on sunplex07's LineageOS 23.2, with the Lilac Sony Bridge"
     Slow motion needs Sony's cacao service and the Lilac Sony Bridge on the ROM; without them the Slow-mo switch does not appear. What the ROM needs: [Get Lilac](../index.md#get-lilac). Testers whose ROM has the service but not the bridge: [install the bridge](../bridge/install.md).
 
+<figure class="lilac-fig lilac-fig--phone" markdown="0">
+<svg viewBox="0 0 340 421" role="img" aria-labelledby="sm-t sm-d" class="phone">
+<title id="sm-t">A 960 fps burst during a recording</title>
+<desc id="sm-d">Lilac's video screen during a slow-motion recording: the recording time at the top, the burst's frame count in the middle while the camera reads it out, the shutter as a red stop button, and the amber slow-motion burst button on the right.</desc>
+<defs><linearGradient id="zw-g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1C1C1C" stop-opacity="0"/><stop offset=".5" stop-color="#1C1C1C"/><stop offset="1" stop-color="#1C1C1C" stop-opacity="0"/></linearGradient>
+<linearGradient id="sm-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6a7f9c"/><stop offset=".55" stop-color="#b59a8a"/><stop offset="1" stop-color="#4a4048"/></linearGradient>
+<linearGradient id="sm-shade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset=".45" stop-color="#000" stop-opacity=".45"/></linearGradient>
+<linearGradient id="sm-red" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF6668"/><stop offset="1" stop-color="#E4383C"/></linearGradient></defs>
+<rect x="72.0" y="8" width="196.0" height="389.0" rx="0" class="xz-body"/>
+<rect x="73.2" y="9.2" width="193.6" height="386.6" rx="0" class="xz-glass"/>
+<rect x="151.9" y="27.3" width="36.2" height="2.4" rx="1.2" class="xz-slot"/>
+<circle cx="117.2" cy="28.5" r="4.8" class="xz-cam"/>
+<circle cx="222.8" cy="28.5" r="1.8" class="xz-slot"/>
+<rect x="151.9" y="375.4" width="36.2" height="2.4" rx="1.2" class="xz-slot"/>
+<rect x="83.6" y="49.0" width="172.8" height="307.2" fill="url(#sm-g)"/>
+<rect x="83.6" y="270.0" width="172.8" height="86.2" fill="url(#sm-shade)"/>
+<rect x="148.5" y="52.0" width="43.0" height="12.5" rx="6.2" fill="#000" fill-opacity=".5" stroke="#C9C7BF" stroke-width="0.96"/>
+<circle cx="155.6" cy="58.2" r="1.9" fill="#E24B4A"/>
+<text x="160.0" y="60.7" class="ui-text" style="font-family:monospace;font-weight:700">00:04</text>
+<rect x="143.0" y="193.0" width="54.0" height="18.0" rx="7.7" fill="#000" fill-opacity=".55"/>
+<path d="M155.3 202.0a4.3 4.3 0 1 1 -4.3 -4.3" fill="none" stroke="#fff" stroke-width="1" stroke-linecap="round"/>
+<text x="160.5" y="204.6" class="ui-text" style="font-size:7.2px">96 / 177</text>
+<g><rect x="131.6" y="285.3" width="76.8" height="19.2" rx="6.7" fill="none" stroke="#E6E4DC" stroke-width="0.72"/><path d="M138.8 287.7V302.1" stroke="#fff" stroke-opacity="0.29" stroke-width="0.72"/><path d="M145.0 287.7V302.1" stroke="#fff" stroke-opacity="0.54" stroke-width="0.72"/><path d="M151.2 287.7V302.1" stroke="#fff" stroke-opacity="0.74" stroke-width="0.72"/><path d="M157.5 287.7V302.1" stroke="#fff" stroke-opacity="0.89" stroke-width="0.72"/><path d="M163.8 287.7V302.1" stroke="#fff" stroke-opacity="0.97" stroke-width="0.72"/><path d="M176.2 287.7V302.1" stroke="#fff" stroke-opacity="0.97" stroke-width="0.72"/><path d="M182.5 287.7V302.1" stroke="#fff" stroke-opacity="0.89" stroke-width="0.72"/><path d="M201.2 287.7V302.1" stroke="#fff" stroke-opacity="0.29" stroke-width="0.72"/><path d="M170.0 287.7V291.0M170.0 298.8V302.1" stroke="#fff" stroke-width="0.72" stroke-dasharray="1.1 1.1"/><text transform="translate(170.0 294.9) scale(1.00 1)" y="2.7" text-anchor="middle" font-family="Roboto Condensed,Arial Narrow,sans-serif" font-stretch="condensed" font-size="7.7" font-weight="700" fill="#fff" fill-opacity="1.00">1</text><text transform="translate(192.2 294.9) scale(0.77 1)" y="2.7" text-anchor="middle" font-family="Roboto Condensed,Arial Narrow,sans-serif" font-stretch="condensed" font-size="7.7" font-weight="700" fill="#9C9A92" fill-opacity="0.67">1.5</text><path d="M167.1 308.3H172.9L170.0 305.0Z" fill="#FF9C00"/></g>
+<circle cx="170.0" cy="329.4" r="18.7" fill="none" stroke="#FF0000" stroke-opacity=".85" stroke-width="0.96"/>
+<rect x="161.35" y="320.75" width="17.3" height="17.3" rx="3.8" fill="url(#sm-red)"/>
+<rect x="226.2" y="318.4" width="22.0" height="22.0" rx="5.8" fill="none" stroke="#C9C7BF" stroke-width="0.96"/>
+<image href="../icons/BoltLine.svg" x="231.0" y="323.1" width="12.5" height="12.5" class="ui-icon ui-amber" opacity="1.0"/>
+</svg>
+<figcaption>A 960 fps burst during a recording, to scale.</figcaption>
+</figure>
+
 **How to use it**
 
 1. In Video, swipe down on the picture and turn **Slow-mo** on. It switches to 720p; the top edge shows **Super slow-mo 960**.
