@@ -32,7 +32,8 @@ class NotificationLed(context: Context, private val id: Int) {
         SELF_TIMER(R.string.notification_led_self_timer),
         SMILE(R.string.notification_led_smile),
         HOLD_STILL(R.string.notification_led_hold_still),
-        PROCESSING(R.string.notification_led_processing),
+        // Named apart from the old default-on PROCESSING, so a saved choice for that reads as unset, not flipped.
+        BACKGROUND_PROCESSING(R.string.notification_led_processing, defaultOn = false),
         RENDER_FAILED(R.string.notification_led_render_failed),
         GALLERY_PROCESSING(R.string.notification_led_gallery_processing, defaultOn = false),
     }
@@ -52,7 +53,7 @@ class NotificationLed(context: Context, private val id: Int) {
         HOLD_STILL(WHITE, 1, 0, Feature.HOLD_STILL),
         /** Its brightness follows the smile meter: the `meter` of [show]. */
         SMILE_METER(GREEN, 1, 0, Feature.SMILE),
-        PROCESSING(LILAC, 1, 0, Feature.PROCESSING, breathes = true),
+        PROCESSING(LILAC, 1, 0, Feature.BACKGROUND_PROCESSING, breathes = true),
         /** The same light while the gallery or a photo is on screen. */
         PROCESSING_IN_GALLERY(LILAC, 1, 0, Feature.GALLERY_PROCESSING, breathes = true),
     }
