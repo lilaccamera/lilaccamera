@@ -4,7 +4,7 @@
 
 <h1 align="center">Lilac Camera</h1>
 
-<p align="center">A camera app for the Sony Xperia XZ1 Compact on custom ROMs: GCam's multi-frame processing plus Sony's camera features, with no Sony code</p>
+<p align="center">GCam's HDR+ and Sony's own camera features, together on the Xperia XZ1 Compact</p>
 
 <p align="center">Started as a fork of <a href="https://github.com/bjzhou/PhotonCamera">PhotonCamera</a> by bjzhou.</p>
 
@@ -19,7 +19,7 @@
   <a href="https://lilaccamera.github.io/rom/integration/">For ROM maintainers</a>
 </p>
 
-Lilac is a camera app for the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. It merges several frames into each photo, the way Google's camera app (GCam) does, and brings back the Sony features that custom ROMs lose: face and subject tracking, laser focus, the two-stage camera key, Sony's stabilisers and 960 fps slow motion. Its interface is built for a 4.6-inch phone held in one hand.
+Lilac brings the best of two cameras to the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. From Google's camera app (GCam) it takes HDR+: each photo is merged from a burst of frames, for less noise, more detail and skies that keep their colour. From Sony's own camera app it brings back what custom ROMs lose: 960 fps super slow motion, SteadyShot and Intelligent Active stabilisation, subject tracking with face detection, laser autofocus and the two-stage camera key. It contains no Sony code, and its interface is built for a 4.6-inch phone held in one hand.
 
 | What you get | Where it works |
 |---|---|
