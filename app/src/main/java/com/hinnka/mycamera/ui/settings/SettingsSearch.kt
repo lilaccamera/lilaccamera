@@ -299,7 +299,8 @@ internal fun SettingsSearchPage(
             val name = e.name(context)
             val section = e.section?.let { context.getString(it) }
             val place = listOfNotNull(context.getString(e.group.title), section).joinToString(" › ")
-            Hit(e, name, place, (listOfNotNull(name, section) + e.choices.map { context.getString(it) }).joinToString(" ").lowercase())
+            val words = listOfNotNull(name, section) + e.choices.map { context.getString(it) }
+            Hit(e, name, place, (words + words.mapNotNull(::initials)).joinToString(" ").lowercase())
         }
     }
     val needle = query.trim().lowercase()
@@ -393,3 +394,8 @@ internal fun SettingsSearchPage(
         }
     }
 }
+
+/** A multi-word label's first letters, so an acronym finds it: "Zero shutter lag" gives "zsl". */
+private fun initials(label: String): String? =
+    label.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.takeIf { it.size > 1 }
+        ?.joinToString("") { it.take(1) }

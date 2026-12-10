@@ -773,6 +773,9 @@ fun NavigationHost(
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+    LaunchedEffect(currentRoute) {
+        cameraViewModel.setViewingPhotos(currentRoute == Routes.GALLERY || currentRoute == Routes.PHOTO_DETAIL)
+    }
     val backStacksInFlight by CameraViewModel.backStacksInFlight.collectAsState()
     var showStackMemoryWarning by remember { mutableStateOf(false) }
     val warnBeforeCamera = backStacksInFlight > 0 && !externalGalleryReviewReturnToCaller &&
