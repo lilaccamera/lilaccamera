@@ -8,17 +8,14 @@ hide:
 <img class="lilac-hero__icon" src="images/lilac-icon.svg" alt="" width="96" height="96">
 <div class="lilac-hero__text">
 <h1>Lilac Camera</h1>
-<p class="lilac-hero__tagline">Sony's camera app for the Xperia XZ1 Compact, rebuilt for custom ROMs, with GCam multi-frame processing</p>
+<p class="lilac-hero__tagline">GCam's HDR+ and Sony's own camera features, together on the Xperia XZ1 Compact</p>
 <div class="lilac-hero__buttons">
-<a class="lilac-btn lilac-btn--primary" href="user/getting-started/">Get started</a>
+<a class="lilac-btn lilac-btn--primary" href="#get-lilac">Get Lilac</a>
 <a class="lilac-btn lilac-btn--outline" href="rom/integration/">For ROM maintainers</a>
 </div>
 </div>
 </div>
 
-
-!!! note "Fully works on sunplex07's LineageOS 23.2 only"
-    Other lilac ROMs get basic multi-frame stacking in Photo, Night, Portrait and Video, because they lack the raw19 camera shim and Sony's cacao service. [What each feature needs](#get-lilac)
 
 <div class="lilac-cards lilac-cards--steps" markdown="0">
 <a class="lilac-card" href="#sonys-camera-features"><span class="lilac-card__num">1</span><strong>Sony's camera features</strong><span>Faces, tracking, laser focus, the camera key, stabilisers and 960 fps slow motion</span></a>
@@ -28,26 +25,22 @@ hide:
 
 ## Sony's camera features { .lilac-step data-step="1" }
 
-Sony's camera app uses the phone's hardware fully but does not run on custom ROMs. Lilac brings its features back: face frames, subject tracking, the laser distance sensor, the two-stage camera key, smile shutter, Sony's own photo processing, Sony's video stabilisers, and 960 fps slow motion with 60 and 120 fps video. The aim is the whole of Sony's camera app; the [Sony camera features](user/hardware.md) page lists what is done and what is not yet.
+Sony's camera app does not run on custom ROMs. Lilac brings its features back: 960 fps slow motion, 60 and 120 fps video, SteadyShot and Intelligent Active, face and subject tracking, laser focus, the two-stage camera key and smile shutter. [Sony camera features](user/hardware.md) lists what is done and what is not yet.
 
-No code from Sony's camera app is in Lilac. Its Sony features were rebuilt by studying how Sony's app talks to the phone's camera system, which settings it sends and which system services it calls, and making the same requests from Lilac's own code. Where a feature needs Sony's own services, such as cacao for slow motion, Lilac calls the ones already on the phone's ROM; it does not ship them.
+Lilac contains no Sony code: the calls Sony's camera app makes to the phone's camera system were traced, and Lilac makes the same calls.
 
 <a class="lilac-next" href="user/hardware/">Next: Sony's camera features, done and not yet</a>
 
 ## GCam's multi-frame processing { .lilac-step data-step="2" }
 
-GCam processes photos well but knows nothing about Sony's camera. Lilac runs GCam's HDR+ processing on Sony's camera hardware, next to the Sony features above.
+Photo, Night and Portrait merge several frames into each photo on every ROM. Pro adds GCam's full HDR+ on RAW frames, on sunplex07's LineageOS. Compared with a typical camera app on a custom ROM:
 
-Compared with a default camera app:
-
-<div class="lilac-compare" markdown="0" role="table" aria-label="A default camera app compared with Lilac">
-<div class="lilac-compare__row lilac-compare__row--head" role="row"><span role="columnheader" class="lilac-compare__topic"></span><span role="columnheader">Default camera app<small>such as Aperture</small></span><span role="columnheader" class="lilac-compare__lilac">Lilac</span></div>
+<div class="lilac-compare" markdown="0" role="table" aria-label="A typical camera app compared with Lilac">
+<div class="lilac-compare__row lilac-compare__row--head" role="row"><span role="columnheader" class="lilac-compare__topic"></span><span role="columnheader">Typical camera app<small>one shot from the camera's own processor</small></span><span role="columnheader" class="lilac-compare__lilac">Lilac</span></div>
 <div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/StackLine.svg" alt="">Each photo</span><span role="cell">One finished JPEG from Sony's processor</span><span role="cell" class="lilac-compare__lilac">3 to 20 frames merged into one: less noise, more detail</span></div>
-<div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/SensorLine.svg" alt="">Starting point</span><span role="cell">Sony's picture, noise already smoothed away with detail</span><span role="cell" class="lilac-compare__lilac">RAW frames merged before any processing <span class="lilac-tag lilac-tag--gcam">GCam</span></span></div>
 <div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/SunHighLine.svg" alt="">Bright skies</span><span role="cell">One exposure: what clips stays white</span><span role="cell" class="lilac-compare__lilac">A darker RAW burst; HDRNet lifts the shadows <span class="lilac-tag lilac-tag--gcam">GCam</span></span></div>
 <div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/MoonStars.svg" alt="">Dim light</span><span role="cell">One frame, heavily smoothed</span><span role="cell" class="lilac-compare__lilac">Night: 6 to 12 frames merged and brightened</span></div>
 <div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/FocusLine.svg" alt="">Focus</span><span role="cell">Tap a point</span><span role="cell" class="lilac-compare__lilac">Subject tracking, face choice, laser distance <span class="lilac-tag lilac-tag--sony">Sony</span></span></div>
-<div class="lilac-compare__row" role="row"><span role="rowheader" class="lilac-compare__topic"><img class="icon" src="icons/MovieCamera.svg" alt="">Slow motion</span><span role="cell">None</span><span role="cell" class="lilac-compare__lilac">960 fps at 720p <span class="lilac-tag lilac-tag--sony">Sony</span></span></div>
 </div>
 <p class="lilac-legend" markdown="0"><span class="lilac-tag lilac-tag--gcam">GCam</span> the same HDR+ pipeline and models as Google's camera app &nbsp; <span class="lilac-tag lilac-tag--sony">Sony</span> Sony's own camera features</p>
 
@@ -69,16 +62,24 @@ Compared with a default camera app:
 
 ## Get Lilac { .lilac-step data-step="3" }
 
---8<-- "rom-requirements.md"
+| What you get | Where it works |
+|---|---|
+| Photo, Night, Portrait and Video with multi-frame merging | any lilac ROM on Android 11 or newer |
+| Sony's face and subject tracking, laser focus, camera key | any lilac ROM (tested on sunplex07's LineageOS 23.2) |
+| Pro mode: RAW with GCam's HDR+ and HDRNet | sunplex07's LineageOS 23.2 |
+| 960 fps slow motion, 60 and 120 fps video, Sony's stabilisers | sunplex07's LineageOS 23.2, with the [Sony bridge](bridge/install.md) |
 
-Other phones are not tested. Testers can add the bridge themselves: [install the bridge](bridge/install.md). ROM maintainers: [ROM integration](rom/integration.md).
+*lilac* is the XZ1 Compact's codename. Other phones are not tested.
 
-- **Stable:** `LilacCamera.apk` from the [latest release](https://github.com/lilaccamera/lilaccamera/releases/latest). Lilac ROMs ship this same APK, so a ROM's copy also updates from new releases.
-- **Beta:** `LilacBeta.apk` from a [pre-release](https://github.com/lilaccamera/lilaccamera/releases). It installs beside the stable copy as **Lilac Beta**.
+1. **A custom ROM.** For every feature, [sunplex07's LineageOS 23.2](https://github.com/sunplex07/lineageos-lilac-releases), installed with its own guide.
+2. **Lilac.** `LilacCamera.apk` from the [latest release](https://github.com/lilaccamera/lilaccamera/releases/latest), installed like any app. The beta, `LilacBeta.apk` from a [pre-release](https://github.com/lilaccamera/lilaccamera/releases), installs beside it as **Lilac Beta**.
+3. **Optional, the Sony bridge** for slow motion, 60 and 120 fps and Sony's stabilisers: [install the Sony bridge](bridge/install.md) from a recovery zip.
+
+Then: [getting started](user/getting-started.md).
 
 ## Rebuilt for a 4.6-inch screen
 
-Lilac's interface is not PhotonCamera's. The camera, the gallery and the editor were rebuilt around one rule: a 4.6-inch phone held in one hand.
+The camera, the gallery and the editor were designed from scratch for the 4.6-inch screen, taking their cues from Sony's current camera app, around one rule: everything in reach of one thumb.
 
 <div class="lilac-split" markdown="0">
 <figure class="lilac-fig lilac-fig--phone">
@@ -131,7 +132,7 @@ Lilac's interface is not PhotonCamera's. The camera, the gallery and the editor 
 <figcaption>Held in the right hand, to scale. The glow is how far the thumb reaches.</figcaption>
 </figure>
 <ol class="lilac-key">
-<li><b>Everything you press is in thumb reach.</b> Holding the phone in one hand, your thumb reaches the lower part of the screen, shaded in the animation. Every button sits there; the top of the screen is only picture.</li>
+<li><b>Everything you press is in thumb reach</b>, shaded in the animation; the top of the screen is only picture.</li>
 <li><b>The picture takes the gestures:</b> swipe down for everyday settings, up for manual controls, sideways for looks.</li>
 <li><b>The shutter is the mode dial</b>, with the zoom control just above it, in reach of the thumb.</li>
 <li><b>The side keys are camera controls:</b> half-press the camera key to focus, press fully to shoot; the volume keys shoot or zoom.</li>
@@ -140,30 +141,6 @@ Lilac's interface is not PhotonCamera's. The camera, the gallery and the editor 
 
 <a class="lilac-next" href="user/small-screen/">Next: how the camera screen and the editor are laid out</a>
 
-## The guide
-
-<div class="lilac-map" markdown="0">
-<div><h3>How Lilac works</h3><ul>
-<li><a href="user/hardware/">Sony camera features</a></li>
-<li><a href="user/how-pictures-are-made/">How a picture is made</a></li>
-<li><a href="user/small-screen/">Built for a small screen</a></li>
-<li><a href="user/focus/">Focus and faces</a></li>
-<li><a href="user/optimizations/">Optimizations and tweaks</a></li>
-</ul></div>
-<div><h3>Using Lilac</h3><ul>
-<li><a href="user/getting-started/">Getting started</a></li>
-<li><a href="user/photo-mode/">Photo and Night</a></li>
-<li><a href="user/pro-mode/">Pro</a> · <a href="user/hdr/">HDR</a></li>
-<li><a href="user/portrait/">Portrait</a> · <a href="user/video/">Video</a></li>
-<li><a href="user/gallery/">Gallery and viewer</a> · <a href="user/editor/">Editor</a></li>
-<li><a href="user/troubleshooting/">Troubleshooting</a></li>
-</ul></div>
-<div><h3>Testers and ROMs</h3><ul>
-<li><a href="bridge/install/">Sony bridge</a></li>
-<li><a href="rom/integration/">ROM integration</a></li>
-</ul></div>
-</div>
-
-The guide explains what Lilac does differently. Camera basics, and the colour tools Lilac shares with PhotonCamera, are not covered.
+Every page of the guide is in the menu. Camera basics, and the colour tools Lilac shares with PhotonCamera, are not covered.
 
 <p class="lilac-credit">Lilac Camera is a fork of <a href="https://github.com/bjzhou/PhotonCamera">PhotonCamera</a> by bjzhou, with an interface rebuilt for small phone screens and processing adapted for low-memory phones.</p>
