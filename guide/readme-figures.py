@@ -8,6 +8,7 @@ Run from the repository root after changing either drawing: python3 guide/readme
 import base64, os, re
 
 FIGURES = {"guide/user/small-screen.md": "guide/images/readme-camera.svg",
+           "guide/user/video.md": "guide/images/readme-slowmo.svg",
            "guide/user/editor.md": "guide/images/readme-editor.svg"}
 ICON_COLOUR = {"ui-icon": "#D8D6CE", "ui-amber": "#FF9C00"}  # what lilac.css's filters turn the black icons into
 STYLE = """<style>

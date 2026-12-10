@@ -21,11 +21,18 @@
 
 Lilac is a camera app for the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. It brings together the best of two cameras.
 
-<p align="center">
-  <img src="guide/images/readme-camera.svg" width="240" alt="Lilac's camera screen on the Xperia XZ1 Compact">
-  &nbsp;&nbsp;
-  <img src="guide/images/readme-editor.svg" width="240" alt="Lilac's photo editor on the Xperia XZ1 Compact">
-</p>
+<table align="center">
+  <tr>
+    <td align="center"><img src="guide/images/readme-camera.svg" width="200" alt="Lilac's camera screen on the Xperia XZ1 Compact"></td>
+    <td align="center"><img src="guide/images/readme-slowmo.svg" width="200" alt="A 960 fps slow-motion burst during a recording"></td>
+    <td align="center"><img src="guide/images/readme-editor.svg" width="200" alt="Lilac's photo editor on the Xperia XZ1 Compact"></td>
+  </tr>
+  <tr>
+    <td align="center">Camera</td>
+    <td align="center">960 fps slow motion</td>
+    <td align="center">Photo editor</td>
+  </tr>
+</table>
 
 ### GCam's HDR+
 
