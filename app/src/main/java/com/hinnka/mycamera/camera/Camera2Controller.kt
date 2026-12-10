@@ -4356,6 +4356,7 @@ class Camera2Controller(private val context: Context) {
                         ultraHighResolutionEnabled = ultraHighResolutionAttempt != null,
                         isP010Supported = isP010Supported,
                         availableNrModes = selectableNrModes,
+                        availableEdgeModes = availableEdgeModes,
                         currentPreviewSize = previewSize,
                         currentCaptureSize = if (captureMode == CaptureMode.VIDEO) {
                             previewSize

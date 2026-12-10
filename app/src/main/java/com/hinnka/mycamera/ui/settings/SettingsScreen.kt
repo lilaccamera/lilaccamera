@@ -1731,7 +1731,7 @@ fun SettingsScreen(
                                 NoiseReductionLevel.HIGH_QUALITY to stringResource(R.string.settings_nr_level_high_quality),
                                 NoiseReductionLevel.ZERO_SHUTTER_LAG to stringResource(R.string.settings_nr_level_zsl),
                                 NoiseReductionLevel.MINIMAL to stringResource(R.string.settings_nr_level_minimal)
-                            ),
+                            ).supportedLevels(videoNrLevel, state.availableNrModes, ::noiseReductionMode),
                             currentLevel = videoNrLevel,
                             onLevelSelected = { videoNrLevel = it }
                         )
@@ -1746,7 +1746,7 @@ fun SettingsScreen(
                                 1 to stringResource(R.string.settings_nr_level_fast),
                                 2 to stringResource(R.string.settings_nr_level_high_quality),
                                 3 to stringResource(R.string.settings_nr_level_zsl)
-                            ),
+                            ).supportedLevels(videoEdgeLevel, state.availableEdgeModes) { it },
                             currentLevel = videoEdgeLevel,
                             onLevelSelected = { videoEdgeLevel = it }
                         )
@@ -2039,7 +2039,7 @@ fun SettingsScreen(
                                 NoiseReductionLevel.HIGH_QUALITY to stringResource(R.string.settings_nr_level_high_quality),
                                 NoiseReductionLevel.ZERO_SHUTTER_LAG to stringResource(R.string.settings_nr_level_zsl),
                                 NoiseReductionLevel.MINIMAL to stringResource(R.string.settings_nr_level_minimal)
-                            ),
+                            ).supportedLevels(nrLevel, state.availableNrModes, ::noiseReductionMode),
                             currentLevel = nrLevel,
                             onLevelSelected = { nrLevel = it }
                         )
@@ -2054,7 +2054,7 @@ fun SettingsScreen(
                                 1 to stringResource(R.string.settings_nr_level_fast),
                                 2 to stringResource(R.string.settings_nr_level_high_quality),
                                 3 to stringResource(R.string.settings_nr_level_zsl)
-                            ),
+                            ).supportedLevels(edgeLevel, state.availableEdgeModes) { it },
                             currentLevel = edgeLevel,
                             onLevelSelected = { edgeLevel = it }
                         )
@@ -6323,4 +6323,18 @@ private fun FocalLengthChip(
             }
         }
     }
+}
+
+/**
+ * Drops the levels whose mode the open camera doesn't list: the request falls back to Fast for
+ * those. The saved level stays so a choice is always shown, and all show until a camera reports.
+ */
+private fun <T> List<Pair<Int, T>>.supportedLevels(current: Int, cameraModes: IntArray, toMode: (Int) -> Int) =
+    if (cameraModes.isEmpty()) this else filter { it.first == current || toMode(it.first) in cameraModes }
+
+/** The noise reduction level's camera mode; the two number ZSL and Minimal the other way round. */
+private fun noiseReductionMode(level: Int): Int = when (level) {
+    NoiseReductionLevel.ZERO_SHUTTER_LAG -> android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_ZERO_SHUTTER_LAG
+    NoiseReductionLevel.MINIMAL -> android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+    else -> level
 }
