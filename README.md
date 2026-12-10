@@ -19,7 +19,7 @@
   <a href="https://lilaccamera.github.io/rom/integration/">For ROM maintainers</a>
 </p>
 
-Lilac brings the best of two cameras to the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. From Google's camera app (GCam) it takes HDR+: each photo is merged from a burst of frames, for less noise, more detail and skies that keep their colour. From Sony's own camera app it brings back what custom ROMs lose: 960 fps super slow motion, SteadyShot and Intelligent Active stabilisation, subject tracking with face detection, laser autofocus and the two-stage camera key. It contains no Sony code, and its interface is built for a 4.6-inch phone held in one hand.
+Lilac brings the best of two cameras to the Xperia XZ1 Compact (codename *lilac*) on custom ROMs such as LineageOS. From Google's camera app (GCam) it takes HDR+: each photo is merged from a burst of frames, for less noise, more detail and skies that keep their colour. From Sony's own camera app it brings back what custom ROMs lose: 960 fps super slow motion, SteadyShot and Intelligent Active stabilisation, subject tracking with face detection, laser autofocus and the two-stage camera key. Its interface was designed from scratch for the 4.6-inch screen, taking its cues from Sony's current camera app, and it contains no Sony code.
 
 | What you get | Where it works |
 |---|---|
